@@ -4,6 +4,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include "common.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -170,7 +171,7 @@ std::string hudRectsText() {
 void settingsLoad() {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [d registerDefaults:@{@"levels": @0, @"deband": @YES, @"upscale": @1, @"sharpen": @0.6, @"frameGen": @YES, @"early": @NO,
-                          @"passthrough": @NO, @"audio": @YES, @"audioTrimMs": @0, @"refresh": @1, @"overlay": @YES,
+                          @"passthrough": @NO, @"audio": @YES, @"audioTrimMs": @0, @"audioVol": @1, @"audioOut": @"", @"refresh": @1, @"overlay": @YES,
                           @"checkUpdatesAtLaunch": @YES, @"srWithGen": @YES, @"srPad": @YES, @"vsync": @YES, @"gameMode": @YES,
                           @"genSmall": @NO, @"genStill": @0, @"denoise": @NO, @"noise": @0.5}];
     gSet.levels = (int)((([d integerForKey:@"levels"] % 3) + 3) % 3); // a negative number stays a place in the list
@@ -185,6 +186,8 @@ void settingsLoad() {
     gSet.passthrough = [d boolForKey:@"passthrough"];
     gSet.audio = [d boolForKey:@"audio"];
     gSet.audioTrim = [d doubleForKey:@"audioTrimMs"] / 1000;
+    gSet.audioVol = std::isfinite([d floatForKey:@"audioVol"]) ? fminf(1, fmaxf(0, [d floatForKey:@"audioVol"])) : 1;
+    gSet.audioOut = [[d objectForKey:@"audioOut"] isKindOfClass:NSString.class] ? [d stringForKey:@"audioOut"].UTF8String ?: "" : "";
     gSet.refresh = (int)((([d integerForKey:@"refresh"] % 3) + 3) % 3);
     gSet.overlay = [d boolForKey:@"overlay"];
     gSet.overlayFull = [d boolForKey:@"overlayFull"];
@@ -218,6 +221,8 @@ void settingsLoad() {
     gSet.genShift = [d boolForKey:@"genShift"];
     gSet.genDoubt = [d boolForKey:@"genDoubt"];
     gSet.genSmallFast = [d boolForKey:@"genSmallFast"];
+    gSet.genDetail = [d boolForKey:@"genDetail"];
+    gSet.genTrust = [d boolForKey:@"genTrust"];
     gSet.genFallback = [d boolForKey:@"genFallback"];
     gSet.genSides = [d boolForKey:@"genSides"];
     gSet.genOutline = [d boolForKey:@"genOutline"];
@@ -236,6 +241,8 @@ void settingsLoad() {
     gSet.rateEven = [d boolForKey:@"rateEven"];
     gSet.rateCushion = MIN(3, MAX(0, (int)[d integerForKey:@"rateCushion"]));
     gSet.rateEvenLate = [d boolForKey:@"rateEvenLate"];
+    gSet.rateCatchUp = [d boolForKey:@"rateCatchUp"];
+    gSet.rateYield = [d boolForKey:@"rateYield"];
     gSet.rateEnhanceMade = [d boolForKey:@"rateEnhanceMade"];
     gSet.sideFill = (int)[d integerForKey:@"sideFill"];
     if ([d objectForKey:@"sideDim"]) gSet.sideDim = [d floatForKey:@"sideDim"];
@@ -296,6 +303,8 @@ void settingsSave(const char *key) {
     else if ([k isEqual:@"genShift"]) [d setBool:gSet.genShift forKey:k];
     else if ([k isEqual:@"genDoubt"]) [d setBool:gSet.genDoubt forKey:k];
     else if ([k isEqual:@"genSmallFast"]) [d setBool:gSet.genSmallFast forKey:k];
+    else if ([k isEqual:@"genDetail"]) [d setBool:gSet.genDetail forKey:k];
+    else if ([k isEqual:@"genTrust"]) [d setBool:gSet.genTrust forKey:k];
     else if ([k isEqual:@"genFallback"]) [d setBool:gSet.genFallback forKey:k];
     else if ([k isEqual:@"genSides"]) [d setBool:gSet.genSides forKey:k];
     else if ([k isEqual:@"genOutline"]) [d setBool:gSet.genOutline forKey:k];
@@ -313,6 +322,8 @@ void settingsSave(const char *key) {
     else if ([k isEqual:@"rateEven"]) [d setBool:gSet.rateEven forKey:k];
     else if ([k isEqual:@"rateCushion"]) [d setInteger:gSet.rateCushion forKey:k];
     else if ([k isEqual:@"rateEvenLate"]) [d setBool:gSet.rateEvenLate forKey:k];
+    else if ([k isEqual:@"rateCatchUp"]) [d setBool:gSet.rateCatchUp forKey:k];
+    else if ([k isEqual:@"rateYield"]) [d setBool:gSet.rateYield forKey:k];
     else if ([k isEqual:@"rateEnhanceMade"]) [d setBool:gSet.rateEnhanceMade forKey:k];
     else if ([k isEqual:@"sideFill"]) [d setInteger:gSet.sideFill forKey:k];
     else if ([k isEqual:@"sideDim"]) [d setFloat:gSet.sideDim forKey:k];
@@ -324,6 +335,8 @@ void settingsSave(const char *key) {
     else if ([k isEqual:@"passthrough"]) [d setBool:gSet.passthrough forKey:k];
     else if ([k isEqual:@"audio"]) [d setBool:gSet.audio forKey:k];
     else if ([k isEqual:@"audioTrimMs"]) [d setDouble:round(gSet.audioTrim * 1000) forKey:k];
+    else if ([k isEqual:@"audioVol"]) [d setFloat:gSet.audioVol forKey:k];
+    else if ([k isEqual:@"audioOut"]) { if (gSet.audioOut.empty()) [d removeObjectForKey:k]; else [d setObject:@(gSet.audioOut.c_str()) forKey:k]; }
     else if ([k isEqual:@"refresh"]) [d setInteger:gSet.refresh forKey:k];
     else if ([k isEqual:@"overlay"]) [d setBool:gSet.overlay forKey:k];
     else if ([k isEqual:@"overlayFull"]) [d setBool:gSet.overlayFull forKey:k];

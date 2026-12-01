@@ -59,6 +59,9 @@ struct Params {
     bool ticks = true;             // content gaps are whole signal ticks: "whole" is judged on the median gap snapped to
                                    // them, so arrival jitter does not count. off (rateEven, 24 / 25p): the mean gap as it is
     bool level = false;            // content times from a Clock (rateEvenLate): picture()'s lag, see netNeed
+    bool catchUp = false;          // rateCatchUp: d back down a period after a hiccup left it there (Rate), a late
+                                   // picture of ours kept out of the cycle's peak (Grid). see picture()
+    double catchTol = 0.1, catchFall = 0.05, catchHold = 2, catchGap = 5; // periods under stand, share of real time, s, s
 };
 
 // rateEvenLate: a game that advances its picture a fixed step per frame whatever the frame's gap (house3: a 50 ms pair
@@ -143,8 +146,20 @@ struct Planner {
                                    // the cycle's length, the usual gap. lgap, rideAt: a long gap with a cushion, and
                                    // when the last one held, stand: d's floor with it (see ride)
     Slot last;
+    // catchUp: kl the last pictures' known - t (how long after its time a picture is in). overAt since when d stood a
+    // period over the point under it, caughtAt the last catch-up, caught how many, catchOn one under way, caughtFrom the
+    // d it left, catchTo the d it goes to. peakSkip late pictures kept out of the peak. lateAt the last late picture, lateEv the last stall's
+    // first, lateFeed that stall feeds the peak (a series), feedTill the series' end, skipNd the need left out
+    double kl[16]; long nkl = 0;
+    double overAt = -1, caughtAt = -1e300, caughtFrom = 0, catchTo = 0; long caught = 0; bool catchOn = false;
+    long peakSkip = 0; double lateAt = -1e300, lateEv = -1e300, feedTill = -1e300, skipNd = 0; bool lateFeed = false;
+    // gapX: catchGap times this. a rise within 30 s of a catch-up doubles it (up to 64: 5 min, a budget that swings by
+    // a quarter period again and again), a catch-up that stands 30 s halves it. judge: the last catch-up not judged yet
+    double gapX = 1; bool judge = false;
+    double bHi = 0, bHiAt = -1e300; // the most budget of the last minute or so: a catch-up has to hold it
 
     const Pic &at(long i) const { return pic[i % kPics]; }
+    double klMed() const { long k = std::min(nkl, 16L); if (k < 8) return 1e9; double v[16]; for (long i = 0; i < k; i++) v[i] = kl[i]; std::nth_element(v, v + k / 2, v + k); return v[k / 2]; }
     // the snap, under a slot: a whole ratio's next phase sat on its edge (0.1 at 24 on 240, 0.125 at 30 on 240: a hold
     // every other slot). 0.9 of one leaves the usual 0.1 as it was everywhere else. "all" (0.45, the real frames menu):
     // half a slot, where every picture has one within reach whatever the phases (30 on 99.85: all 30), past it a
@@ -265,6 +280,8 @@ struct Planner {
     }
     void start(double t) {
         nh = 0; anchor = true; ns = 0; whole = true; shifted = 0; peak = peakAt = beat = usual = lgap = stand = 0; rideAt = -1e300;
+        overAt = -1; catchOn = false; nkl = 0; skipNd = 0; // catchUp: d starts over, a catch-up under way with it, the late
+        // ring with the picture times (a series stays: feedTill and gapX outlive a pause)
         ref = p.floor + p.budget;
         setD(ref, t);
         if (p.mode == Rate) { // its slots start on this picture
@@ -274,8 +291,9 @@ struct Planner {
     }
 
     // a new picture: its content time, a cut before it, when it was known (default: at t). ids and times only go up.
-    // false: not taken (a duplicate), the caller keeps nothing of it either
-    bool picture(long id, double t, bool cut, double known = -1, double lag = 0) {
+    // false: not taken (a duplicate), the caller keeps nothing of it either. arrival: when it came in (catchUp's guard:
+    // our own lateness is known - arrival, a capture that delivers late moves both. unset: t)
+    bool picture(long id, double t, bool cut, double known = -1, double lag = 0, double arrival = -1) {
         if (known < t && (!p.level || known < 0)) known = t; // (a level under 0: content ahead of its arrival, known before it)
         if (np && (t <= at(np - 1).t || id <= at(np - 1).id)) { dups++; return false; }
         if (t < lastC) late++; // slots went past it already: they held, and stay what they were
@@ -308,7 +326,23 @@ struct Planner {
         }
         hist[nh++ % kHist] = {known, g, nd, netNeed(a, b, lag)};
         // the cycle's peak from usual gaps only: a dip's long gaps are not a phase, d comes back after it as always
-        if (usual > 0 && g <= 1.1 * usual && (nd >= peak || known - peakAt > std::max(2.0, beat + 1))) { peak = nd; peakAt = known; }
+        if (p.catchUp && (p.budget >= bHi || known - bHiAt > 60)) bHi = p.budget, bHiAt = known;
+        bool lateIn = false;       // catchUp: in later than the usual by a quarter period: a stall of ours, not a phase,
+        if (p.catchUp) {           // kept out of the peak (it held d up beat + 1 s, 30 s at 59.94 on a 59.97 screen)
+            double own = known - (arrival >= 0 ? arrival : t);
+            lateIn = own > klMed() + 0.25 * per(); kl[nkl++ % 16] = own;
+            if (lateIn) {
+                if (known - lateAt > 0.5) { // a stall of its own. a second within a minute: a series. the guard and the
+                    // catch-up stand aside until two minutes pass without one, the first stall's need back in the peak
+                    lateFeed = known < feedTill || known - lateEv < 60;
+                    if (lateFeed) { feedTill = known + 120; if (skipNd > peak) { peak = skipNd; peakAt = known; } }
+                    lateEv = known; skipNd = 0;
+                }
+                lateAt = known; lateIn = !lateFeed; peakSkip += lateIn;
+                if (lateIn) skipNd = std::max(skipNd, nd);
+            }
+        }
+        if (usual > 0 && g <= 1.1 * usual && !lateIn && (nd >= peak || known - peakAt > std::max(2.0, beat + 1))) { peak = nd; peakAt = known; }
         // with a cushion (Params::cushion) d stands on stand: where the last fall stopped, the window's need (late
         // frames less, see needOf) and the cushion. a rise goes to it or the need, whichever is more, so after it the
         // cushion stands again. on our own slots (Rate) a usual picture also rises to it when d is short of it by more
@@ -326,6 +360,7 @@ struct Planner {
         const bool shortc = p.cushion > 0 && p.mode == Rate && !lng && !p.level && stand > v + 0.25 * per() && quant(stand) <= p.dmax; // (never past dmax: it held there. level: the slide only, a jump stilled a refresh after house2's 233 ms freeze)
         if (!ride && (quant(nd) > v + 1e-9 || shortc)) { // later than d covers: rise now, onto a lattice that lands on this picture
             bool moved = false;
+            if (p.catchUp) { catchOn = false; overAt = -1; if (judge && known - caughtAt < 30) gapX = std::min(64.0, 2 * gapX), judge = false; }
             if (lattice()) anchorOn(t);
             hist[(nh - 1) % kHist].need = nd = need(a, b); hist[(nh - 1) % kHist].net = netNeed(a, b, lag);
             if (p.cushion > 0) nd = std::max(nd, stand); // (with a cushion: at least where d stands with it. the history keeps the need)
@@ -383,10 +418,28 @@ struct Planner {
                 if (lo < v - 1e-9 && wn - lo > 1e-6 && wn - lo < 0.25 * per()) { double sh = wn - lo; A += sh; ref += sh; shifted += sh; steps++; }
             }
             double target = quant(std::max(w, ndr)); // nor the plain fall under the pair just in
+            bool catching = false;
+            if (p.catchUp && p.cushion > 0 && p.mode == Rate && lattice() && !p.level) {
+                // the point under the one the window asks for, when the cushion's stand is less than catchTol of a period
+                // over it: the point a rise's "a hair short stays" (shortc, a quarter) would have kept. d a period or
+                // more over it for catchHold s, not within catchGap s of the last time, never under the window's most
+                // need: back there at catchFall of real time
+                if (judge && known - caughtAt >= 30) gapX = std::max(1.0, gapX / 2), judge = false; // it stood
+                // (once a catch-up had to rise again, gapX over 1: a budget that went up and down in the last minute
+                // counts at its most, else every swing up rose again. the first catch-up goes as the window asks)
+                double bx = gapX > 1 ? std::max(0.0, bHi - p.budget) : 0.0, lo = target - per(), want0 = std::max(w, ndr) + bx, most = pctl(known, 1.0, false) + bx;
+                bool can = lo >= want0 - p.catchTol * per() && lo >= most + p.floor && lo >= p.floor + p.budget + bx && known >= feedTill;
+                if (!can) { overAt = -1; catchOn = false; }
+                else if (catchOn) { target = lo; catching = true; }
+                else if (v <= lo + 0.5 * per()) overAt = -1;
+                else if (overAt < 0) overAt = known;
+                else if (known - overAt >= p.catchHold && known - caughtAt >= p.catchGap * gapX) { target = lo; catching = catchOn = true; caughtFrom = v; catchTo = lo; }
+            } else { overAt = -1; catchOn = false; }
             // level (a Clock's content): d slides both ways at 2 % of real time, a shift of the content's speed that size.
             // a rise to the window's most at once (its need grows with the content's step: the game slowed) was a 4 ms
             // step back on the glass, a quarter of a refresh's motion; the level stays under 0.9 of the cushion for this
             if (p.level && std::fabs(target - v) > 1e-9) { v = target > v ? std::min(target, v + 0.02 * dt) : std::max(target, v - 0.02 * dt); why = target > v ? kRise : kFall; }
+            else if (catching) { v = std::max(target, v - p.catchFall * dt); why = kFall; if (v <= target + 1e-9) { caught++; caughtAt = known; overAt = -1; catchOn = false; judge = true; } }
             else if (target < v - 1e-9) { v = std::max(target, v - (fst ? p.fast : p.fall) * dt); why = fst ? kFast : kFall; }
             else if (p.cushion > 0 && p.mode != Rate && target > v + 1e-9) { // the cushion short of what the window needs
                 // (a start that needed nothing, the need went up a little): up to it. not on our own slots (Rate): there

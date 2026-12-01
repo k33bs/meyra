@@ -10,6 +10,7 @@
 #include "cadence.h"
 #include "common.h"
 #include "framegen.h"
+#include "detail.h"
 #include "blocks.h"
 #include "slots.h"
 #include "nets.h"
@@ -58,7 +59,10 @@ void replayLoop(int n) { gLoop = n; }
 // h held, - not the any-rate path
 // any rate with the block generator, on a made frame (m, M): its pair's figures (framegen::Figures, fig.pair 0 none),
 // the columns after slot: pair, pgap (ms), vx, vy, vlen (px), err, unfit, fall
-struct LogRow { const char *kind; int frame; double arrival, present, presented, gpu, gen, content, due; float t; char slot; framegen::Figures fig; };
+// rateCatchUp or rateYield on in the run: two more at the end. catch: a catch-up under way when the slot was shown, the
+// d (ms) it steps back from, else 0. yield: y on a row kind yield (a made slot left out, or at rate 0 an in-between not
+// asked), the frame log's only trace of it
+struct LogRow { const char *kind; int frame; double arrival, present, presented, gpu, gen, content, due; float t; char slot; framegen::Figures fig; float catchMs; char yield; };
 static LogRow *gLog;
 static const int kLogMax = 200000;        // 55 minutes at 60
 static std::atomic<int> gLogN{0};
@@ -133,6 +137,8 @@ static CVPixelBufferPoolRef gSmPool;
 static int gSmPoolFor;                  // the step its buffers are sized for
 static std::atomic<int> gSmall{0};      // the step in use now (gSet.genSmall's numbers), 0 = full size. written by the render thread
 int genSmallNow() { return gSmall; }
+static std::atomic<bool> gDetailNow{false}; // gendetail acts, see detailNow. written by the render thread
+bool detailNow() { return gDetailNow; }
 // the steps between 1280x720 and full size (in the app: 1280x720 3.6 ms, 1344x768 5.9, 1536x864 7.4, 1080p 11.2).
 // the interpolator takes any size on a 32 grid, so 1344x768 is not quite the picture's shape: the whole frame is
 // mapped onto the whole small one, and fsNvFix enlarges by position, so it comes back undistorted.
@@ -195,7 +201,7 @@ static int frameOf(CVPixelBufferRef pb) { // replay's frame number, -1 without
     return i;
 }
 // any rate: the slot the next show() is for, set around the call. kind 0: not the any-rate path
-static struct { char kind; double due, content; float t; double lag; } gSlot; // lag: rateEvenLate, arrival - content of what it shows (the audio's delay)
+static struct { char kind; double due, content; float t; double lag; float catchMs; } gSlot; // lag: rateEvenLate, arrival - content of what it shows (the audio's delay). catchMs: rateCatchUp under way, the d it steps back from
 static bool gRateOn;                      // render thread: the any-rate path runs (see rateTick)
 static int gRateGm;                       // the generator the path was set up for (3: block matching, or blend)
 static bool gRateCapped;                  // rate 3 asked for more than the screen's refresh, got that
@@ -204,6 +210,7 @@ static bool gRateCapped;                  // rate 3 asked for more than the scre
 // only on our own copies (the plain path hands the time to show() beside the frame)
 static bool whenOn() { return gRateOn; }
 static bool gLogRate;                     // the path ran in this run: the frame log gets its four columns (else as before)
+static bool gLogPresent;                  // rateCatchUp or rateYield was on in this run: the frame log gets catch and yield at the end
 static double gPlainWhen;                 // render thread: the plain path's content time for the show() it calls
 static const CFStringRef kWhenKey = CFSTR("meyra.when");
 static void setWhen(CVPixelBufferRef pb, double t) {
@@ -1472,7 +1479,8 @@ static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NU
     int li = gLog ? gLogN.fetch_add(1) : kLogMax;
     LogRow *lr = li < kLogMax ? &gLog[li] : NULL;
     if (lr) *lr = {arrival > 0 ? "real" : real ? "gen" : "repeat", frameOf(real ?: pb), arrival > 0 ? sinceStart(arrival) : 0, 0, 0, 0, real ? framegen::lastMs() : 0,
-                   content > 0 ? sinceStart(content) : 0, gSlot.kind ? sinceStart(gSlot.due) : 0, gSlot.kind == 'm' || gSlot.kind == 'M' ? gSlot.t : real ? 0.5f : 0.0f, gSlot.kind ? gSlot.kind : '-', {}};
+                   content > 0 ? sinceStart(content) : 0, gSlot.kind ? sinceStart(gSlot.due) : 0, gSlot.kind == 'm' || gSlot.kind == 'M' ? gSlot.t : real ? 0.5f : 0.0f, gSlot.kind ? gSlot.kind : '-', {},
+                   gSlot.kind ? gSlot.catchMs : 0.0f, 0};
     if (lr && (gSlot.kind == 'm' || gSlot.kind == 'M')) framegen::figuresOf(raw, lr->fig); // the made frame as it came, before its filters
     bool ro = gRateOn; // the path's own stores and clock read: none at rate 0
     // any rate: what a frame that missed its refresh went through, for the log (rate 2 at 100 hz: of 197 misses with the
@@ -1794,7 +1802,8 @@ static void ask(CVPixelBufferRef a, CVPixelBufferRef b) {
     // half written then, and the newer frame is raw anyway
     CVPixelBufferRef pa = genIn(a);
     if (pa != a && pa == held(a, kPicKey) && !CVBufferHasAttachment(pa, kPreKey) && !noise::done(pa)) pa = a;
-    framegen::request(pa, in, ready, fullRange(), gSd);
+    bool det = gDetailNow && in == held(b, kSmallKey) && pa == held(a, kSmallKey); // gendetail: the full size frames the small ones were made from
+    framegen::request(pa, in, ready, fullRange(), gSd, det ? a : NULL, det ? b : NULL);
 }
 
 // frame scheduling, render thread only.
@@ -1843,7 +1852,7 @@ static double genBudget() {
     bool pre = gCh & (kPreN | kPreD | kPreE);
     double usual = gSet.genDeadline == 1 ? framegen::usualMs() : 0; // 0: too few frames yet, as by the slowest
     double ms = usual > 0 ? fmin(pre ? 30.0 : 15.0, usual + (pre ? framegen::waitPeakMs() : 0) + kUsualMargin)
-                          : fmin(pre ? 30.0 : 15.0, fmax((double)gSet.genFloor, framegen::peakMs() + (pre ? framegen::waitPeakMs() : 0) + 2.5));
+                          : fmin(pre ? 30.0 : 15.0, fmax(gDetailNow && framegen::detailActs() ? fmin((double)gSet.genFloor, 6.0) : (double)gSet.genFloor, framegen::peakMs() + (pre ? framegen::waitPeakMs() : 0) + 2.5)); // gendetail: 720 speed, a slower tail. only once its own times are in, see detailActs
     gBudgetMs = ms;
     return ms / 1000;
 }
@@ -1865,7 +1874,7 @@ static double genBudget() {
 // - a repeat that changed a little (a spinner) is a new picture only once the picture has stood still for the
 //   planner's pause: a hud ticking at 60 over a 30 fps game must not turn every tick into a picture
 static slots::Planner gPl;                // render thread only
-static std::tuple<int, int, long, long, bool, bool, int, long, int, bool> gRateKey; // what it was set up for (rate, generator, num, period, blend, even, snap, screen, cushion, even late): a change starts over
+static std::tuple<int, int, long, long, bool, bool, int, long, int, bool, bool> gRateKey; // what it was set up for (rate, generator, num, period, blend, even, snap, screen, cushion, even late, catch up): a change starts over
 // presents no closer than the screen's refresh (runSlots), times modes plan no more (slots.h space), rate 3 no faster.
 // -rateCap NO: off, for tests: a backed-up queue and the drain
 static bool rateCap() { static const bool on = ![[NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain][@"rateCap"] isEqual:@"NO"]; return on; }
@@ -2033,9 +2042,10 @@ static void askAt(CVPixelBufferRef a, CVPixelBufferRef b, long pair, const float
     }
     CVPixelBufferRef pa = genIn(a);
     if (pa != a && pa == held(a, kPicKey) && !CVBufferHasAttachment(pa, kPreKey) && !noise::done(pa)) pa = a;
+    bool det = gDetailNow && in == held(b, kSmallKey) && pa == held(a, kSmallKey); // as ask
     framegen::requestAt(pa, in, pair, at, n, gSet.rateBlend ? blocks::kTimeBlend : (gSet.genSmallFast ? blocks::kSmall : 0) | (gSet.genFallback ? blocks::kFallback | blocks::kMean : 0) | (gSet.genSides ? blocks::kSides : 0)
         | (gSet.genOutline ? blocks::kStill | blocks::kBand | blocks::kBorder : 0) | (gSet.genCutGuard ? blocks::kWhole | blocks::kNear : 0)
-        | (gSet.genSharp ? blocks::kCrisp | blocks::kDetail : 0), gap, ready, fullRange(), gSd);
+        | (gSet.genSharp ? blocks::kCrisp | blocks::kDetail : 0), gap, ready, fullRange(), gSd, det ? a : NULL, det ? b : NULL);
 }
 static void dropHeld();
 
@@ -2052,7 +2062,10 @@ static void rateTick(CVPixelBufferRef pb, double arrival, double when, bool repe
         if (k > 0 && fabs(r / k - 1) < 0.002) num = k / gFrameDur;
     }
     double P = rate == 2 && display::period() > 0 ? display::period() : gFrameDur.load();
-    auto key = std::make_tuple(rate, gm, lround(num * 1000), lround(P * 1e7), (bool)gSet.rateBlend, (bool)gSet.rateEven, (int)lround(gSet.rateSnap * 1000), lround(Ps * 1e7), gSet.rateCushion.load(), (bool)gSet.rateEvenLate);
+    // rateCatchUp: rate 2 (its peak) and rate 3 with a cushion (its lattice). not with rateEvenLate: d floats in the
+    // cushion there by design and has no lattice to step on. in the key only where it acts: an idle toggle starts nothing over
+    bool catchAct = gSet.rateCatchUp && !(gSet.rateEvenLate && gSet.rateCushion > 0) && (rate == 2 || (rate == 3 && gSet.rateCushion > 0));
+    auto key = std::make_tuple(rate, gm, lround(num * 1000), lround(P * 1e7), (bool)gSet.rateBlend, (bool)gSet.rateEven, (int)lround(gSet.rateSnap * 1000), lround(Ps * 1e7), gSet.rateCushion.load(), (bool)gSet.rateEvenLate, catchAct);
     int pw = (int)CVPixelBufferGetWidth(pb), ph = (int)CVPixelBufferGetHeight(pb);
     RatePic *a = gRpN ? ratePic(gRpN - 1) : NULL;
     bool resized = a && ((int)CVPixelBufferGetWidth(a->nv) != pw || (int)CVPixelBufferGetHeight(a->nv) != ph);
@@ -2074,6 +2087,8 @@ static void rateTick(CVPixelBufferRef pb, double arrival, double when, bool repe
         // picture only within 2 % of a gap (all: steps up to 45 % off, 5 %: 14 %)
         p.level = gSet.rateEvenLate && p.cushion > 0 && (p.mode == slots::Rate || p.mode == slots::Grid);
         if (p.level) { p.align = false; p.snap = fmin(p.snap, 0.02); }
+        p.catchUp = catchAct; // (catchAct's level is p.level at rates 2, 3)
+        if (gSet.rateCatchUp || gSet.rateYield) gLogPresent = true;
         gLateClk = slots::Clock(); gLateClk.tick = gFrameDur; gLateClk.pause = p.pause; gLateClk.room = p.level ? p.cushion : 0;
         p.floor = 0.002;
         p.budget = rateBudget(gm);
@@ -2089,6 +2104,7 @@ static void rateTick(CVPixelBufferRef pb, double arrival, double when, bool repe
                 gSet.rateBlend ? " (blend)" : "", gSet.rateSnap.load(), gSet.rateEven && !p.level ? ", even content clock" : "", gSet.rateCushion.load(),
                 p.level ? ", late frames evened (content by count, snap 0.02 at most, no lattice)" : gSet.rateEvenLate ? ", late frames evened: idle (needs a cushion and fixed, tick or refresh slots)" : "",
                 gSet.rateEnhanceMade ? ", enhance on made frames too (while the gpu keeps up)" : "");
+        if (gSet.rateCatchUp) logLine("any rate: catch up after a hiccup %s", p.catchUp ? "on" : p.level ? "idle (even late frames holds the delay)" : "idle (rate 2, or rate 3 with ride out)");
     }
     if (rate == 1) { // every tick, repeats too. the slots this long after the tick: the measured budget's, not the start's
         // guess. up at once (a late in-between is a fallback), down only by 2 ms (a budget on the edge of a whole ms)
@@ -2114,7 +2130,7 @@ static void rateTick(CVPixelBufferRef pb, double arrival, double when, bool repe
     long id = gRpN;
     // not taken (its time not past the last one's: a jump of the capture clock): the ring keeps nothing either, else
     // the ring's pair (id - 1, id) and the planner's would differ and every in-between asked for would be thrown away
-    if (!gPl.picture(id, t, !calm, nowSec(), lag)) { CFRelease(nv); return; }
+    if (!gPl.picture(id, t, !calm, nowSec(), lag, arrival)) { CFRelease(nv); return; }
     gRpN++;
     RatePic &r = gRp[id % kRatePics];
     if (r.nv) CFRelease(r.nv);
@@ -2147,7 +2163,7 @@ static void rateShow(const slots::Slot &s, double T) {
     if (!a) return; // nothing yet, or gone from the ring
     netMadeTick();
     gRateShownAt = nowSec();
-    gSlot = {s.kind == slots::Real ? 'r' : s.kind == slots::Hold ? 'h' : 'f', T, s.content, (float)s.t, b ? a->lag + (b->lag - a->lag) * s.t : a->lag};
+    gSlot = {s.kind == slots::Real ? 'r' : s.kind == slots::Hold ? 'h' : 'f', T, s.content, (float)s.t, b ? a->lag + (b->lag - a->lag) * s.t : a->lag, gPl.catchOn ? (float)(gPl.caughtFrom * 1000) : 0.0f};
     if (s.kind == slots::Mix) {
         CVPixelBufferRef mid = b ? framegen::takeAt(s.a, (float)s.t, 1.5) : NULL;
         static const int tlate = rateTest(@"rateTestLate");
@@ -2227,7 +2243,12 @@ static void rateShow(const slots::Slot &s, double T) {
 static void drainLog(const slots::Slot &s, double T) { // the frame log has a row for a slot left out: kind drain, its letter
     int li = gLog ? gLogN.fetch_add(1) : kLogMax;
     if (li < kLogMax) gLog[li] = {"drain", -1, 0, sinceStart(), 0, 0, 0, s.content > 0 ? sinceStart(s.content) : 0, sinceStart(T), (float)s.t,
-                                  s.kind == slots::Real ? 'r' : s.kind == slots::Hold ? 'h' : 'm', {}};
+                                  s.kind == slots::Real ? 'r' : s.kind == slots::Hold ? 'h' : 'm', {}, 0, 0};
+}
+static void yieldLog(char slot, double content, double due, float t, double arrival) { // rateYield: kind yield, y at the end
+    int li = gLog ? gLogN.fetch_add(1) : kLogMax;
+    if (li < kLogMax) gLog[li] = {"yield", -1, arrival > 0 ? sinceStart(arrival) : 0, sinceStart(), 0, 0, 0, content > 0 ? sinceStart(content) : 0, due > 0 ? sinceStart(due) : 0, t, slot, {}, 0, 'y'};
+    gLogPresent = true;
 }
 static void runSlots() {
     double now = nowSec();
@@ -2300,28 +2321,40 @@ static void runSlots() {
         double line = gSet.rate == 2 ? lead + 1.5 * u : 2.5 * u;
         bool behind = drain && ((seen && lag > line) || gCallLate > 1.5 * u);
         gRateLag = seen ? lag : -1;
+        // rateYield, self-timed slots (4, 5): a made one the cap holds past its due (the screen's one a refresh: the real
+        // one after it is held too, a refresh on, and stays so), handed over a quarter refresh late, or due less than
+        // 0.98 of a refresh before the next slot gives its place up, the cap not moved (a backlog of 37-40 ms stayed under
+        // the drain's line after every dropped game frame). the cap and the dues, not the hand-over: that is a ms late
+        // every time at rate 4 on a 100 hz screen, no push
+        double H = fmax(now, T);
+        bool yielded = gSet.rateYield && s.kind == slots::Mix && gPl.p.space > 0 && Ps > 0 && (H - T > 0.25 * Ps || capT - T > 0.02 * Ps || (gSlotT > 0 && gSlotT - T < 0.98 * Ps));
+        if (yielded) { bump(&Stats::yielded); yieldLog('m', s.content, T, (float)s.t, 0); }
         gBehindSince = behind ? (gBehindSince > 0 ? gBehindSince : now) : 0;
         if (gBehindSince > 0 && now - gBehindSince > 0.5 && now - gDrainAt > 0.5) gDrainArmed = true;
         // a held or made one first: up to two real ones go by before a real one is left out (all real: rate = content).
         // half a second between two, so never two in a row
-        if (gDrainArmed && (s.kind != slots::Real || ++gDrainWait > 2)) {
+        if (yielded) { if (gDrainArmed) { gDrainArmed = false; gDrainWait = 0; gDrainAt = now; gBehindSince = 0; } } // the drain's leave-out: this one
+        else if (gDrainArmed && (s.kind != slots::Real || ++gDrainWait > 2)) {
             gDrainArmed = false; gDrainWait = 0; gDrainAt = now; gBehindSince = 0;
             bump(&Stats::drained);
             drainLog(s, T);
         } else { rateShow(s, T); gCallLate = nowSec() - T; }
-        shown(T);
+        if (!yielded) shown(T);
     }
     double next = gSlotT;
     if (gPendT > 0 && (next <= 0 || capT < next)) next = capT;
     if (keep > 0 && (next <= 0 || keep < next)) next = keep;
     gNextDue = next > 0 ? next : gRateShownAt > 0 ? gRateShownAt + gPl.p.pause : 0; // nothing up yet: the next tick
+    static bool catching; // rateCatchUp: one line a catch-up, when it starts
+    if (gPl.catchOn && !catching) logLine("any rate: catching up, d %.1f -> %.1f ms", gPl.caughtFrom * 1000, gPl.catchTo * 1000);
+    catching = gPl.catchOn;
     os_unfair_lock_lock(&gLock);
     static long thin; static double thinAt; // the times modes thinned a gap in the last 2 s
     if (gPl.thinned != thin) { thin = gPl.thinned; thinAt = now; }
     double scr = (gRateCapped || (thinAt > 0 && now - thinAt < 2)) && display::period() > 0 ? 1 / display::period() : 0;
     gRi = {true, gSet.rate, gPl.why, gPl.rises, gPl.steps, gPl.late, gPl.pauses, gPl.held, gPl.p.num, gPl.d, gPl.p.budget, gPl.p.mode == slots::Grid ? gGridP : gPl.p.mode == slots::Rate ? gPl.per() : gRateUnit, scr, gRateLag, screenP() > 0 ? 1 / screenP() : 0, gPl.p.cushion,
            gPl.p.level, gLateClk.s > 0 ? gLateClk.P / gLateClk.s : 0, gLateClk.lag, gLateClk.byCount, gLateClk.byArrival, gLateClk.capped,
-           gNetState, gNetTrips, gNetGpu, gRateUnit * 1000, gNetLate, gNetUntil > now ? gNetUntil - now : 0};
+           gNetState, gNetTrips, gNetGpu, gRateUnit * 1000, gNetLate, gNetUntil > now ? gNetUntil - now : 0, gPl.p.catchUp, gPl.caught, gPl.peakSkip};
     os_unfair_lock_unlock(&gLock);
 }
 
@@ -2463,7 +2496,8 @@ static void tick(CVPixelBufferRef pb, double arrival, double when, bool repeat, 
     if (!genOk || sm) ch = (ch & ~(kPreD | kPreE)) | ((ch & kPreD) ? kPostD : 0) | ((ch & kPreE) ? kPostE : 0);
     if ((ch & kPreN) && genOk && (sm || !early)) ch = (ch & ~kPreN) | kPreNSide;
     gCh = ch;
-    if (gSet.gpuAwake && ((effEnhance() && effEnhance() <= nets::count()) || (gm && genOk))) awake::touch(); // gpu work for every frame: a net, or the second generator
+    gDetailNow = sm == 1 && gSet.genDetail && detail::usable() && !(ch & (kPreN | kPreNSide)); // the noise filter: real frames are shown filtered, the raw detail would be grain in made ones only
+    if (gSet.gpuAwake && ((effEnhance() && effEnhance() <= nets::count()) || (gm && genOk) || (gDetailNow && genOk))) awake::touch(); // gpu work for every frame: a net, the second generator, gendetail
     if (rp) { if (plainNv) { CFRelease(plainNv); plainNv = NULL; } if (gHlFor && !(genOk && gSet.hudLock)) lockDrop(); rateTick(pb, arrival, when, repeat, changed, genOk, gm); return; }
     if (prevNv && (CVPixelBufferGetWidth(prevNv) != CVPixelBufferGetWidth(pb) || CVPixelBufferGetHeight(prevNv) != CVPixelBufferGetHeight(pb))) dropHeld();
     if (gHlFor && !(genOk && gSet.hudLock)) lockDrop();
@@ -2513,6 +2547,15 @@ static void tick(CVPixelBufferRef pb, double arrival, double when, bool repeat, 
         pre(nv, true);
         if (gSet.hudLock) lockUpdate(nv);
         newRun++; repeatRun = 0;
+        // rateYield: of the last 64 new frames, those a tick after the one before. near 60 on after 59 of 64 for 60
+        // frames in a row (about 55 fps and up), off under 54 (about 51): at 52 fps and less it gained nothing, an
+        // in-between now and then not was a refresh's step back and forth (simulated)
+        // only while it is on: off, it starts over (64 new frames before near 60 can be on again)
+        static uint64_t nearRing; static int nearN, nearUp; static double nearLast; static bool nearOn;
+        if (gSet.rateYield) {
+            nearRing = nearRing << 1 | (when - nearLast < 1.5 * gFrameDur); nearLast = when; nearN += nearN < 64;
+            int k = __builtin_popcountll(nearRing); nearUp = k >= 59 ? nearUp + 1 : 0; nearOn = nearN >= 64 && (nearOn ? k >= 54 : nearUp >= 60);
+        } else if (nearN) { nearN = nearUp = 0; nearOn = false; }
         // see deep: the held frame is shown first. the same on the early schedule when pre stages have pushed the
         // budget past a frame time: the held real frame is then due after this one has come in
         if ((deep || (gCh & (kPreN | kPreD | kPreE))) && curNv && gRealDue > 0 && gMidDue == 0 && !nextNv) {
@@ -2552,6 +2595,19 @@ static void tick(CVPixelBufferRef pb, double arrival, double when, bool repeat, 
             genAsked = false;
             gMidDue = gRealDue = gNextDue = 0;
             bump(&Stats::genSkipped);
+            show(prevNv, arrival);
+            return;
+        }
+        // rateYield, early schedule near 60 (nearOn): after a dropped frame the in-between would go up at when + budget,
+        // this frame with the next one when that comes, and the next one a refresh late (for good at a matched screen).
+        // none asked, this one straight up, as through does. the early schedule as chosen, not the deep path's (its
+        // timing is the stages', untried). a pair not calm asks nothing anyway: left as it was
+        if (gSet.early && !deepWanted() && gSet.rateYield && calm && nearOn) {
+            if (prevNv) CFRelease(prevNv);
+            prevNv = nv; prevArrival = arrival; prevCounted = true;
+            genAsked = false;
+            gMidDue = gRealDue = gNextDue = 0;
+            bump(&Stats::yielded); yieldLog('-', 0, 0, 0.5f, arrival);
             show(prevNv, arrival);
             return;
         }
@@ -2810,18 +2866,20 @@ void stopThread() {
     if (!gStopped || gQuit.exchange(true)) return;
     dispatch_semaphore_signal(gWake);
     dispatch_semaphore_wait(gStopped, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+    if (gSet.rateCatchUp || gSet.rateYield) gLogPresent = true; // on at the end: the columns too, even if nothing fired
     if (FILE *f = gLog ? fopen(gLogPath.UTF8String, "w") : NULL) {
-        fprintf(f, gLogRate ? "kind,frame,arrival,present,presented,gpu,gen,content,due,t,slot,pair,pgap,vx,vy,vlen,err,unfit,fall\n" : "kind,frame,arrival,present,presented,gpu,gen\n");
+        fprintf(f, gLogRate ? "kind,frame,arrival,present,presented,gpu,gen,content,due,t,slot,pair,pgap,vx,vy,vlen,err,unfit,fall%s\n" : "kind,frame,arrival,present,presented,gpu,gen%s\n", gLogPresent ? ",catch,yield" : "");
+        auto tail = [](const LogRow &r) { static char s[32]; if (gLogPresent) snprintf(s, sizeof s, ",%.1f,%s", r.catchMs, r.yield ? "y" : ""); else s[0] = 0; return std::string(s); };
         auto num = [](float v, const char *fmt) { static char s[32]; if (std::isfinite(v)) snprintf(s, sizeof s, fmt, v); else s[0] = 0; return std::string(s); };
         for (int i = 0, n = std::min(gLogN.load(), kLogMax); i < n; i++)
-            if (!gLogRate) fprintf(f, "%s,%d,%.5f,%.5f,%.5f,%.3f,%.2f\n", gLog[i].kind, gLog[i].frame, gLog[i].arrival, gLog[i].present, gLog[i].presented, gLog[i].gpu, gLog[i].gen);
+            if (!gLogRate) fprintf(f, "%s,%d,%.5f,%.5f,%.5f,%.3f,%.2f%s\n", gLog[i].kind, gLog[i].frame, gLog[i].arrival, gLog[i].present, gLog[i].presented, gLog[i].gpu, gLog[i].gen, tail(gLog[i]).c_str());
             else {
                 fprintf(f, "%s,%d,%.5f,%.5f,%.5f,%.3f,%.2f,%.5f,%.5f,%.4f,%c,", gLog[i].kind, gLog[i].frame, gLog[i].arrival, gLog[i].present, gLog[i].presented, gLog[i].gpu, gLog[i].gen,
                         gLog[i].content, gLog[i].due, gLog[i].t, gLog[i].slot ? gLog[i].slot : '-');
                 const framegen::Figures &g = gLog[i].fig; // empty where none: not a made frame, or no figures
-                if (g.pair <= 0) fprintf(f, ",,,,,,,\n");
-                else fprintf(f, "%ld,%s,%s,%s,%s,%s,%s,%s\n", g.pair, num(g.gapMs, "%.2f").c_str(), num(g.vx, "%.2f").c_str(), num(g.vy, "%.2f").c_str(), num(g.len, "%.2f").c_str(),
-                             num(g.err, "%.5f").c_str(), num(g.unfit, "%.4f").c_str(), g.fall >= 0 ? num(g.fall, "%.4f").c_str() : "");
+                if (g.pair <= 0) fprintf(f, ",,,,,,,%s\n", tail(gLog[i]).c_str());
+                else fprintf(f, "%ld,%s,%s,%s,%s,%s,%s,%s%s\n", g.pair, num(g.gapMs, "%.2f").c_str(), num(g.vx, "%.2f").c_str(), num(g.vy, "%.2f").c_str(), num(g.len, "%.2f").c_str(),
+                             num(g.err, "%.5f").c_str(), num(g.unfit, "%.4f").c_str(), g.fall >= 0 ? num(g.fall, "%.4f").c_str() : "", tail(gLog[i]).c_str());
             }
         fclose(f);
     }

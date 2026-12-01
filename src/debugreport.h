@@ -17,5 +17,6 @@ int scrubTest();                             // --self-test: prints each case, r
 int settingsTest();                          // --self-test: which saved values count as changed, the per-source labels
 std::string shortId(const std::string &id);  // a source id as far as it may be shown
 std::string idHash(const std::string &id);   // "#3fa2": tells two devices apart without showing the id
+std::string outLabel(const std::string &uid); // audio > output's setting for the report: "automatic" or its hash, never the uid
 std::string access(bool commandLine);        // camera / microphone permission, whether the app's signature verifies
 }

@@ -309,6 +309,10 @@ SPDX-License-Identifier: LGPL-3.0-or-later
   searched on the coarsest level, as a start vector for fast pans, and, per pixel, a check of whether the frame
   before and the one after agree on what moves there, the side that does not counting less. no zerofg code is
   included; written from a study that read zerofg's shaders.
+- **catch up after a hiccup and made frames give way** (`src/slots.h`, `src/renderer.mm`) follow two rules of zerofg
+  1.2.2's presenter (same project and licence): step back to the earliest schedule that still holds once the output
+  has settled later than it needs, and let a made frame give up its refresh rather than push a real one to the next.
+  no zerofg code is included; written from a description of the method.
 - **skip only after a lasting backlog** (`src/renderer.mm`) follows the idea of the frame pacer in moonlight
   (https://github.com/moonlight-stream/moonlight-qt, gpl-3.0): a frame is dropped to catch up only when the queue
   has stayed behind over a window of time, not at the first late frame. no moonlight code is included.
@@ -338,6 +342,17 @@ SPDX-License-Identifier: LGPL-3.0-or-later
   credited, by its own means (a cost z-buffer over the pair, smoothed). the sharper resampling is the keys cubic at
   a = -0.75, a textbook kernel. find small fast things, keep the followed character whole and the detail step are
   meyra's own. the thresholds and the code are meyra's own; no code of another project is included.
+- **bring back detail from the real frames** (`src/detail.mm`) follows the method of playglide
+  (https://github.com/eliosxie/PlayGlide, gpl-3.0): apple's interpolator works on a small copy and its middle frame
+  is enlarged; media engine motion vectors between the two small frames (16×16 blocks, multi-pass search, as playglide
+  sets them up); the real frames' fine detail (full sample minus small sample at the same place) carried into the
+  middle frame along them, as much as the vectors are trusted; the result held between the middle frame and the real
+  samples; real pixels where nothing moved (a vector about none and the two real frames agreeing); and a round trip
+  test of the vectors (trust only vectors that come back), whose ramp from one to two allowed misses is playglide's. written fresh for meyra from the method; no playglide code
+  is included. meyra's own: the vectors refined on the full size frames, the trust taken from how well the two full
+  size frames match along them, the form of the still test (the tile's refined vector, how much worse no motion
+  fits the tile, then each pixel's difference), the order and structure of the shaders, and the numbers, tuned on
+  meyra's test clips.
 - **side bars** (`src/sidefill.mm`, `src/canvas.mm`, `src/letterbox.mm`): the glow follows the ambient modes of players
   and tvs (blurred, dimmed, time-smoothed edge fill), and blurrier and darker further out as the papers on foveated
   video extrapolation describe (avraham and schechner, ieee jstsp 2011; aides et al., iccp 2011). the glow with past

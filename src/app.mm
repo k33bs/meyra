@@ -9,11 +9,13 @@
 #import <ImageIO/ImageIO.h>
 #include "audio.h"
 #include "audiomatch.h"
+#include "audioout.h"
 #include "awake.h"
 #include "capcheck.h"
 #include "common.h"
 #include "display.h"
 #include "framegen.h"
+#include "detail.h"
 #include "flyhigh.h"
 #include "blocks.h"
 #include "superres.h"
@@ -56,9 +58,19 @@ static NSString *ns(const std::string &s) { return @(s.c_str()); }
 - (void)say:(NSString *)t;               // a hint line that no command's table row covers
 - (NSScreen *)reportScreen;              // the debug report's parts from the running app
 - (void)reportLive:(const std::function<void(const char *, const std::string &)> &)section;
+- (void)fillOutMenu:(NSMenu *)m;         // audio > output, as the devices are now
 @end
 
 static AppDelegate *gApp;
+
+// audio > output's own delegate: filled when it opens. it has no key equivalents, so appkit does not fill it (a full
+// device enumeration) on every key-equivalent lookup
+@interface OutMenuDelegate : NSObject <NSMenuDelegate>
+@end
+@implementation OutMenuDelegate
+- (void)menuNeedsUpdate:(NSMenu *)m { [gApp fillOutMenu:m]; }
+- (BOOL)menuHasKeyEquivalent:(NSMenu *)m forEvent:(NSEvent *)e target:(id *)t action:(SEL *)a { return NO; }
+@end
 static std::string reportText(AppDelegate *app);
 
 static NSString *const kCmp[] = {@"off", @"left | right", @"above / below", @"diagonal", @"side by side", @"stacked", @"stage strips", @"same strip"};
@@ -81,6 +93,9 @@ static NSString *netMadeName(const renderer::RateInfo &ri) {
     if (ri.net == 3) return [NSString stringWithFormat:@"stepped aside: gpu %.1f ms a frame of a %.1f ms slot%@, again in %.0f s", ri.netGpu, ri.netSlot, ri.netLate > 0.02 ? [NSString stringWithFormat:@", %.0f %% made late", ri.netLate * 100] : @"", ri.netAgain];
     return ri.netGpu > 0 ? [NSString stringWithFormat:@"on, gpu %.1f ms a frame of %.1f", ri.netGpu, ri.netSlot] : @"on";
 }
+// made frames give way (rateYield) can act: rates 4 and 5, or rate 0 on the early schedule with frame generation on,
+// not in turns (the deep path: its timing is the stages', give way stays out of it)
+static bool yieldActs() { return rateRuns() ? gSet.rate == 4 || gSet.rate == 5 : !gSet.rate && effFrameGen() && framegen::available() && gSet.early && !renderer::deepNow(); }
 static NSString *cushionName() { int c = gSet.rateCushion; return c == 1 ? @"one tick (+17 ms)" : c == 2 ? @"two ticks (+33 ms)" : c == 3 ? @"three ticks (+50 ms)" : @"off"; }
 static NSString *rateText() {
     int r = gSet.rate;
@@ -243,6 +258,8 @@ static const Tip kTips[] = {
     {"gensmall:2", 0, "apple's interpolator gets a copy at 1344x768 and the result is scaled back up: about 6 ms instead of 11 a frame, softer. 1080p sources only"},
     {"gensmall:1", 0, "apple's interpolator gets a copy at 1280x720, its fast size, and the result is scaled back up: about 4 ms instead of 11 a frame, the softest generated frames. 1080p sources only"},
     {"gensmall", "generate at", "the size apple's interpolator works at. smaller is quicker and softer, real frames are not touched. 1080p sources only"},
+    {"gendetail", "detail from the real frames", "with generate at 1280x720 only: the made frame is enlarged and the fine detail of the two real frames is moved into it along motion vectors from the media engine, where the two real frames agree along them. on calmer pictures ahead of 1536x864, on fast camera turns about level with it, softer than full size. still areas can shimmer more than without it. about half a ms more a frame than 1280x720 alone, the slowest about 1 ms more. 1080p sources only, macos 26, idle while the noise filter is on (experimental). shift + t turns it on and off, on also sets 1280x720"},
+    {"gentrust", "only vectors that come back", "with detail from the real frames: a second vector field the other way, and a side whose vector does not come back gives no detail. measured on test clips: no gain, a hair worse. for looking at by eye (experimental)"},
     {"#Generate At", 0, "the size apple's interpolator works at. smaller is quicker and softer, real frames are not touched. 1080p sources only"},
     {"gendeadline:0", 0, "early schedule: a generated frame is waited for as long as the slowest recent one took, and never less than 12 ms. few late frames, more delay than a quick generator needs"},
     {"gendeadline:1", 0, "early schedule: a generated frame is waited for as long as 95 in 100 of the last 120 took, plus 2 ms. less delay with a quick generator, the slow few come too late"},
@@ -271,6 +288,8 @@ static const Tip kTips[] = {
     {"ratecushion:3", 0, "three signal ticks held on purpose, +50 ms at 60 hz: a 30 fps game that misses two frames in a row (a 100 ms gap) holds one slot, not two, and one that misses one and a half (83 ms) none. for games whose misses come in pairs"},
     {"#Ride Out Dropped Frames", 0, "delay held on purpose so that a game frame that comes one to three ticks late (the game dropped a frame or two) is still in time: no hold and no catch-up, the longer gap is filled with made frames at even steps. the price is that delay all the time: +17 ms a tick at a 60 hz signal, 20 ms at 50 hz (experimental)"},
     {"rateevenlate", "even out late frames", "output rate, with ride out dropped frames: a game frame that comes late is shown one frame's step after the one before, not by when it came. most games at 30 fps move their picture a fixed step a frame, late or not (measured: a 50 ms frame moved as far as a 33 ms one), and by arrival such a frame crawls at two thirds speed for three refreshes, a rattle on near detail while turning. the content then plays a little slower while the game is late, the speed eased over a third of a second, and the delay floats inside the cushion. costs about a tick and a half more delay at the same cushion, and nearly every frame is a made one. wrong for a game that catches up after a late frame (moves by the time passed): that one gets the rattle instead. a missed frame (66 ms and more) and a freeze go by arrival as before (experimental)"},
+    {"ratecatchup", "catch up after a hiccup", "output rate 2, or 3 with ride out dropped frames: after a hiccup of ours (meyra late with a frame, a short stall; a capture that delivers late is not ours and does not count) the delay can stay a refresh higher than it needs, for good on rate 3 and up to 30 s on rate 2. rate 2: the hiccup's frame is kept out of what the delay follows, it comes back in seconds. rate 3: it steps back to the earliest delay that still holds: after two seconds a refresh over it, down over a third of a second, the content that long 5 % slower. at most once in 5 s, only where the most budget of the last minute fits, and twice the wait (up to 5 minutes) each time the delay had to rise again within 30 s. it stands aside while hiccups come in a series (a second within a minute) until two quiet minutes. the delay it keeps may sit up to a tenth of a refresh (1.7 ms at 60 hz) under what ride out asks for, never under the most a frame needed lately. greyed with even out late frames on: the delay floats in the cushion there by design (experimental)"},
+    {"rateyield", "made frames give way", "a made frame that would push the next game frame to a later refresh is left out: game frames are never shown later because of a made one. it trades made frames for delay. rates 4 and 5: a made frame the screen's one a refresh would hold past its due goes. on a game that drops a frame a second about 3 % (rate 4) to 8 % (rate 5) of the made frames go, the delay to the glass from 61-73 to 53-61 ms (simulated); the wait moves to the screen's queue, one more frame there. rate 0 on the early schedule (not in turns) with a game at 55 fps and up, held a second (off again under about 51): the frame after a dropped one goes up at once without an in-between, 53 to 36 ms (simulated); a game that swings between 45 and 60 gets a refresh's step at each swing down. rates 2 and 3 have one slot a refresh and never push: greyed there (experimental)"},
     {"rateenhancemade", "enhance made frames", "output rate: the enhance net keeps running while made frames go up, on every frame that goes up, made or real. without it the net steps aside as soon as more than one frame in ten is made, and with even out late frames nearly every frame is: the picture loses the net's sharpness. the net then runs on twice as many frames or more, a 6x16 net at 1080p costs several ms each; when the gpu cannot keep up (a frame's gpu time past nine tenths of a slot, or made frames coming late) it steps aside for 15 s on all frames and tries again, longer each time. with enhance real frames only, made frames get the net itself here, not the real frame's kept change. a net in the chain before frame generation needs none of this (experimental)"},
     {"ratecushion", "ride out dropped frames", "output rate: delay held on purpose so that a game frame that comes late (the game dropped one) is still in time: no hold and no catch-up, the longer gap is filled with made frames at even steps. the price is that delay all the time: +17 ms a tick at 60 hz, 20 ms at 50 hz (experimental)"},
     {"ratesnap", "real frames", "output rate, where the screen's rate is not a whole multiple of the source's (30 fps on 100 hz, 25 on 60): how many pictures go up as themselves instead of a made frame a little off their time. more real pictures: fewer made ones and their faults, a little less even motion, as a real one is shown up to a few ms from its own time. a whole multiple (30 on 60 or 120) shows them all whatever this says (experimental)"},
@@ -357,6 +376,11 @@ static const Tip kTips[] = {
     {"trim-", "audio", "the sound 5 ms earlier, for when lips and voices are off"},
     {"trim+", "audio", "the sound 5 ms later, for when lips and voices are off"},
     {"trim0", "audio", "back to the measured delay, no nudge"},
+    {"audioout", "audio output", "where the sound plays. automatic follows the output chosen in system settings. a chosen device is kept: while it is not connected the default plays, and it plays again when it is back. switching keeps the picture running"},
+    {"#Output", 0, "where the sound plays. automatic follows the output chosen in system settings. a chosen device is kept: while it is not connected the default plays, and it plays again when it is back. switching keeps the picture running"},
+    {"volume+", "volume", "meyra's own volume one step up (5 %), not the mac's. recordings keep the full level"},
+    {"volume-", "volume", "meyra's own volume one step down (5 %), not the mac's. recordings keep the full level"},
+    {"audiomute", "mute", "meyra's sound off and on again, the mac's volume is left alone. recordings keep the sound. every start is unmuted"},
     {"refresh:0", 0, "the display's mode is left alone"},
     {"refresh:1", 0, "the display is only switched when its rate is not a multiple of the source's, and only while meyra runs"},
     {"refresh:2", 0, "the display runs at the source's rate while meyra runs"},
@@ -476,6 +500,13 @@ static int nextUpscale(int u, bool srThere) {
     int n = (((u % 6) + 6) % 6 + 1) % 6;
     return n == 2 && !srThere ? 3 : n;
 }
+// shift + t: why bring back detail cannot go on now, null when it can. w 0: no picture yet, it may still be 1080p
+static const char *detailKeyWhy(bool pass, bool usable, const char *note, bool fgThere, int model, int w, int h) {
+    return pass ? "does nothing while plain passthrough is on" : !usable ? note : !fgThere ? "frame generation is not on this mac"
+         : model ? "apple's generator only (I chooses it)" : w && (w != 1920 || h != 1080) ? "1080p sources only" : nullptr;
+}
+// on, but nothing to see yet: said after "on"
+static const char *detailKeyIdle(bool noise, bool frameGen) { return !frameGen ? ", idle: frame generation off (G)" : noise ? ", idle: noise filter on" : ""; }
 
 // overlay text: a label and its parts, wrapped so that nothing is wider than the picture. the renderer draws the
 // overlay at its own size, what does not fit is cut off
@@ -674,7 +705,11 @@ static double stretchX(double f, float r, float c) {
     else if (ev.keyCode == 49) { if (!ev.isARepeat) [gApp command:@"freeze"]; } // space
     else if ((ev.keyCode == 36 || ev.keyCode == 76) && (gSet.genModel == 1 || gSet.genModel == 2) && framegen::available() && !flyhigh::complete()) { if (!ev.isARepeat) [gApp command:[NSString stringWithFormat:@"genget:%d", gSet.genModel.load()]]; } // return: while the second generator is chosen and missing
     else if (digit >= 0) [gApp command:[NSString stringWithFormat:(ev.modifierFlags & NSEventModifierFlagShift) ? @"presetsave:%d" : @"preset:%d", digit ? digit : 10]];
+    else if (ev.keyCode == 126 || ev.keyCode == 69) [gApp command:@"volume+"]; // up arrow, number pad plus. held: repeats
+    else if (ev.keyCode == 125 || ev.keyCode == 78) [gApp command:@"volume-"]; // down arrow, number pad minus
     else if (ev.keyCode == 39 && !map[k]) [gApp command:@"trim+"]; // the apostrophe's place: a french keyboard has the apostrophe on the 4, which is a preset
+    else if (ev.keyCode == 42 && !map[k]) { if (!ev.isARepeat) [gApp command:@"audiomute"]; } // the backslash's place, by the return key on every layout
+    else if ([k isEqual:@"T"] && (ev.modifierFlags & NSEventModifierFlagShift)) { if (!ev.isARepeat) [gApp command:@"gendetail:key"]; } // shift + t, by what the key types like t itself
     else if (map[k]) [gApp command:map[k]]; // before the slash's place: dvorak types z there, turkish and russian a full stop
     else if (ev.keyCode == 44 || ev.keyCode == 75 || [k isEqual:@"/"] || [k isEqual:@"?"]) [gApp command:(ev.modifierFlags & NSEventModifierFlagShift) ? @"compare-" : @"compare+"]; // slash by what the key types or where it is, and the number pad's
     else if (k.length == 1 && [k characterAtIndex:0] >= '0' && [k characterAtIndex:0] <= '9') [gApp command:[NSString stringWithFormat:@"preset:%d", k.intValue ? k.intValue : 10]]; // the number pad
@@ -727,6 +762,7 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     double _hintUntil;
     double _videoDelay, _noiseMs;
     NSMenu *_sourceMenu;
+    NSMenu *_outMenu;
     std::string _curDefaultFormat;
     bool _updating;
     NSPopUpButton *_pickLayout;
@@ -798,6 +834,14 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
             }
     [_win makeKeyAndOrderFront:nil];
     [_win makeFirstResponder:_view];
+    // shift + t goes to the picture before the menu: the menu item shows the key, and while it is greyed it would take
+    // the key and say nothing. the picture's key says why
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
+        if (e.window != self->_win || self->_win.firstResponder != self->_view || !(e.modifierFlags & NSEventModifierFlagShift)
+            || (e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption)) || ![e.charactersIgnoringModifiers isEqual:@"T"]) return e;
+        [self->_view keyDown:e];
+        return nil;
+    }];
     [_view fit];
     // activate (hidden): a test window that stays behind the others is never put on screen, and nothing about the display can be measured
     if (!gArgs.test || [NSUserDefaults.standardUserDefaults boolForKey:@"activate"]) [NSApp activateIgnoringOtherApps:YES];
@@ -943,6 +987,8 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     // replay has no sound; capture sources start the output now so it is ready when the first packet comes
     _sourceAudio = id.rfind("replay:", 0) != 0 && gSet.audio;
     audio::setMute(muteOutput());
+    audio::setOutput(gSet.audioOut); // nothing runs yet: start() takes it
+    audio::setGain(gSet.audioVol, gSet.audioMute);
     if (_sourceAudio && !audio::start(kAudioIoFrames)) logLine("audio output could not start");
     std::string err;
     logLine("source: %s (%s)", _sourceName.c_str(), id.c_str());
@@ -1025,6 +1071,7 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     { AudioInputInfo ai = _source ? _source->audioInput() : AudioInputInfo();
       audio::setInput(ai.state == 1 ? ai.name + ", " + ai.how : "");
       if (!ai.name.empty() && std::find(_audioNames.begin(), _audioNames.end(), ai.name) == _audioNames.end()) _audioNames.push_back(ai.name); }
+    audio::follow(); // a chosen output that went or came back. automatic: nothing to do
     audio::retarget(_videoDelay > 0 ? _videoDelay : kDefaultVideoDelay, gSet.audioTrim, !gSet.audio || muteOutput());
 
     int w, h, fw, fh, up;
@@ -1048,7 +1095,12 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     [self checkStarved:s];
     // what to tell the user when there is no picture
     if (s.in > 0 && _source) { // not the last frames of a source that was just stopped: its message stays
-        if (!_hadFrames) { _hadFrames = true; [self applyRefresh]; }
+        if (!_hadFrames) {
+            _hadFrames = true;
+            [self applyRefresh];
+            // turned down and saved: said once over the first picture, not over a line already up
+            if (_sourceAudio && audioout::percent(gSet.audioVol) < 100 && !(_hint && nowSec() < _hintUntil)) [self showVolume];
+        }
         static bool fmtOk = true; // the source's format decides whether rate 2 can run: match display refresh follows it
         if (renderer::rateSourceOk() != fmtOk) { fmtOk = !fmtOk; if (gSet.rate == 2) [self applyRefresh]; }
         [self showMessage:nil];
@@ -1129,6 +1181,9 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
                 ri.even ? [NSString stringWithFormat:@" | late frames evened: speed %.3f level %.1f ms, by count %ld by arrival %ld kept under the cushion %ld", ri.speed, ri.level * 1000, ri.counted, ri.byArrival, ri.capped].UTF8String : "",
                 !ri.net ? "" : [NSString stringWithFormat:@" | enhance on made frames: %s, gpu %.1f ms a frame (p95) of a %.1f ms slot, made late %.1f %%, stepped aside %d times%@", ri.net == 1 ? "on" : ri.net == 2 ? "idle (enhance is off)" : ri.net == 4 ? "idle (no net after the interpolator in the chain)" : "stepped aside",
                                                            ri.netGpu, ri.netSlot, ri.netLate * 100, ri.netTrips, ri.net == 3 ? [NSString stringWithFormat:@", again in %.0f s", ri.netAgain] : @""].UTF8String);
+    if (gSet.rateCatchUp || gSet.rateYield) // the two switches: what they did this second
+        logLine("   rate: catch up %s, %ld caught, %ld late pictures kept out of the peak | made give way %s, %d given up", !gSet.rateCatchUp ? "off" : ri.on && ri.catchUp ? "on" : "idle",
+                ri.on ? ri.caught : 0L, ri.on ? ri.lateOut : 0L, !gSet.rateYield ? "off" : yieldActs() ? "on" : "idle", s.yielded);
     if (s.stageN) logLine("   stages %s | their sum %.2f of %.2f ms, the gpu time of the %d command buffers measured", [[self stageParts:s] componentsJoinedByString:@"  "].UTF8String,
                           [self stageSum:s], s.stageCb, s.stageN);
     if (_hasCap) logLine("   capture %s", [self capText].UTF8String); // system capture: what the device itself delivered
@@ -1139,7 +1194,7 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
 // the sound line for the overlay and the log. a system capture source without an audio input says so and where to
 // pick one, instead of the output's "no sound coming in"
 - (NSString *)soundText {
-    if (!audio::running()) return @"off";
+    if (!audio::running()) return audio::stalled() ? @"nothing plays: the output did not start, tried again" : @"off";
     AudioInputInfo ai = _source ? _source->audioInput() : AudioInputInfo();
     if (ai.state == 2)
         return ai.off == 1 ? @"no audio input: set to none in source > audio input"
@@ -1322,7 +1377,7 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
         NSString *rt = rateOn ? [@"output rate: " stringByAppendingString:rateText()] : nil;
         if (rt && why && gSet.rate == 6) [o addObject:[NSString stringWithFormat:@"frame generation (%@)", rt]]; // nothing in between is what was asked
         else if (!why) [o addObject:[NSString stringWithFormat:@"frame generation (%@%@%@%@%@%@)", rt ?: renderer::deepNow() ? @"in turns" : gSet.early ? @"early" : @"tick", by,
-                               renderer::genSmallNow() ? [NSString stringWithFormat:@", at %dp", kGenSmallH[renderer::genSmallNow()]] : @"", gSet.hudLock ? @", hud lock" : @"", gSet.cutTest ? @", cut test" : @"",
+                               renderer::genSmallNow() ? [NSString stringWithFormat:@", at %dp%@", kGenSmallH[renderer::genSmallNow()], renderer::detailNow() && detail::usable() ? gSet.genTrust ? @", detail, trust" : @", detail" : @""] : @"", gSet.hudLock ? @", hud lock" : @"", gSet.cutTest ? @", cut test" : @"",
                                gSet.hudN ? [NSString stringWithFormat:@", %d hud area%s", gSet.hudN.load(), gSet.hudN == 1 ? "" : "s"] : @""]];
         else if ([why isEqual:@"starting"]) [o addObject:@"frame generation starting"];
         else [o addObject:[@"frame generation idle: " stringByAppendingString:[why componentsSeparatedByString:@" ("].firstObject]];
@@ -1501,10 +1556,12 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
     renderer::RateInfo ri = renderer::rateInfo(); // (the cushion: part of the delay, held on purpose to ride out dropped frames)
     put([NSString stringWithFormat:@"%d fps in, %d new   delay %.0f ms%@   gpu %@", s.in, s.real, delay,
                                    ri.on && ri.cushion > 0 && delay > 0 ? [NSString stringWithFormat:@" (%.0f held for drops)", ri.cushion * 1000] : @"", gpuT], dim);
+    if (gSet.audioMute) put(@"   muted", idleC); // meyra's own volume, only when it is not full
+    else if (audioout::percent(gSet.audioVol) < 100) put([NSString stringWithFormat:@"   vol %d %%", audioout::percent(gSet.audioVol)], dim);
     if (ri.on) { // any rate: what went up this second, by kind. nearer real: the in-between was never asked for
         int all = s.slotReal + s.slotGen + s.slotLate + s.slotFall + s.slotHold;
         put([NSString stringWithFormat:@"   out %d /s: %d real %d made %d nearer real %d late %d held%@%@%@", all, s.slotReal, s.slotGen, s.slotFall, s.slotLate, s.slotHold,
-                                       s.drained ? [NSString stringWithFormat:@" %d left out", s.drained] : @"",
+                                       s.drained || s.yielded ? [NSString stringWithFormat:@" %d left out", s.drained + s.yielded] : @"",
                                        ri.even ? [NSString stringWithFormat:@", late evened: %.1f %% speed, %+.0f ms", ri.speed * 100, ri.level * 1000] : @"",
                                        ri.screen > 0 ? [NSString stringWithFormat:@", the screen takes %.0f /s", ri.screen] : ri.hz > 0 ? [NSString stringWithFormat:@", screen %.2f hz", ri.hz] : @""], dim);
         NSString *note = [self rateNote:s] ?: why ? [@"not generating: " stringByAppendingString:why] : nil;
@@ -1545,6 +1602,13 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
         int smallSt = !gSet.genSmall ? kOff : renderer::genSmallNow() ? kOn : kIdle, hudN = gSet.hudN;
         renderer::RateInfo netRi = renderer::rateInfo(); // rateEnhanceMade's row
         NSString *smallT = !gSet.genSmall ? @"full size" : [NSString stringWithFormat:@"%d×%d%@", kGenSmallW[gSet.genSmall], kGenSmallH[gSet.genSmall], smallSt == kIdle ? @", idle" : @""];
+        // gendetail: on while generate at 1280x720 runs without the noise filter. how many pairs came back small (late vectors) since launch
+        int detSt = !gSet.genDetail ? kOff : renderer::detailNow() && detail::usable() && genSt == kOn ? kOn : kIdle;
+        int dw, dh, dfw, dfh, dup;
+        renderer::lastSize(dw, dh, dfw, dfh, dup);
+        NSString *detT = !gSet.genDetail ? @"off" : !detail::usable() ? @"idle: not on this mac" : gSet.genSmall != 1 ? @"idle: needs 1280×720" : dw && (dw != 1920 || dh != 1080) ? @"idle: 1080p sources only"
+                       : effNoise() ? @"idle: noise filter on" : framegen::model() ? @"idle: apple's generator only" : detSt == kIdle ? @"idle" : detail::skipped() ? [NSString stringWithFormat:@"on, %ld small", detail::skipped()] : @"on";
+        int trustSt = !gSet.genTrust ? kOff : detSt == kOn ? kOn : kIdle;
         // the two only act on the early schedule resp. a screen quicker than the source: amber when chosen and idle
         bool usual = gSet.genDeadline == 1, dlOn = genSt == kOn && (gSet.early || renderer::deepNow()), byRate = renderer::rateInfo().on; // the output rate decides: its own budget and holds
         NSString *dlT = [NSString stringWithFormat:@"%@%@", dlOn ? usual ? @"usual" : @"slowest" : usual ? @"by the usual" : @"by the slowest", dlOn ? [NSString stringWithFormat:@", %.1f ms", renderer::genBudgetMs()] : usual ? @", idle" : @""];
@@ -1613,6 +1677,8 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
             {_view.marking ? kOn : !hudN ? kPick : genSt == kOn ? kOn : kIdle, @"Q", @" hud areas", _view.marking ? @"drag one now" : hudN ? [NSString stringWithFormat:@"%d marked%@", hudN, gSet.hudShow ? @", shown" : @""] : @"mark one", @"hudmark"},
             {sw(gSet.cutTest), @"K", @" better cut test", oo(gSet.cutTest), @"cuttest"},
             {smallSt == kOff ? kPick : smallSt, @"T", @" made at", smallT, @"gensmall"},
+            {detSt, @"", @"  detail", detT, @"gendetail"},
+            {trustSt, @"", @"  trust vectors", !gSet.genTrust ? @"off" : trustSt == kOn ? @"on" : @"idle", @"gentrust"},
             {byRate ? kIdle : usual && !dlOn ? kIdle : kPick, @"", @" deadline", byRate ? @"by the output rate" : dlT, @"gendeadline"},
             {byRate ? kIdle : lateSt, @"", @" late frames", byRate ? @"by the output rate" : lateSt == kOn ? @"a refresh later" : lateSt == kIdle ? @"idle" : @"left out", @"genlatenext"},
             {kGap, nil, nil, nil, nil}, {kHead, nil, @"timing", nil, nil},
@@ -1622,6 +1688,8 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
             {rateRuns() ? kPick : kIdle, @"", @" real frames", snapName(gSet.rateSnap), @"ratesnap"},
             {rateRuns() ? kPick : kIdle, @"", @" ride out drops", cushionName(), @"ratecushion"},
             {!rateRuns() || !gSet.rateCushion ? (gSet.rateEvenLate ? kIdle : kOff) : sw(gSet.rateEvenLate), @"", @" even late frames", gSet.rateEvenLate && !gSet.rateCushion ? @"idle: needs ride out drops" : oo(gSet.rateEvenLate), @"rateevenlate"},
+            {!gSet.rateCatchUp ? kOff : rateRuns() && netRi.catchUp ? kOn : kIdle, @"", @" catch up", !gSet.rateCatchUp ? @"off" : rateRuns() && netRi.catchUp ? (gSet.rate == 2 ? [NSString stringWithFormat:@"on, %ld hiccups kept out", netRi.lateOut] : [NSString stringWithFormat:@"on, %ld caught", netRi.caught]) : gSet.rateEvenLate && gSet.rateCushion && (gSet.rate == 2 || gSet.rate == 3) ? @"idle: even late frames holds the delay" : @"idle: rate 2, or 3 with ride out", @"ratecatchup"},
+            {!gSet.rateYield ? kOff : yieldActs() ? kOn : kIdle, @"", @" made give way", !gSet.rateYield ? @"off" : yieldActs() ? @"on" : @"idle: rate 0 early (not in turns), or rate 4 / 5", @"rateyield"},
             {!gSet.rateEnhanceMade ? kOff : rateRuns() && netRi.net == 1 ? kOn : kIdle, @"", @" enhance made too", netMadeName(netRi), @"rateenhancemade"},
             {renderer::rateClock() ? kIdle : sw(gSet.ptsTime), @"J", @"capture clock", renderer::rateClock() ? @"used by the rate" : oo(gSet.ptsTime), @"ptstime"}, {sw(gSet.repeatTol), @"P", @"tolerant repeats", oo(gSet.repeatTol), @"repeattol"},
             {sw(gSet.repeatRoll), @"", @"skip after backlog", oo(gSet.repeatRoll), @"repeatroll"},
@@ -1631,7 +1699,10 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
             {awakeSt, @"", @"gpu kept awake", awakeSt == kOn ? @"on, uses power" : word(awakeSt), @"gpuawake"},
             {kGap, nil, nil, nil, nil}, {kHead, nil, @"sound", nil, nil},
             {sw(audio::running()), @"A", @"audio", !audio::running() ? @"off" : fabs(gSet.audioTrim) > 0.0005 ? [NSString stringWithFormat:@"on, %+.0f ms", gSet.audioTrim * 1000] : @"on", @"audio"},
-            {kPick, @"; '", @" earlier / later", @"5 ms a press", @"trim"}};
+            {kPick, @"; '", @" earlier / later", @"5 ms a press", @"trim"},
+            {kPick, @"↑ ↓", @" volume", gSet.audioMute ? [NSString stringWithFormat:@"muted (%d %%)", audioout::percent(gSet.audioVol)] : [NSString stringWithFormat:@"%d %%", audioout::percent(gSet.audioVol)], @"volume"},
+            {sw(gSet.audioMute), @"\\", @"mute", oo(gSet.audioMute), @"audiomute"},
+            {kPick, @"", @" output", audio::outputState() == 4 ? @"nothing plays" : audio::outputState() == 5 ? @"the new one did not start, the old one plays on" : gSet.audioOut.empty() ? @"automatic" : audio::outputState() == 2 ? @"not connected" : audio::outputState() == 3 ? @"did not start" : @"chosen", @"audioout"}};
         const NSUInteger keyW = 4, nameW = 21, valW = 18, cellW = 4 + keyW + nameW + valW;
         NSString *aud = [self soundText].lowercaseString;
         std::vector<Row> inf = {
@@ -1797,6 +1868,7 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     NSString *arg = nil;
     NSRange colon = [c rangeOfString:@":"];
     if (colon.location != NSNotFound) { arg = [c substringFromIndex:colon.location + 1]; c = [c substringToIndex:colon.location]; }
+    NSString *brief = nil; // a short line instead of the usual hint
     if ([c isEqual:@"preset"]) { [self applyPreset:arg.intValue]; return; }
     if ([c hasPrefix:@"rec"]) { [self record:c arg:arg]; return; }
     if ([c isEqual:@"presetsave"]) { [self savePreset:arg.intValue]; return; }
@@ -1894,10 +1966,15 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     else if ([c isEqual:@"ratesnap"]) { if (arg.length) { gSet.rateSnap = clampRateSnap(arg.floatValue); settingsSave("rateSnap"); } } // no number: kept, as the side commands
     else if ([c isEqual:@"ratecushion"]) { gSet.rateCushion = MIN(3, MAX(0, arg.intValue)); settingsSave("rateCushion"); }
     else if ([c isEqual:@"rateevenlate"]) { gSet.rateEvenLate = !gSet.rateEvenLate; settingsSave("rateEvenLate"); }
+    else if ([c isEqual:@"ratecatchup"]) { gSet.rateCatchUp = !gSet.rateCatchUp; settingsSave("rateCatchUp"); }
+    else if ([c isEqual:@"rateyield"]) { gSet.rateYield = !gSet.rateYield; settingsSave("rateYield"); }
     else if ([c isEqual:@"rateenhancemade"]) { gSet.rateEnhanceMade = !gSet.rateEnhanceMade; settingsSave("rateEnhanceMade"); }
     else if ([c isEqual:@"genshift"]) { gSet.genShift = !gSet.genShift; settingsSave("genShift"); }
     else if ([c isEqual:@"gendoubt"]) { gSet.genDoubt = !gSet.genDoubt; settingsSave("genDoubt"); }
     else if ([c isEqual:@"gensmallfast"]) { gSet.genSmallFast = !gSet.genSmallFast; settingsSave("genSmallFast"); }
+    else if ([c isEqual:@"gendetail"] && arg) brief = [self detailKey];
+    else if ([c isEqual:@"gendetail"]) { gSet.genDetail = !gSet.genDetail; settingsSave("genDetail"); }
+    else if ([c isEqual:@"gentrust"]) { gSet.genTrust = !gSet.genTrust; settingsSave("genTrust"); }
     else if ([c isEqual:@"genfallback"]) { gSet.genFallback = !gSet.genFallback; settingsSave("genFallback"); }
     else if ([c isEqual:@"gensides"]) { gSet.genSides = !gSet.genSides; settingsSave("genSides"); }
     else if ([c isEqual:@"genoutline"]) { gSet.genOutline = !gSet.genOutline; settingsSave("genOutline"); }
@@ -1964,6 +2041,15 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     else if ([c isEqual:@"trim+"]) { gSet.audioTrim = gSet.audioTrim + 0.005; settingsSave("audioTrimMs"); }
     else if ([c isEqual:@"trim-"]) { gSet.audioTrim = gSet.audioTrim - 0.005; settingsSave("audioTrimMs"); }
     else if ([c isEqual:@"trim0"]) { gSet.audioTrim = 0; settingsSave("audioTrimMs"); }
+    else if ([c isEqual:@"audioout"]) { gSet.audioOut = arg.UTF8String ?: ""; settingsSave("audioOut"); audio::setOutput(gSet.audioOut); }
+    else if (!gSet.audio && ([c isEqual:@"volume+"] || [c isEqual:@"volume-"] || [c isEqual:@"audiomute"])) { [self say:@"volume: play audio is off (A turns it on)"]; return; }
+    else if ([c isEqual:@"volume+"] || [c isEqual:@"volume-"]) { // a step unmutes, like any player
+        gSet.audioVol = audioout::step(gSet.audioVol, [c isEqual:@"volume+"] ? 1 : -1);
+        gSet.audioMute = false;
+        settingsSave("audioVol");
+        audio::setGain(gSet.audioVol, gSet.audioMute);
+    }
+    else if ([c isEqual:@"audiomute"]) { gSet.audioMute = !gSet.audioMute; audio::setGain(gSet.audioVol, gSet.audioMute); } // not saved
     else if ([c isEqual:@"refresh"]) { gSet.refresh = ((arg.intValue % 3) + 3) % 3; settingsSave("refresh"); [self applyRefresh]; }
     else if ([c isEqual:@"source"]) [self startSource:arg.UTF8String persist:YES];
     else if ([c isEqual:@"format"]) [self setPerSource:@"formats" value:arg];
@@ -2019,7 +2105,8 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     }
     else if ([c isEqual:@"revertUpdate"]) [self revertUpdate];
     if (![before isEqual:presetNow()]) { if (_preset) _presetWas = _preset; _preset = 0; }
-    [self hint:c];
+    if (brief) { logLine("hint: %s", brief.UTF8String); [self brief:brief]; }
+    else [self hint:c];
     [self updateOverlay:_last gen:_lastGen sr:_lastSr];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [self updateLabels]; }); // once a frame with the new stages is drawn
 }
@@ -2071,7 +2158,7 @@ static NSArray<NSString *> *presetKeys() {
     return @[@"passthrough", @"deband", @"upscale", @"sharpen", @"enhance", @"enhanceAt", @"enhanceReal", @"enhanceHold", @"superSample", @"denoise", @"frameGen", @"early",
              @"genSmall", @"genStill", @"genModel", @"hudLock", @"cutTest", @"repeatTol", @"ptsTime", @"vsync", @"netHalf", @"genDeadline", @"genLateNext", @"look", @"enhanceDown", @"srWithGen", @"srPad",
              @"genShift", @"genDoubt", @"repeatRoll", @"grain", @"stabilise", @"rate", @"rateNum", @"rateBlend",
-             @"genSmallFast", @"genFallback", @"genSides", @"genOutline", @"genCutGuard", @"genSharp", @"rateSnap", @"rateCushion", @"rateEvenLate", @"rateEnhanceMade"];
+             @"genSmallFast", @"genFallback", @"genSides", @"genOutline", @"genCutGuard", @"genSharp", @"rateSnap", @"rateCushion", @"rateEvenLate", @"rateEnhanceMade", @"genDetail", @"genTrust", @"rateCatchUp", @"rateYield"];
 }
 // what those are set to right now, as the running state has them (a command line's -key value included)
 static NSDictionary *presetNow() {
@@ -2086,7 +2173,8 @@ static NSDictionary *presetNow() {
              @"stabilise": @((bool)gSet.stabilise), @"rate": @(gSet.rate.load()), @"rateNum": @(round(gSet.rateNum * 100) / 100), @"rateBlend": @((bool)gSet.rateBlend),
              @"genSmallFast": @((bool)gSet.genSmallFast), @"genFallback": @((bool)gSet.genFallback), @"genSides": @((bool)gSet.genSides), @"genOutline": @((bool)gSet.genOutline),
              @"genCutGuard": @((bool)gSet.genCutGuard), @"genSharp": @((bool)gSet.genSharp), @"rateSnap": @(round(gSet.rateSnap * 1000) / 1000), @"rateCushion": @(gSet.rateCushion.load()),
-             @"rateEvenLate": @((bool)gSet.rateEvenLate), @"rateEnhanceMade": @((bool)gSet.rateEnhanceMade)};
+             @"rateEvenLate": @((bool)gSet.rateEvenLate), @"rateEnhanceMade": @((bool)gSet.rateEnhanceMade), @"genDetail": @((bool)gSet.genDetail), @"genTrust": @((bool)gSet.genTrust),
+             @"rateCatchUp": @((bool)gSet.rateCatchUp), @"rateYield": @((bool)gSet.rateYield)};
 }
 static void logPreset(const char *what, int n) {
     NSDictionary *v = presetNow();
@@ -2116,7 +2204,7 @@ static void logPreset(const char *what, int n) {
                                @"cutTest": @NO, @"repeatTol": @NO, @"ptsTime": @NO, @"vsync": @YES, @"netHalf": @NO, @"genDeadline": @0, @"genLateNext": @NO, @"look": @0, @"enhanceDown": @0, @"srWithGen": @YES, @"srPad": @YES,
                                @"genShift": @NO, @"genDoubt": @NO, @"repeatRoll": @NO, @"grain": @0, @"stabilise": @NO, @"rate": @0, @"rateNum": @0, @"rateBlend": @NO,
                                @"genSmallFast": @NO, @"genFallback": @NO, @"genSides": @NO, @"genOutline": @NO, @"genCutGuard": @NO, @"genSharp": @NO,
-                               @"rateSnap": @0.1, @"rateCushion": @0, @"rateEvenLate": @NO, @"rateEnhanceMade": @NO} mutableCopy]; // built-ins: no output rate. your own keep theirs (saved before these keys: the defaults, what they were then)
+                               @"rateSnap": @0.1, @"rateCushion": @0, @"rateEvenLate": @NO, @"rateEnhanceMade": @NO, @"genDetail": @NO, @"genTrust": @NO, @"rateCatchUp": @NO, @"rateYield": @NO} mutableCopy]; // built-ins: no output rate. your own keep theirs (saved before these keys: the defaults, what they were then)
     [v addEntriesFromDictionary:own ?: p.set];
     NSString *netNote = @"";
     if (NSString *name = v[@"enhanceName"]) { // your own: the net by its name
@@ -2157,6 +2245,46 @@ static void logPreset(const char *what, int n) {
                   : [NSString stringWithFormat:@"preset %d, %s — %s%@", n % 10, p.name, p.what, netNote]];
 }
 
+// the volume keys: the level as a bar for 1.5 s, also with the overlay off, then gone. the same hint line as other
+// keys, only shorter and briefer
+- (void)showVolume { [self brief:ns(audioout::bar(gSet.audioVol, gSet.audioMute))]; }
+// a hint line for 1.5 s, also with the overlay up. drawn by the caller: command: and -second end with the overlay, so
+// one render a key press
+- (void)brief:(NSString *)t {
+    _hint = t;
+    _hintUntil = nowSec() + 1.5;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * 1.01 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (nowSec() < self->_hintUntil) return; // a later line is up
+        self->_hint = nil;
+        [self updateOverlay:self->_last gen:self->_lastGen sr:self->_lastSr];
+    });
+}
+// shift + t: bring back detail on or off. on also picks 1280x720, so the key always shows something on a 1080p
+// source. off leaves the size alone and always works
+- (NSString *)detailKey {
+    if (!gSet.genDetail) {
+        int w, h, fw, fh, up;
+        renderer::lastSize(w, h, fw, fh, up);
+        if (const char *why = detailKeyWhy(gSet.passthrough, detail::usable(), detail::note(), framegen::available(), framegen::model(), w, h))
+            return [NSString stringWithFormat:@"bring back detail: %s", why];
+    }
+    gSet.genDetail = !gSet.genDetail;
+    settingsSave("genDetail");
+    bool sized = gSet.genDetail && gSet.genSmall != 1;
+    if (sized) { gSet.genSmall = 1; settingsSave("genSmall"); }
+    return !gSet.genDetail ? @"bring back detail off" : [NSString stringWithFormat:@"bring back detail on%@%s", sized ? @", generate at 1280×720" : @"", detailKeyIdle(effNoise(), gSet.frameGen)];
+}
+
+// audio > output as words: automatic, the chosen device's name, or that it is not connected
+- (NSString *)outputText {
+    if (gSet.audioOut.empty()) return @"automatic (system default)";
+    std::vector<audioout::Out> l;
+    for (auto &o : audio::outputs()) l.push_back({o.name, o.uid, o.transport});
+    std::vector<std::string> t = audioout::titles(l);
+    for (size_t i = 0; i < l.size(); i++) if (l[i].uid == gSet.audioOut) return ns(t[i]);
+    return @"chosen one not connected, the default plays";
+}
+
 // after a command: one line for about 3 seconds saying what is set now and what that does, also while the overlay
 // itself is hidden (the line then stands alone and goes away again). commands that open a window say nothing
 - (void)hint:(NSString *)c {
@@ -2165,6 +2293,7 @@ static void logPreset(const char *what, int n) {
     static NSString *const kUp[] = {@"plain", @"metalfx", @"apple super resolution", @"edge-aware (fsr 1)", @"edge-aware (sgsr 1)", @"hashed filters"};
     static NSString *const kRefresh[] = {@"off", @"automatic", @"source rate"}, *const kAt[] = {@"after dither removal", @"before dither removal", @"after the upscaler"};
     if ([@[@"source", @"format", @"layout", @"ain", @"replay", @"picker", @"keys", @"updates", @"revertUpdate", @"debugreport"] containsObject:c]) return;
+    if ([c isEqual:@"volume+"] || [c isEqual:@"volume-"] || [c isEqual:@"audiomute"]) { [self showVolume]; return; }
     NSString *b = [c stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"+-"]], *state = nil, *key = c;
     auto valued = [&](int v, NSString *name) { key = [NSString stringWithFormat:@"%@:%d", b, v]; state = name; };
     if ([b isEqual:@"genstill"]) valued(gSet.genStill, kStill[gSet.genStill % 5]);
@@ -2204,6 +2333,7 @@ static void logPreset(const char *what, int n) {
     }
     else if ([b isEqual:@"grain"]) { float g = gSet.grain; state = g <= 0 ? @"off" : g < 0.375f ? @"light" : g < 0.625f ? @"medium" : g < 0.875f ? @"strong" : @"full"; }
     else if ([b isEqual:@"sharp"]) state = gSet.sharpen > 0 ? [NSString stringWithFormat:@"%.1f", gSet.sharpen.load()] : @"off";
+    else if ([b isEqual:@"audioout"]) state = [self outputText];
     else if ([b hasPrefix:@"trim"]) state = fabs(gSet.audioTrim) > 0.0005 ? [NSString stringWithFormat:@"%+.0f ms", gSet.audioTrim * 1000] : @"no nudge";
     else if ([b isEqual:@"winsize"]) state = (_win.styleMask & NSWindowStyleMaskFullScreen) ? [NSString stringWithFormat:@"%.0fp%@", gSet.keepRes ? gWindowed.height : renderer::layer().drawableSize.height, gSet.keepRes ? @", stretched to the screen" : @", the screen's own"]
                                                                     : [NSString stringWithFormat:@"%.0fp", _win.contentView.bounds.size.height * (_win.backingScaleFactor ?: 1)];
@@ -2397,6 +2527,7 @@ static void logPreset(const char *what, int n) {
                          "S  still areas in generated frames\n"
                          "Q  mark a hud area: drag a rectangle that always shows the real frame\n"
                          "T  generate at: full size, 864, 768, 720 lines\n"
+                         "shift + T  bring back detail from the real frames on, off (on also sets 720 lines)\n"
                          "I  frame generator: apple's, second at 480 lines, second at 720 lines, block matching\n"
                          "return  download the second generator, while it is chosen and missing\n"
                          "O  enhance on real frames only   Y  steady enhance   U  supersample\n"
@@ -2411,6 +2542,7 @@ static void logPreset(const char *what, int n) {
                          "W  window size        X  full screen keeps the window's resolution\n"
                          "1 … 9, 0  presets     shift + number  save the switches as they are over that preset\n"
                          ";  '  audio earlier / later\n"
+                         "↑ ↓  volume (also the number pad's + −)   \\  mute\n"
                          "Esc  leave full screen";
     [a beginSheetModalForWindow:_win completionHandler:nil];
 }
@@ -2570,6 +2702,8 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [ride addItem:item(@"Two Ticks (+33 ms)", @"ratecushion:2", nil)];
     [ride addItem:item(@"Three Ticks (+50 ms)", @"ratecushion:3", nil)];
     [orr addItem:item(@"Even Out the Game's Late Frames", @"rateevenlate", nil)];
+    [orr addItem:item(@"Catch Up After a Hiccup", @"ratecatchup", nil)];
+    [orr addItem:item(@"Made Frames Give Way", @"rateyield", nil)];
     [orr addItem:item(@"Enhance the Made Frames Too", @"rateenhancemade", nil)];
     NSMenu *gm = submenu(mo, @"Frame Generator");
     [gm addItem:item(@"Apple's Interpolator", @"genmodel:0", nil)];
@@ -2590,6 +2724,9 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [ga addItem:item(@"1536×864 (faster, a little softer)", @"gensmall:3", nil)];
     [ga addItem:item(@"1344×768 (faster, softer)", @"gensmall:2", nil)];
     [ga addItem:item(@"1280×720 (fastest, softest)", @"gensmall:1", nil)];
+    [ga addItem:NSMenuItem.separatorItem];
+    [ga addItem:item(@"Bring Back Detail From the Real Frames", @"gendetail", @"T", NSEventModifierFlagShift)];
+    [ga addItem:item(@"Trust Only Vectors That Come Back", @"gentrust", nil)];
     NSMenu *gd = submenu(mo, @"Generated Frame Deadline");
     [gd addItem:item(@"By the Slowest", @"gendeadline:0", nil)];
     [gd addItem:item(@"By the Usual", @"gendeadline:1", nil)];
@@ -2615,6 +2752,14 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
 
     NSMenu *au = submenu(bar, @"Audio");
     [au addItem:item(@"Play Audio", @"audio", @"a", NSEventModifierFlagCommand | NSEventModifierFlagOption)];
+    _outMenu = submenu(au, @"Output");
+    static OutMenuDelegate *outDelegate = [OutMenuDelegate new]; // a menu holds its delegate weakly
+    _outMenu.delegate = outDelegate; // filled each time it opens: devices come and go
+    [au addItem:NSMenuItem.separatorItem];
+    unichar upK = NSUpArrowFunctionKey, downK = NSDownArrowFunctionKey; // not plain arrows: a menu's keys come before the picker's and the alerts' own
+    [au addItem:item(@"Volume Up", @"volume+", [NSString stringWithCharacters:&upK length:1])];
+    [au addItem:item(@"Volume Down", @"volume-", [NSString stringWithCharacters:&downK length:1])];
+    [au addItem:item(@"Mute", @"audiomute", @"\\")];
     [au addItem:NSMenuItem.separatorItem];
     [au addItem:item(@"Earlier by 5 ms", @"trim-", @";")];
     [au addItem:item(@"Later by 5 ms", @"trim+", @"'")];
@@ -2727,6 +2872,20 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     }
 }
 
+// audio > output: automatic, then what is plugged in now
+- (void)fillOutMenu:(NSMenu *)m {
+    [m removeAllItems];
+    std::vector<audioout::Out> l;
+    for (auto &o : audio::outputs()) l.push_back({o.name, o.uid, o.transport, o.channels, o.rate});
+    for (auto &r : audioout::menuRows(l, gSet.audioOut)) {
+        if (r.sep) { [m addItem:NSMenuItem.separatorItem]; continue; }
+        NSMenuItem *i = item(ns(r.title), ns(r.cmd), nil);
+        if (!r.enabled) i.tag = 1; // the chosen one, not connected: shown, greyed (validateMenuItem)
+        [m addItem:i];
+    }
+    setTips(m);
+}
+
 - (void)menuNeedsUpdate:(NSMenu *)m {
     if (m != _sourceMenu) { setTips(m); return; } // the window menu: appkit adds items of its own
     [m removeAllItems];
@@ -2830,6 +2989,13 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     else if ([c isEqual:@"framegen"]) { on = gSet.frameGen; enabled = framegen::available() && !pass; }
     else if ([c isEqual:@"schedule"]) on = gSet.early == (arg.intValue != 0);
     else if ([c isEqual:@"gensmall"]) { on = arg ? gSet.genSmall == arg.intValue : gSet.genSmall != 0; enabled = framegen::available() && !pass && !framegen::model(); } // apple's sizes, the second generator has its own
+    else if ([c isEqual:@"gendetail"] || [c isEqual:@"gentrust"]) { // 1280x720 only, the one size measured, of a 1080p source
+        int w, h, fw, fh, up;
+        renderer::lastSize(w, h, fw, fh, up);
+        bool trust = [c isEqual:@"gentrust"], src = !w || (w == 1920 && h == 1080); // no picture yet: not greyed for that
+        on = trust ? gSet.genTrust : gSet.genDetail;
+        enabled = framegen::available() && !pass && !framegen::model() && gSet.genSmall == 1 && detail::usable() && src && (!trust || gSet.genDetail);
+    }
     else if ([c isEqual:@"gendeadline"]) { on = gSet.genDeadline == arg.intValue; enabled = framegen::available() && !pass; }
     else if ([c isEqual:@"genlatenext"]) { on = gSet.genLateNext; enabled = framegen::available() && !pass; }
     else if ([c isEqual:@"nethalf"]) { on = gSet.netHalf; enabled = !pass && nets::halfApplies(gSet.enhance); }
@@ -2850,6 +3016,8 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     else if ([c isEqual:@"ratesnap"]) { on = snapKey(gSet.rateSnap) == arg.floatValue; enabled = rateRuns(); }
     else if ([c isEqual:@"ratecushion"]) { on = gSet.rateCushion == arg.intValue; enabled = rateRuns(); }
     else if ([c isEqual:@"rateevenlate"]) { on = gSet.rateEvenLate; enabled = rateRuns(); }
+    else if ([c isEqual:@"ratecatchup"]) { on = gSet.rateCatchUp; enabled = rateRuns() && (gSet.rate == 2 || (gSet.rate == 3 && gSet.rateCushion)) && !(gSet.rateEvenLate && gSet.rateCushion); }
+    else if ([c isEqual:@"rateyield"]) { on = gSet.rateYield; enabled = yieldActs(); }
     else if ([c isEqual:@"rateenhancemade"]) { on = gSet.rateEnhanceMade; enabled = rateRuns(); }
     else if ([c isEqual:@"genshift"]) { on = gSet.genShift; enabled = framegen::available() && !pass && gSet.genModel == 3; }
     else if ([c isEqual:@"gendoubt"]) { on = gSet.genDoubt; enabled = framegen::available() && !pass && gSet.genModel == 3; }
@@ -2885,6 +3053,11 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
         if (mi.title.length && arg.intValue >= 0 && arg.intValue < 3) mi.title = enabled ? kRefT[arg.intValue] : [kRefT[arg.intValue] stringByAppendingString:@" (every screen refresh keeps the screen's rate)"];
     }
     else if ([c isEqual:@"audio"]) on = gSet.audio;
+    // greyed with play audio off: nothing plays that they could act on
+    else if ([c isEqual:@"audioout"]) { on = gSet.audioOut == (arg.UTF8String ?: ""); enabled = gSet.audio && mi.tag != 1; }
+    else if ([c isEqual:@"volume+"]) enabled = gSet.audio && (gSet.audioVol < 1 || gSet.audioMute);
+    else if ([c isEqual:@"volume-"]) enabled = gSet.audio && gSet.audioVol > 0;
+    else if ([c isEqual:@"audiomute"]) { on = gSet.audioMute; enabled = gSet.audio; }
     else if ([c isEqual:@"trim0"]) {
         mi.title = fabs(gSet.audioTrim) > 0.0005 ? [NSString stringWithFormat:@"Reset Delay (now %+.0f ms)", gSet.audioTrim * 1000] : @"Reset Delay";
         enabled = fabs(gSet.audioTrim) > 0.0005;
@@ -3092,6 +3265,9 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     if (_source) names.push_back(_source->audioInput().name);
     for (auto &d : listSources()) names.push_back(d.name);
     for (auto &c : listAVFAudioInputs()) names.push_back(c.name);
+    std::vector<audio::Output> outs = audio::outputs();
+    for (auto &o : outs) names.push_back(o.name); // output names reach the sound line and the per-second audio lines
+    for (auto &n : audio::outNames()) names.push_back(n); // also one played to earlier and gone since
     std::string t;
     auto add = [&](NSString *l) { t += "  " + debugreport::scrubKnown(l.UTF8String ?: "", names) + "\n"; };
     if (_sourceId.empty()) add(_off ? @"none, meyra is turned off" : @"none chosen");
@@ -3136,6 +3312,23 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
                                    (_win.styleMask & NSWindowStyleMaskFullScreen) ? @", full screen" : @"", gSet.overlay ? @"on" : @"off"]);
     add([NSString stringWithFormat:@"preset %@", _preset ? [NSString stringWithFormat:@"%d", _preset % 10] : _presetWas ? [NSString stringWithFormat:@"%d, changed by hand", _presetWas % 10] : @"none"]);
     if (_source) add([@"sound " stringByAppendingString:[self soundText]]);
+    { // audio > output: what is chosen and what plays. the uid never, its hash tells two alike apart
+        std::string def, chosen;
+        for (auto &o : outs) { if (o.isDefault) def = o.name; if (o.uid == gSet.audioOut) chosen = o.name; }
+        NSString *h = ns(debugreport::idHash(gSet.audioOut));
+        int st = audio::outputState();
+        std::string plays = audio::playing();
+        names.push_back(plays); // scrubbed like the others
+        NSString *what = gSet.audioOut.empty() ? @"automatic" : [NSString stringWithFormat:@"chosen [%@]", h];
+        add(st == 4 ? [NSString stringWithFormat:@"audio output %@ -> nothing plays, the output did not start, tried again", what]
+            : st == 5 ? [NSString stringWithFormat:@"audio output %@ -> the new output did not start, %@ plays on, tried again", what, ns(plays)]
+            : st == 0 ? [NSString stringWithFormat:@"audio output automatic -> %@", ns(def)]
+            : st == 1 && !chosen.empty() ? [NSString stringWithFormat:@"audio output %@ -> %@", what, ns(chosen)]
+            : st == 3 ? [NSString stringWithFormat:@"audio output %@ -> did not start, tried again, plays on %@", what, ns(def)]
+                      : [NSString stringWithFormat:@"audio output %@ -> not connected, plays on %@", what, ns(def)]);
+        if (gSet.audioMute || audioout::percent(gSet.audioVol) < 100)
+            add([NSString stringWithFormat:@"volume %d %%%@ (meyra's own, recordings keep the full level)", audioout::percent(gSet.audioVol), gSet.audioMute ? @", muted" : @""]);
+    }
     if (_lastMessage.length) { // with its age: a "starting…" from minutes ago is not what is on screen now
         NSString *m = [_lastMessage stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
         double now = sinceStart();
@@ -3255,6 +3448,10 @@ static std::string deviceText(bool raw) {
     for (auto &c : listAVFAudioFacts())
         add("  %s  [%s]  %s%s%s\n", (raw ? c.name : debugreport::scrubName(c.name)).c_str(), (raw ? c.id : debugreport::idHash(c.id)).c_str(), c.transport.c_str(),
             c.usb.empty() ? "" : c.transport == "usb" ? " " : ", usb ", c.usb.c_str());
+    t += "audio outputs:\n";
+    for (auto &o : audio::outputs())
+        add("  %s  [%s]  %s, %d ch, %.0f Hz%s%s\n", (raw ? o.name : debugreport::scrubName(o.name)).c_str(), (raw ? o.uid : debugreport::idHash(o.uid)).c_str(), o.transport.c_str(),
+            o.channels, o.rate, o.isDefault ? ", the default" : "", !gSet.audioOut.empty() && o.uid == gSet.audioOut ? ", chosen" : "");
     add("frame generation: %s\n", framegen::available() ? "available" : "not available");
     return t;
 }
@@ -3308,12 +3505,22 @@ static int selfTest() {
     check("I without the files from 720: block matching", nextGenModel(2, true) == 3);
     check("M: plain, metalfx, apple sr, fsr 1, sgsr 1, hashed, plain", walk([](int u) { return nextUpscale(u, true); }, 0, 6) == std::vector<int>({0, 1, 2, 3, 4, 5, 0}));
     check("M without apple sr: plain, metalfx, fsr 1, sgsr 1, hashed, plain", walk([](int u) { return nextUpscale(u, false); }, 0, 5) == std::vector<int>({0, 1, 3, 4, 5, 0}));
+    check("shift + T: 1080p, apple's, no picture yet: can go on", !detailKeyWhy(false, true, "", true, 0, 1920, 1080) && !detailKeyWhy(false, true, "", true, 0, 0, 0));
+    check("shift + T: 4k, 720p, second generator, old macos, passthrough: says why",
+          !strcmp(detailKeyWhy(false, true, "", true, 0, 3840, 2160), "1080p sources only") && !strcmp(detailKeyWhy(false, true, "", true, 0, 1280, 720), "1080p sources only")
+          && !strcmp(detailKeyWhy(false, true, "", true, 1, 1920, 1080), "apple's generator only (I chooses it)") && !strcmp(detailKeyWhy(false, false, "needs macos 26", false, 0, 1920, 1080), "needs macos 26")
+          && !strcmp(detailKeyWhy(true, true, "", true, 0, 1920, 1080), "does nothing while plain passthrough is on"));
+    check("shift + T on: idle note for frame generation off, then noise filter, else none",
+          !strcmp(detailKeyIdle(true, false), ", idle: frame generation off (G)") && !strcmp(detailKeyIdle(true, true), ", idle: noise filter on") && !*detailKeyIdle(false, true));
     bad += debugreport::scrubTest();
     bad += audiomatch::selfTest();
+    bad += audioout::selfTest();
     check("short id of a uvc id with its leading zero dropped: avf usb 345f:2131", debugreport::shortId("avf:0x3a9e40c345f2131") == "avf usb 345f:2131");
     check("short id of a full uvc id: avf usb 046d:082d", debugreport::shortId("avf:0x14100000046d082d") == "avf usb 046d:082d");
     check("scrub of a uvc id with its leading zero dropped", debugreport::scrub("id 0x3a9e40c345f2131") == "id usb 345f:2131");
     bad += debugreport::settingsTest();
+    { NSDictionary *ad = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain]; // run with -rateCatchUp / -rateYield: the load takes them
+      if (ad[@"rateCatchUp"] || ad[@"rateYield"]) { settingsLoad(); check("launch arguments -rateCatchUp, -rateYield read by the settings load", (bool)gSet.rateCatchUp == [ad[@"rateCatchUp"] boolValue] && (bool)gSet.rateYield == [ad[@"rateYield"] boolValue]); } }
     printf("%s\n", bad ? "self-test failed" : "self-test passed");
     return bad ? 1 : 0;
 }
@@ -3323,6 +3530,7 @@ int main(int argc, char **argv) {
         if (argc > 1 && !strncmp(argv[1], "--update-", 9)) return update::selfTest(std::vector<std::string>(argv + 1, argv + argc));
         if (argc > 1 && !strcmp(argv[1], "--gamemode-test")) return gameModeTest(argc > 2 ? argv[2] : "", argc > 3 ? argv[3] : nullptr);
         if (argc > 1 && !strcmp(argv[1], "--self-test")) return selfTest();
+        if (argc > 1 && !strcmp(argv[1], "--audio-out-test")) { int b = audio::outTest(); printf("%s\n", b ? "audio out test failed" : "audio out test passed"); return b ? 1 : 0; }
         for (int i = 1; i < argc; i++) {
             bool more = i + 1 < argc;
             std::string a = argv[i];
@@ -3365,17 +3573,20 @@ int main(int argc, char **argv) {
         logLine("settings: levels %d deband %d upscale %d sharpen %.2f framegen %d early %d passthrough %d audio %d trim %+.0f ms refresh %d overlay %d enhance %d at %d gensmall %d genstill %d denoise %d",
                 gSet.levels.load(), (int)gSet.deband, gSet.upscale.load(), gSet.sharpen.load(), (int)gSet.frameGen, (int)gSet.early, (int)gSet.passthrough,
                 (int)gSet.audio, gSet.audioTrim * 1000, gSet.refresh.load(), (int)gSet.overlay, gSet.enhance.load(), gSet.enhanceAt.load(), gSet.genSmall.load(), gSet.genStill.load(), (int)gSet.denoise);
+        if (!gSet.audioOut.empty() || audioout::percent(gSet.audioVol) < 100) // only when set: the line above stays as it was
+            logLine("settings: audio output %s, volume %d %%", gSet.audioOut.empty() ? "automatic" : ("chosen " + debugreport::idHash(gSet.audioOut)).c_str(), audioout::percent(gSet.audioVol));
         if (gSet.netHalf || gSet.genDeadline || gSet.genLateNext || gSet.gpuAwake)
             logLine("settings: nethalf %d gendeadline %d genlatenext %d gpuawake %d", (int)gSet.netHalf, gSet.genDeadline.load(), (int)gSet.genLateNext, (int)gSet.gpuAwake);
+        if (gSet.genDetail || gSet.genTrust) logLine("settings: gendetail %d gentrust %d", (int)gSet.genDetail, (int)gSet.genTrust);
         if (gSet.genSmallFast || gSet.genFallback || gSet.genSides || gSet.genOutline || gSet.genCutGuard || gSet.genSharp) logLine("settings: gensmallfast %d genfallback %d gensides %d genoutline %d gencutguard %d gensharp %d", (int)gSet.genSmallFast, (int)gSet.genFallback, (int)gSet.genSides, (int)gSet.genOutline, (int)gSet.genCutGuard, (int)gSet.genSharp);
         if (gSet.genShift || gSet.genDoubt || gSet.repeatRoll || gSet.grain > 0 || gSet.stabilise || gSet.lateDrawable || gSet.drawables != 3)
             logLine("settings: genshift %d gendoubt %d repeatroll %d grain %.2f stabilise %d latedrawable %d drawables %d", (int)gSet.genShift, (int)gSet.genDoubt,
                     (int)gSet.repeatRoll, gSet.grain.load(), (int)gSet.stabilise, (int)gSet.lateDrawable, gSet.drawables.load());
         if (gSet.sideFill || gSet.letterboxCrop || gSet.sideStretch)
             logLine("settings: sidefill %d sidedim %.2f sideblur %.2f sidesmooth %.0f letterboxcrop %d sidestretch %d", gSet.sideFill.load(), gSet.sideDim.load(), gSet.sideBlur.load(), gSet.sideSmooth.load(), (int)gSet.letterboxCrop.load(), gSet.sideStretch.load());
-        if (gSet.rate || gSet.rateNum > 0 || gSet.rateBlend || gSet.rateEven || fabsf(gSet.rateSnap - 0.1f) > 1e-4f || gSet.rateCushion || gSet.rateEvenLate || gSet.rateEnhanceMade)
-            logLine("settings: rate %d ratenum %.2f rateblend %d ratesnap %.2f rateeven %d ratecushion %d%s%s", gSet.rate.load(), gSet.rateNum.load(), (int)gSet.rateBlend, gSet.rateSnap.load(), (int)gSet.rateEven, gSet.rateCushion.load(),
-                    gSet.rateEvenLate ? " rateevenlate 1" : "", gSet.rateEnhanceMade ? " rateenhancemade 1" : "");
+        if (gSet.rate || gSet.rateNum > 0 || gSet.rateBlend || gSet.rateEven || fabsf(gSet.rateSnap - 0.1f) > 1e-4f || gSet.rateCushion || gSet.rateEvenLate || gSet.rateEnhanceMade || gSet.rateCatchUp || gSet.rateYield)
+            logLine("settings: rate %d ratenum %.2f rateblend %d ratesnap %.2f rateeven %d ratecushion %d%s%s%s%s", gSet.rate.load(), gSet.rateNum.load(), (int)gSet.rateBlend, gSet.rateSnap.load(), (int)gSet.rateEven, gSet.rateCushion.load(),
+                    gSet.rateEvenLate ? " rateevenlate 1" : "", gSet.rateEnhanceMade ? " rateenhancemade 1" : "", gSet.rateCatchUp ? " ratecatchup 1" : "", gSet.rateYield ? " rateyield 1" : "");
         { NSDictionary *ad = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain]; // the test switches, so a run says what it had
           for (NSString *k in @[@"rateCap", @"rateDrain", @"rateClock", @"rateTestLate", @"rateTestMax"]) if (ad[k]) logLine("settings: %s %s (test)", k.UTF8String, [ad[k] description].UTF8String);
           for (NSString *k in @[@"replayJitter", @"replayJitterSeed", @"replayJitterShape", @"replayLate", @"rateFastWin"]) { // these read every domain

@@ -1,5 +1,63 @@
 # changelog
 
+## v0.7.0
+
+released: 2026-12-01
+
+pick where the sound plays, meyra's own volume and mute, sharper made frames at 720, and two experiments for the
+output rate's delay. the new motion switches are experimental and off unless you turn them on.
+
+- audio > output: automatic (the mac's default output, exactly as before) or a device you pick. the choice is kept by
+  the device's uid: while it is unplugged the default plays, and it plays on the device again within a second of it
+  coming back. a device that is listed but will not start (still connecting, held by another app) leaves the default
+  playing and is tried again after 2, 4 and 8 s, then every 30 s, and at once when it comes back as a new connection.
+  a switch or a retry starts the new output beside the one that plays and hands over with a short fade-in, no gap;
+  when neither the new one nor the default starts, the old one plays on and it is tried again. a device with more than
+  two channels gets the speaker pair set in audio midi setup (untested, none at hand). two devices with the same name
+  are told apart by a number. greyed while play audio is off. the overlay's output row and the sound line say chosen,
+  not connected or did not start; the debug report lists the outputs by a short hash, never the uid.
+- meyra's own volume and mute, the mac's volume is left alone. ↑ ↓ and the number pad's + − go in 21 steps of 5 %, the
+  level is the step cubed so the steps sound about even (50 % is -18 db), and 100 % leaves the samples exactly as
+  before. `\` mutes. in the audio menu as volume up ⌘↑, volume down ⌘↓ and mute ⌘`\`. a bar shows the level for
+  1.5 s, also over a source's first picture while the volume is under 100 %. the volume is saved, mute is not: every
+  start is unmuted. recordings keep the full level. where the `\` key types another of meyra's keys (danish,
+  japanese) only the menu mutes. with play audio off the keys say so.
+- motion > generate at > bring back detail from the real frames (experimental): with apple's generator at 1280×720 on a
+  1080p source, macos 26. while apple's works on the small copies, the media engine finds the motion between them,
+  and the enlarged made frame gets the real frames' fine detail moved along it, as far as the two real frames agree.
+  on game clips it wins back roughly half of what 720 loses against full size (59 to 65 % with the default still
+  rule), for about half a ms more a frame, the slowest about 1 ms more. still areas shimmer a little more than plain
+  720, a fast camera turn gains nothing over 1536×864. the gpu part is waited for at most 3 ms, else that frame goes up
+  at 720 as before; once it runs, the deadline by the slowest waits at least 6 ms instead of 12. idle while the noise
+  filter is on. shift + T turns it on and off, on also sets generate at to 1280×720. the method
+  follows playglide.
+- generate at > trust only vectors that come back (experimental): a second set of vectors the other way, a side whose
+  vector does not come back gives no detail. measured no gain, kept to look at by eye.
+- output rate > catch up after a hiccup (experimental, off): every screen refresh, or a fixed rate with ride out, not
+  with even out. a hiccup of meyra's own (a frame handled late, a short stall) can leave the delay a refresh higher,
+  for good at a fixed rate. this keeps the hiccup out of what the delay follows (every screen refresh), or steps back
+  to the earliest delay that still holds over a third of a second (fixed rate), at most once in 5 s, and stands aside
+  while hiccups come in a series. the gains were measured in simulation only, on replays of recorded timings (stuck
+  runs after a one-off stall: up to 44 % to none), not yet on a real screen. the rule follows zerofg.
+- output rate > made frames give way (experimental, off): times 2 / 3 / 4 and times 2 following the gap, or the output
+  rate off on the early schedule (not in turns) with a game at 55 fps and up. a made frame that would push the game
+  frame after it a refresh later is left out: fewer made frames, less delay. on a game that drops a frame a second about
+  3 to 8 % of the made frames go and the delay to the glass fell from 61-73 to 53-61 ms, in simulation only, not yet on
+  a real screen. the rule follows zerofg.
+- six new setting keys: `audioOut`, `audioVol`, `genDetail`, `genTrust`, `rateCatchUp`, `rateYield` (mute is not
+  saved). the built-in presets set the four motion ones off; your own preset saved before v0.7.0 takes them as off.
+- the full overlay has rows for detail, trust vectors, catch up, made give way, volume, mute and output; the log's
+  settings lines name them when they are not at their defaults, and while either output rate switch is on a line a
+  second says what it did. `-frameLog` adds `catch` and `yield` columns only when one of those two is on in the run,
+  else the file is as before.
+- help > keyboard shortcuts lists ↑ ↓, `\` and shift + T. hidden
+  `--audio-out-test` sets up a unit on every output and takes it down, never started. `--self-test` walks the output
+  list, retries and volume steps, and shift + T's reasons.
+- manual: every screen refresh with apple's generator looks uneven on a screen that is not a multiple of the game's
+  rate (100 hz with 30 fps), as apple's makes only the middle frame. pick block matching or blend there.
+- licence: the notices credit playglide (gpl-3.0) for bring back detail's method and zerofg for the two output rate
+  rules. methods only, written fresh, no code of either is included.
+
 ## v0.6.2
 
 released: 2026-11-28

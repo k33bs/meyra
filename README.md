@@ -223,6 +223,8 @@ more in the manual: [picture basics](MANUAL.md#picture-basics), [upscaling](MANU
 | output rate: real frames | | experimental. fewest, some, more, all: how many game frames are shown as they are when the screen's rate does not fit the game's |
 | output rate: ride out dropped frames | | experimental. one, two or three ticks (+17, +33, +50 ms delay, all the time) so a late game frame does not stutter |
 | output rate: even out the game's late frames | | experimental. needs ride out. smoother turns in most 30 fps games, more delay, nearly every frame is made. wrong for some games |
+| output rate: catch up after a hiccup | | experimental. every screen refresh, or a fixed rate with ride out: after a hiccup of meyra's own the delay comes back down instead of staying a refresh higher. not with even out. gains simulated only, not yet checked on a screen |
+| output rate: made frames give way | | experimental. times 2 / 3 / 4 and times 2 following the gap, or output rate off on the early schedule (not in turns) with a game at 55 fps and up: a made frame that would push a game frame a refresh later is left out. fewer made frames, less delay. gains simulated only, not yet checked on a screen |
 | output rate: enhance the made frames too | | experimental. the enhance net keeps running while made frames go up. heavy |
 | frame generator | <kbd>I</kbd> | experimental. picks what makes the generated frames |
 | frame generator: download | <kbd>return</kbd> | gets the second generator's files, when it is chosen |
@@ -235,6 +237,8 @@ more in the manual: [picture basics](MANUAL.md#picture-basics), [upscaling](MANU
 | show a real frame across a cut | | experimental. block matching with an output rate: no torn made frame at a cut or a camera whip |
 | made frames as sharp as real ones | | experimental. block matching only: the made frames lose less detail |
 | generate at | <kbd>T</kbd> | a smaller size is faster and softer |
+| generate at: bring back detail from the real frames | <kbd>shift</kbd> + <kbd>T</kbd> | experimental. apple's generator at 1280×720 on a 1080p source, macos 26: the made frames get the real frames' fine detail back, about half of what 720 loses against full size, for about half a ms more a frame. still areas can shimmer a little more. the key also sets 1280×720 |
+| generate at: trust only vectors that come back | | experimental. with the one above: a stricter test of the motion, measured no gain |
 | generated frame deadline | | how long meyra waits for a generated frame |
 | show late generated frames a refresh later | | shows a late generated frame instead of leaving it out |
 | still areas in generated frames | <kbd>S</kbd> | keeps things that do not move steady |
@@ -255,6 +259,9 @@ more in the manual: [frame generation](MANUAL.md#frame-generation), [output rate
 | setting | key | what it does |
 |---|---|---|
 | play audio | <kbd>A</kbd> | plays the console's sound |
+| output | | where the sound plays: automatic (the mac's default) or a device you pick. while it is unplugged the default plays |
+| volume up / down | <kbd>↑</kbd> <kbd>↓</kbd> | meyra's own volume, 5 % a press, not the mac's. also the number pad's <kbd>+</kbd> <kbd>−</kbd>, ⌘↑ ⌘↓ in the menu. a bar shows for 1.5 s. recordings keep the full level |
+| mute | <kbd>\\</kbd> | meyra's sound off and on (⌘\\ in the menu). every start is unmuted. where that key types another of meyra's keys (danish, japanese), only the menu mutes |
 | earlier by 5 ms | <kbd>;</kbd> | plays the sound a little earlier |
 | later by 5 ms | <kbd>'</kbd> | plays the sound a little later |
 | reset delay | | undoes earlier and later |
@@ -364,9 +371,15 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
   frame generator > block matching (<kbd>I</kbd>). needs a screen at the signal's rate or variable refresh in full
   screen; fixed 50 or 60 the same, at a multiple. see [output rate](MANUAL.md#output-rate).
 - **30 fps on a screen kept at 100 or 144 hz**: output rate > every screen refresh with block matching. most of what you
-  see is made then.
+  see is made then. with apple's generator it looks uneven there: it makes only the middle frame.
 - **a hitch every time the game drops a frame**: with an output rate on, output rate > ride out dropped frames > one
   tick (+17 ms), two (+33 ms) or three (+50 ms). costs that delay all the time.
+- **the delay stays a refresh higher after a hitch** (the overlay's delay up 17 ms and staying): output rate > catch up
+  after a hiccup (experimental), with every screen refresh, or a fixed rate with ride out. at a fixed rate it steps back
+  over a third of a second. simulated only, not yet checked on a screen.
+- **more delay when the game drops a frame, with times 2 / 3 / 4 or times 2 following the gap, or at 55-60 fps on the
+  early schedule**: output rate > made frames give way (experimental). fewer made frames. simulated only, not yet
+  checked on a screen.
 - **a rattle on near detail while turning, 30 fps game**: output rate > even out the game's late frames (experimental),
   with ride out and every signal tick, every screen refresh or a fixed rate. more delay, nearly every frame is made,
   wrong for some games.
@@ -394,9 +407,12 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
   6. meyra > take the screen buffer late, if on: it costs gpu time.
   7. window > full screen keeps the window's resolution (<kbd>X</kbd>), or a smaller window (<kbd>W</kbd>). softer.
 - **apple's generator too slow**: motion > generate at (<kbd>T</kbd>) a smaller size, 11 ms down to about 4 a frame,
-  softer made frames. 1080p sources only.
+  softer made frames. 1080p sources only. at 1280×720, generate at > bring back detail from the real frames
+  (<kbd>shift</kbd> + <kbd>T</kbd>) wins back about half of what 720 loses against full size, for about half a ms more
+  (experimental, macos 26).
 - **meyra > keep the gpu awake** makes the net and the second generator about one and a half times quicker on an idle
-  gpu. uses power. leave it off when another app has the gpu busy.
+  gpu, and keeps it awake for bring back detail too (not measured there). uses power. leave it off when another app
+  has the gpu busy.
 - the numbers in these docs come from an m4 max. a smaller mac wants lighter settings: start at <kbd>1</kbd>.
 
 ### frame generation does nothing
@@ -469,10 +485,13 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
 - **a blackmagic card plays about 50 ms behind**: pick its "(blackmagic driver)" entry under source, not "(standard
   capture)". that entry needs blackmagic's desktop video installed.
 - **no sound from a capture card**: source > audio input, pick the card's own sound. a usb card's is often named
-  differently ("usb3 digital audio" for "usb3 video"). the audio menu only has play audio (<kbd>A</kbd>) and the delay.
+  differently ("usb3 digital audio" for "usb3 video"). the audio menu has play audio (<kbd>A</kbd>), the output, the
+  volume and the delay, not the input.
   the overlay's audio row says "no audio input" when automatic found none.
-- **still no sound**: audio > play audio (<kbd>A</kbd>) on. the console sends dolby or dts: set it to pcm, meyra does
-  not decode bitstreams. after an update allow the microphone again.
+- **still no sound**: audio > play audio (<kbd>A</kbd>) on. meyra's own volume up (<kbd>↑</kbd>), not muted
+  (<kbd>\\</kbd>): a level under 100 % shows as a bar at every start. audio > output on automatic or on the device you
+  listen to. the console sends dolby or dts: set it to pcm, meyra does not decode bitstreams. after an update allow the
+  microphone again.
 - **no sound from a camera**: a camera (built-in, iphone, camera or webcam in its name) gets no sound on automatic, out
   of the speakers its microphone feeds back. pick it under source > audio input if you want it.
 - **echo from a webcam**: a webcam without camera or webcam in its name whose microphone shares its usb maker and model
@@ -489,7 +508,8 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
 ### everything else
 
 - **output rate or its switches are grey**: frame generation is off, or the mac is not on macos 26. the overlay's
-  output rate row says what is missing.
+  output rate row says what is missing. catch up after a hiccup and made frames give way are also grey outside the
+  modes they act in (see their rows above), and the overlay's row says why.
 - **times 3 shows only real frames**: the screen is slower than three times the game; the overlay says "the screen
   takes n /s".
 - **obs, discord or screen sharing shows a frozen window**: keep it visible, macos stops updating covered or minimised

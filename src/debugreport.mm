@@ -7,6 +7,8 @@
 #import <Metal/Metal.h>
 #import <Security/Security.h>
 #include "debugreport.h"
+#include "common.h"
+#include "detail.h"
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <algorithm>
@@ -63,6 +65,10 @@ std::string idHash(const std::string &id) {
     snprintf(b, sizeof b, "#%04x", (h ^ (h >> 16)) & 0xffff);
     return b;
 }
+
+// audio > output's setting as the report may show it: the uid carries the maker, the product, a serial or a
+// bluetooth address, so only its hash
+std::string outLabel(const std::string &uid) { return uid.empty() ? "automatic" : "(a chosen output " + idHash(uid) + ")"; }
 
 std::string shortId(const std::string &id) {
     size_t c = id.find(':');
@@ -333,7 +339,20 @@ int scrubTest() {
         {"sound no sound coming in (input: Alex’s AirPods Pro, chosen; output: Alex’s AirPods Pro)", "Alex’s AirPods Pro", "sound no sound coming in (input: AirPods Pro, chosen; output: AirPods Pro)"},
         {"sound in step with the picture (input: Alexin iPhone Microphone, auto: same name; output: MacBook Pro Speakers)", "Alexin iPhone Microphone", "sound in step with the picture (input: iPhone Microphone, auto: same name; output: MacBook Pro Speakers)"},
         {"avfoundation: USB Video started, 1920 × 1080 @ 60, audio from Alex’s AirPods Pro (auto: same id, of the ones alike by same name)", "Alex’s AirPods Pro", "avfoundation: USB Video started, 1920 × 1080 @ 60, audio from AirPods Pro (auto: same id, of the ones alike by same name)"},
+        // audio > output: output-only names, invented
+        {"sound in step with the picture (input: USB Video, auto: same name; output: Alex’s Desk Speakers, chosen)", "Alex’s Desk Speakers", "sound in step with the picture (input: USB Video, auto: same name; output: Desk Speakers, chosen)"},
+        {"audio output chosen [#1a2b] -> Pat’s Headphones", "Pat’s Headphones", "audio output chosen [#1a2b] -> Headphones"},
+        {"audio output chosen [#1a2b] -> not connected, plays on Lautsprecher von Jonas", "Lautsprecher von Jonas", "audio output chosen [#1a2b] -> not connected, plays on Lautsprecher"},
+        {"   audio 48000 frames/s | peak out 0.5 | in step with the picture (output: Jonas HomePod, the chosen one is not connected)", "Jonas HomePod", "   audio 48000 frames/s | peak out 0.5 | in step with the picture (output: HomePod, the chosen one is not connected)"},
+        {"audio output automatic -> Studio Monitors", "Studio Monitors", "audio output automatic -> Studio Monitors"},
+        {"sound in step with the picture (output: Kopfhörer von jonas, chosen)", "Kopfhörer von jonas", "sound in step with the picture (output: Kopfhörer, chosen)"},
     };
+    { // the running-text rules alone keep a lower-case owner: only the output's name in the list takes it out
+        const char *in = "sound in step with the picture (output: Kopfhörer von jonas, chosen)";
+        bool ok = scrub(in).find("jonas") != std::string::npos && scrubKnown(in, {"Kopfhörer von jonas"}).find("jonas") == std::string::npos;
+        printf("%s scrubKnown: an output's name in the list is what cleans it\n", ok ? "ok  " : "FAIL");
+        bad += !ok;
+    }
     for (auto &c : known) {
         std::string got = scrubKnown(c.in, {c.name, "USB Video"});
         bool ok = got == c.want;
@@ -369,6 +388,7 @@ std::string machine() {
     }
     v.push_back("gpu " + (dev ? str(dev.name) : std::string("none")) + ", thermal state " + th +
                 ", low power mode " + (pi.lowPowerModeEnabled ? "on" : "off"));
+    if (gSet.genDetail && *detail::note()) v.push_back(std::string("detail from the real frames: off on this mac, ") + detail::note()); // switched on, and refused
     return join(v);
 }
 
@@ -483,6 +503,16 @@ static std::string entryLabel(const std::string &key, const std::string &id) {
     return key + "[" + (k.empty() ? "" : k + " ") + idHash(id) + "]";
 }
 
+// a command-line value as the report shows it. an output's uid only as its hash, also where "--set audioOut=…" and
+// "--command audioout:…" land in the argument domain ("-set", "-command")
+static std::string argText(NSString *k, id o) {
+    NSString *t = [o isKindOfClass:NSString.class] ? o : nil;
+    if ([k isEqual:@"audioOut"]) return outLabel(t ? str(t) : "");
+    if ([k isEqual:@"-set"] && [t hasPrefix:@"audioOut="]) return "audioOut=" + outLabel(str([t substringFromIndex:9]));
+    if ([k isEqual:@"-command"] && [t hasPrefix:@"audioout:"]) return "audioout:" + outLabel(str([t substringFromIndex:9]));
+    return valueText(o);
+}
+
 int settingsTest() {
     int bad = 0;
     auto check = [&](const char *what, bool ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; };
@@ -494,9 +524,26 @@ int settingsTest() {
     check("settings: rateSnap 0.1 is not a change, 0.2 is", atDefault(@"rateSnap", @(0.1f), reg) && !atDefault(@"rateSnap", @0.2, reg));
     check("settings: avfReapply off is listed (being there changes it)", !atDefault(@"avfReapply", @NO, reg));
     check("settings: drawables 3 is not a change", atDefault(@"drawables", @3, reg));
+    check("settings: rateCatchUp and rateYield on are changes, off are not", !atDefault(@"rateCatchUp", @YES, reg) && !atDefault(@"rateYield", @YES, reg) &&
+          atDefault(@"rateCatchUp", @NO, reg) && atDefault(@"rateYield", @NO, reg));
     check("settings: a dictionary is listed", !atDefault(@"formats", @{@"avf:x": @"1"}, reg));
     check("settings: two sources with the same short id get two labels",
           entryLabel("audioInputs", "avf:4F2B8D10-3A6C-4E97-B5D1-8C0E6A29F347") != entryLabel("audioInputs", "avf:5A3E9C21-7B40-4D8E-A1F6-3C9B0E7D2A15"));
+    { // audio > output's uid: never in the report, whatever its shape (invented ids)
+        bool ok = outLabel("") == "automatic";
+        for (const char *u : {"AppleUSBAudioEngine:Acme:Desk Speakers:1a2b3c4d:1", "0A-1B-2C-3D-4E-5F:output", "TestMonitorDevice", "AirPlay:3c2e9a7b5d41"}) {
+            std::string l = outLabel(u);
+            ok = ok && l.rfind("(a chosen output #", 0) == 0 && l.find("Acme") == std::string::npos && l.find("1a2b3c4d") == std::string::npos &&
+                 l.find("0A-1B") == std::string::npos && l.find("Test") == std::string::npos && l.find("AirPlay") == std::string::npos && l.find("3c2e") == std::string::npos;
+        }
+        check("settings: a chosen audio output shows as its hash only", ok && outLabel("TestMonitorDevice") != outLabel("TestOctoDevice"));
+        NSString *u = @"AppleUSBAudioEngine:Acme:Desk Speakers:1a2b3c4d:1";
+        std::string a = argText(@"audioOut", u), b = argText(@"-set", [@"audioOut=" stringByAppendingString:u]), c = argText(@"-command", [@"audioout:" stringByAppendingString:u]);
+        bool none = true;
+        for (auto &x : {a, b, c}) none = none && x.find("Acme") == std::string::npos && x.find("1a2b3c4d") == std::string::npos && x.find("(a chosen output #") != std::string::npos;
+        check("command line: -audioOut, --set audioOut=, --command audioout: show the uid as its hash only", none && b.rfind("audioOut=", 0) == 0 && c.rfind("audioout:", 0) == 0);
+        check("command line: other values as before", argText(@"-command", @"overlay") == "overlay" && argText(@"-set", @"audioVol=0.5") == "audioVol=0.5");
+    }
     check("settings: a uvc source's label shows usb vendor:product", entryLabel("formats", "avf:0x3a9e40c345f2131").rfind("formats[avf usb 345f:2131 #", 0) == 0);
     return bad;
 }
@@ -530,13 +577,14 @@ std::string settings() {
             }
             else if ([k isEqual:@"source"] && [o isKindOfClass:NSString.class]) v.push_back(key + " = " + shortId(str(o)));
             else if ([k isEqual:@"sourceName"] && [o isKindOfClass:NSString.class]) v.push_back(key + " = " + scrubName(str(o)));
+            else if ([k isEqual:@"audioOut"]) v.push_back(key + " = " + outLabel([o isKindOfClass:NSString.class] ? str(o) : ""));
             else v.push_back(key + " = " + valueText(o));
         }
         if (v.empty()) v.push_back("(all settings at default)");
     }
     NSDictionary *args = [d volatileDomainForName:NSArgumentDomain];
     for (NSString *k in [args.allKeys sortedArrayUsingSelector:@selector(compare:)])
-        if (!skipKey(k)) v.push_back(str(k) + " = " + valueText(args[k]) + " (command line, this run only)");
+        if (!skipKey(k)) v.push_back(str(k) + " = " + argText(k, args[k]) + " (command line, this run only)");
     return join(v);
 }
 

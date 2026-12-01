@@ -8,6 +8,7 @@
 #include "framegen.h"
 #include "flyhigh.h"
 #include "blocks.h"
+#include "detail.h"
 #include "common.h"
 #include <algorithm>
 #include <atomic>
@@ -17,7 +18,7 @@
 namespace framegen {
 
 static os_unfair_lock gLock = OS_UNFAIR_LOCK_INIT;
-struct Req { CVPixelBufferRef prev, cur; uint64_t ticket; bool (^ready)(void); double asked; bool full, sd; };
+struct Req { CVPixelBufferRef prev, cur; uint64_t ticket; bool (^ready)(void); double asked; bool full, sd; CVPixelBufferRef fprev, fcur; }; // fprev, fcur: gendetail's, or null
 static Req gReq;                          // under gLock
 static std::atomic<bool> gPending{false};
 static std::atomic<uint64_t> gWanted{0};
@@ -28,6 +29,7 @@ static dispatch_semaphore_t gTell;        // under gLock, see tellWhenDone
 static std::atomic<double> gPeak{0}, gWaitPeak{0}, gLast{0};
 static std::atomic<int> gWantW{0}, gWantH{0}, gReadyW{0}, gReadyH{0};
 static std::atomic<int> gWantM{0}, gReadyM{0}; // which generator: 0 apple's, 1 and 2 the second one at its two working sizes
+static std::atomic<int> gDetRun{0};       // gendetail: pairs in a row made full size since it last turned on (detailActs)
 static std::atomic<double> gLastAsk{0};   // last time anyone asked for the session
 static std::atomic<int> gState{0};        // 0 idle, 1 starting, 2 ready, 3 failed
 static Stats gS;
@@ -39,7 +41,7 @@ static const double kIdleEnd = 3;         // seconds nobody asked before the ses
 // any rate, see requestAt: the request waiting, the positions of the one being made that are still to come, the
 // frames made. its times stay out of gRing and gPeak: those are the schedules' budget, and stay theirs
 static const int kAtKeep = 32;            // two pairs' worth and some: takeAt lets the ones gone by go at once
-struct AtReq { CVPixelBufferRef prev, cur; long pair; float t[kAtMax]; int n, how; double gap; uint64_t ticket; bool (^ready)(void); double asked; bool full, sd; };
+struct AtReq { CVPixelBufferRef prev, cur; long pair; float t[kAtMax]; int n, how; double gap; uint64_t ticket; bool (^ready)(void); double asked; bool full, sd; CVPixelBufferRef fprev, fcur; };
 static AtReq gAtReq;                      // under gLock
 static std::atomic<bool> gAtPending{false};
 static std::atomic<bool> gAtRelease{false}; // dropAt: the block generator's held pair goes, on the generator thread
@@ -55,6 +57,13 @@ static float gAtRing[120];                // under gLock: request -> its frames,
 static double gAtRingT[120];              // and when each came in: a time no longer being measured ages out (pairMs)
 static int gAtRingN, gAtRingAt;
 static void ownStop() { flyhigh::stop(); blocks::stop(); } // the generators of our own, either may be up
+// a request's frames go. f: gendetail's full size two, held only when it asked with them
+static void let(CVPixelBufferRef prev, CVPixelBufferRef cur, CVPixelBufferRef fprev, CVPixelBufferRef fcur) {
+    CFRelease(prev); CFRelease(cur);
+    if (fprev) CFRelease(fprev);
+    if (fcur) CFRelease(fcur);
+}
+static const double kVecWait = 1.0; // gendetail: after apple's call, the most its vectors are waited for, ms (they were always in by then)
 // the frame log's figures (blocks::measuring()): the solve count, the second's sums under gLock
 static const CFStringRef kFigKey = CFSTR("meyra.figures");
 static long gPairSeq;                     // generator thread
@@ -91,31 +100,36 @@ const char *status() {
     }
 }
 
-void request(CVPixelBufferRef prev, CVPixelBufferRef cur, bool (^ready)(void), bool full, bool sd) {
+void request(CVPixelBufferRef prev, CVPixelBufferRef cur, bool (^ready)(void), bool full, bool sd, CVPixelBufferRef fullPrev, CVPixelBufferRef fullCur) {
     while (dispatch_semaphore_wait(gDone, DISPATCH_TIME_NOW) == 0) {} // drain old signals first
     CFRetain(prev); CFRetain(cur);
+    if (!fullPrev || !fullCur) fullPrev = fullCur = NULL;
+    if (fullPrev) { CFRetain(fullPrev); CFRetain(fullCur); }
     uint64_t t = ++gWanted;
     os_unfair_lock_lock(&gLock);
     Req old = gReq;
     bool had = gPending.exchange(true);
-    gReq = {prev, cur, t, ready, nowSec(), full, sd};
+    gReq = {prev, cur, t, ready, nowSec(), full, sd, fullPrev, fullCur};
     os_unfair_lock_unlock(&gLock);
-    if (had) { CFRelease(old.prev); CFRelease(old.cur); } // never got picked up
+    if (had) let(old.prev, old.cur, old.fprev, old.fcur); // never got picked up
 }
 
 void cancel() { ++gWanted; }
 
-void requestAt(CVPixelBufferRef prev, CVPixelBufferRef cur, long pair, const float *t, int n, int how, double gap, bool (^ready)(void), bool full, bool sd) {
+void requestAt(CVPixelBufferRef prev, CVPixelBufferRef cur, long pair, const float *t, int n, int how, double gap, bool (^ready)(void), bool full, bool sd,
+               CVPixelBufferRef fullPrev, CVPixelBufferRef fullCur) {
     if (n < 1) return;
     CFRetain(prev); CFRetain(cur);
-    AtReq r = {prev, cur, pair, {}, std::min(n, kAtMax), how, gap, gWanted.load(), ready, nowSec(), full, sd}; // not ++: the pair being made is still wanted, cancel() ends both
+    if (!fullPrev || !fullCur) fullPrev = fullCur = NULL;
+    if (fullPrev) { CFRetain(fullPrev); CFRetain(fullCur); }
+    AtReq r = {prev, cur, pair, {}, std::min(n, kAtMax), how, gap, gWanted.load(), ready, nowSec(), full, sd, fullPrev, fullCur}; // not ++: the pair being made is still wanted, cancel() ends both
     for (int i = 0; i < r.n; i++) r.t[i] = t[i];
     os_unfair_lock_lock(&gLock);
     AtReq old = gAtReq;
     bool had = gAtPending.exchange(true);
     gAtReq = r;
     os_unfair_lock_unlock(&gLock);
-    if (had) { CFRelease(old.prev); CFRelease(old.cur); } // never got picked up
+    if (had) let(old.prev, old.cur, old.fprev, old.fcur); // never got picked up
 }
 
 static bool near(const float *t, int n, float x) { for (int i = 0; i < n; i++) if (fabsf(t[i] - x) <= 0.02f) return true; return false; }
@@ -177,7 +191,7 @@ void dropAt() {
     os_unfair_lock_unlock(&gLock);
     gAtRelease = true;
     for (int i = 0; i < n; i++) CFRelease(old[i].pb);
-    if (had) { CFRelease(r.prev); CFRelease(r.cur); }
+    if (had) let(r.prev, r.cur, r.fprev, r.fcur);
 }
 
 // the 95th of the last 120 pairs. none made for 10 s: 0, the renderer's own guess. a stall's times (a budget 7 -> 10
@@ -253,6 +267,7 @@ double usualMs() {
     return v[k];
 }
 double lastMs() { return gLast; }
+bool detailActs() { return gDetRun >= 20; }
 double waitPeakMs() { return gWaitPeak; }
 
 Stats takeStats() {
@@ -307,11 +322,14 @@ static void loop() {
     VTFrameProcessor *proc = nil;
     CVPixelBufferPoolRef dstPool = NULL;
     int fails = 0, restarts = 0; // calls that failed in a row, and sessions restarted over it
+    bool detUp = false, detWas = false, detAtWas = false; // gendetail: its sessions are up / the last pair was asked with it, early and any rate (its times are its own)
     while (!gQuit) {
+        if (detUp && (!gSet.genDetail || gReadyM)) { detail::stop(); detUp = false; } // turned off, or not apple's generator
         if (gAtRelease.exchange(false) && gReadyM == 3) blocks::release();
         double idle = nowSec() - gLastAsk.load();
         int ww = gWantW, wh = gWantH, wm = gWantM;
         if (idle > kIdleEnd) {
+            if (detUp) { detail::stop(); detUp = false; }
             if (gReadyM) { ownStop(); gReadyM = 0; if (dstPool) { CVPixelBufferPoolRelease(dstPool); dstPool = NULL; } }
             if (proc) {
                 [proc endSession];
@@ -355,6 +373,7 @@ static void loop() {
         if (ww > 0 && other && !(gState == 3 && ww == gReadyW && wh == gReadyH && wm == gReadyM)) {
             @autoreleasepool {
                 if (gReadyM) { ownStop(); gReadyM = 0; }
+                if (detUp) { detail::stop(); detUp = false; }
                 if (proc) { [proc endSession]; proc = nil; }
                 if (dstPool) { CVPixelBufferPoolRelease(dstPool); dstPool = NULL; }
                 gState = 1;
@@ -390,6 +409,8 @@ static void loop() {
             gAtMaking = r.pair; gAtLeftN = m;
             memcpy(gAtLeft, at, sizeof at);
             uint64_t epoch = gAtEpoch;
+            bool det = r.fprev && !gReadyM && gSet.genDetail; // gendetail turned on or off: the pair times start over, as the early path's
+            if (det != detAtWas) { gAtRingN = gAtRingAt = 0; detAtWas = det; }
             os_unfair_lock_unlock(&gLock);
             @autoreleasepool {
                 double wait = 0;
@@ -430,7 +451,10 @@ static void loop() {
                         VTFrameProcessorFrame *fc = [[VTFrameProcessorFrame alloc] initWithBuffer:r.cur presentationTimeStamp:CMTimeMake(1001, 30000)];
                         VTFrameProcessorFrame *fd = [[VTFrameProcessorFrame alloc] initWithBuffer:dst presentationTimeStamp:CMTimeMake(500, 30000)];
                         VTLowLatencyFrameInterpolationParameters *p = [[VTLowLatencyFrameInterpolationParameters alloc] initWithSourceFrame:fc previousFrame:fp interpolationPhase:@[@0.5f] destinationFrames:@[fd]];
+                        bool dd = r.fprev && gSet.genDetail && (detUp = detail::up(gSet.genTrust)) && detail::begin(r.prev, r.cur, r.fprev, r.fcur, gSet.genTrust); // as below
                         ok = p && proc && [proc processWithParameters:p error:nil];
+                        if (dd && !ok) detail::drop();
+                        if (CVPixelBufferRef big = dd && ok ? detail::finish(dst, kVecWait) : NULL) { tag709(big); CFRelease(dst); dst = big; }
                     }
                     double now = nowSec(), ms = (now - t) * 1000;
                     os_unfair_lock_lock(&gLock);
@@ -463,7 +487,7 @@ static void loop() {
                 os_unfair_lock_lock(&gLock);
                 gAtMaking = -1; gAtLeftN = 0;
                 os_unfair_lock_unlock(&gLock);
-                CFRelease(r.prev); CFRelease(r.cur);
+                let(r.prev, r.cur, r.fprev, r.fcur);
                 dispatch_semaphore_signal(gAtDone);
             }
             continue;
@@ -484,6 +508,11 @@ static void loop() {
                 wait = (nowSec() - r.asked) * 1000;
             }
             gWaitPeak = fmax(wait, gWaitPeak.load() * 0.995);
+            // gendetail asked with this pair: its sessions start here, outside the time taken. turned on or off, the
+            // times so far are another call's (the schedules' budget), they start over as for another size
+            bool det = r.fprev && !gReadyM && gSet.genDetail;
+            if (det != detWas) { os_unfair_lock_lock(&gLock); gRingN = gRingAt = 0; os_unfair_lock_unlock(&gLock); gPeak = 0; detWas = det; gDetRun = 0; }
+            if (det) det = detUp = detail::up(gSet.genTrust);
             double t = nowSec();
             CVPixelBufferRef dst = NULL;
             bool ok = false, tried = false;
@@ -501,8 +530,13 @@ static void loop() {
                 VTLowLatencyFrameInterpolationParameters *p = [[VTLowLatencyFrameInterpolationParameters alloc] initWithSourceFrame:fc previousFrame:fp interpolationPhase:@[@0.5f] destinationFrames:@[fd]];
                 NSError *err = nil;
                 tried = true;
+                bool dd = det && detail::begin(r.prev, r.cur, r.fprev, r.fcur, gSet.genTrust); // the vectors are made beside apple's call
                 ok = p && [proc processWithParameters:p error:&err];
                 if (!ok && fails == 0) logLine("frame generation: a frame failed%s%s", err ? ": " : "", err ? err.localizedDescription.UTF8String : "");
+                if (dd && !ok) detail::drop();
+                CVPixelBufferRef big = dd && ok ? detail::finish(dst, kVecWait) : NULL;
+                if (big) { tag709(big); CFRelease(dst); dst = big; } // else the small one, as without it
+                if (det) gDetRun = big ? std::min(gDetRun + 1, 1000) : 0;
             }
             // a session can start fine and then fail every frame. it still said "ready" then and nothing was generated:
             // start a new one, and give up (visible in the overlay) if that keeps failing too
@@ -527,11 +561,12 @@ static void loop() {
             if (tell) dispatch_semaphore_signal(tell);
             if (old) CFRelease(old);
             if (dst && !keep) CFRelease(dst);
-            CFRelease(r.prev); CFRelease(r.cur);
+            let(r.prev, r.cur, r.fprev, r.fcur);
             dispatch_semaphore_signal(gDone);
         }
     }
     if (gReadyM) ownStop();
+    if (detUp) detail::stop();
     if (proc) [proc endSession];
     if (dstPool) CVPixelBufferPoolRelease(dstPool);
     os_unfair_lock_lock(&gLock);
@@ -540,7 +575,7 @@ static void loop() {
     CVPixelBufferRef res = gResult;
     gResult = NULL;
     os_unfair_lock_unlock(&gLock);
-    if (had) { CFRelease(r.prev); CFRelease(r.cur); }
+    if (had) let(r.prev, r.cur, r.fprev, r.fcur);
     if (res) CFRelease(res);
     dropAt();
     dispatch_semaphore_signal(gStopped);

@@ -16,8 +16,10 @@ int model();                     // the generator in use: gSet.genModel, or 0 (a
 const char *modelNote();         // "" or why the chosen generator is not the one in use
 bool ready(int w, int h, int model = 0); // session up for this size and generator. asking starts (or restarts) the session
 // 420v, both retained by us while needed. ready: the frames are still being written (gpu work, the noise filter),
-// the thread waits, spinning, until it says yes. full, sd: range and matrix of the values (only the second generator asks)
-void request(CVPixelBufferRef prev, CVPixelBufferRef cur, bool (^ready)(void) = nil, bool full = false, bool sd = false);
+// the thread waits, spinning, until it says yes. full, sd: range and matrix of the values (only the second generator asks).
+// fullPrev, fullCur: gendetail (detail.h), the full size frames prev and cur were shrunk from; null: as without it
+void request(CVPixelBufferRef prev, CVPixelBufferRef cur, bool (^ready)(void) = nil, bool full = false, bool sd = false,
+             CVPixelBufferRef fullPrev = NULL, CVPixelBufferRef fullCur = NULL);
 void cancel();                   // the pending request is no longer wanted
 void tellWhenDone(dispatch_semaphore_t s); // once: signal s when the last request has been answered (or has failed)
 bool done();                     // the last request has been answered
@@ -25,6 +27,7 @@ CVPixelBufferRef take(double graceMs); // the middle frame of the last request, 
 double peakMs();                 // slowly decaying max of recent generation times
 double usualMs();                // the time 95 of 100 of the last 120 frames were made in, 0 before there are 20
 double lastMs();                 // the last frame's
+bool detailActs();               // gendetail made the last 20 pairs full size in a row, timed since it turned on (the budget's lower floor)
 double waitPeakMs();             // the same for the time spent waiting on `ready`
 const char *status();            // short text for the overlay
 
@@ -34,7 +37,8 @@ const char *status();            // short text for the overlay
 // left out. a new request replaces one not yet picked up; the one being made goes on until it is cancelled. gap: the
 // pair's content gap in seconds, positions after the first are due that much later per unit of t (see pairMs)
 static const int kAtMax = 16;    // positions a request holds: 240 hz on 20 fps needs 9, times 8 in a dip more
-void requestAt(CVPixelBufferRef prev, CVPixelBufferRef cur, long pair, const float *t, int n, int how, double gap, bool (^ready)(void) = nil, bool full = false, bool sd = false);
+void requestAt(CVPixelBufferRef prev, CVPixelBufferRef cur, long pair, const float *t, int n, int how, double gap, bool (^ready)(void) = nil, bool full = false, bool sd = false,
+               CVPixelBufferRef fullPrev = NULL, CVPixelBufferRef fullCur = NULL); // fullPrev, fullCur: as request
 CVPixelBufferRef takeAt(long pair, float t, double graceMs); // the frame nearest t (within 0.02), +1. null: not made, or not by then. older ones go
 bool making();                   // any rate: a pair's frames are being made right now (the log, missed refreshes)
 bool comingAfter(long pair, float t); // a position of pair past t (by 0.02) is made, waiting or being made: not one replaced, dropped or failed

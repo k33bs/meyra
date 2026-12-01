@@ -18,6 +18,7 @@ struct Stats {
     int notShown = 0;                            // presented but never reached the screen
     int rolled = 0;                              // frames with the picture shifted vertically, dropped
     int drained = 0;                             // frames left out because the display's queue had backed up: repeats in plain passthrough, generated frames
+    int yielded = 0;                             // rateYield: made frames left out (or not asked) so the game frame after them keeps its refresh
     int gen = 0, genLate = 0, genSkipped = 0;    // generated frames shown, not ready in time, too much motion
     int genNext = 0;                             // of those shown: not ready when due and put up when they came (genLateNext)
     int sr = 0, srLate = 0;                      // frames through apple super resolution, frames that fell back to metalfx (scaler busy or late)
@@ -57,7 +58,8 @@ struct Stats {
 // any rate: what the planner is doing, for the overlay and the log
 struct RateInfo { bool on = false; int mode = 0, why = 0, rises = 0, steps = 0, late = 0, pauses = 0, held = 0; double num = 0, d = 0, budget = 0, period = 0, screen = 0, lag = -1, hz = 0, cushion = 0;
                   bool even = false; double speed = 0, level = 0; long counted = 0, byArrival = 0, capped = 0; // even: rateEvenLate's content clock runs (slots.h Clock): its speed now (usual gap / step), level (arrival - content), pictures by count, by arrival, held under the cushion // the planner's (slots.h), period: of the output. screen: its hz, when it took fewer slots than asked. lag: hand-over to glass as the drain saw it, -1 not on a screen. hz: the screen's refresh as measured (else its mode's), cushion: the delay held on purpose (rateCushion)
-                  int net = 0, netTrips = 0; double netGpu = 0, netSlot = 0, netLate = 0, netAgain = 0; }; // rateEnhanceMade: 0 off, 1 the net runs on made frames too, 2 idle (no net chosen), 3 stepped aside (the gpu p95 a frame and the slot in ms, the late share of made slots, s until it tries again; trips so far); 4 idle (the chain has no net after the interpolator)
+                  int net = 0, netTrips = 0; double netGpu = 0, netSlot = 0, netLate = 0, netAgain = 0;
+                  bool catchUp = false; long caught = 0, lateOut = 0; }; // rateCatchUp acting (the planner has it), catch-ups so far, late pictures kept out of the peak // rateEnhanceMade: 0 off, 1 the net runs on made frames too, 2 idle (no net chosen), 3 stepped aside (the gpu p95 a frame and the slot in ms, the late share of made slots, s until it tries again; trips so far); 4 idle (the chain has no net after the interpolator)
 RateInfo rateInfo();
 bool rateClock();                // the output rate runs and times its pictures by the capture clock (unless -rateClock NO)
 // a generated frame, dither removal and the enhance net before the interpolator, dither removal, the net after dither
@@ -114,6 +116,7 @@ bool stabRan();                     // stabilise steadied a frame in the last ha
 double genBudgetMs();  // early schedule: how long after its real frame arrived a generated frame is due, as last planned
 bool genLateRoom();    // genLateNext has room to act on this screen and schedule
 int genSmallNow();    // the smaller size frames are being generated at (genSmall's number, with a 1080p source), 0 = full size
+bool detailNow();     // gendetail acts: genSmall 1 at work, the noise filter off (the shown real frames are then the raw ones it takes its detail from)
 bool deepNow();                      // apple super resolution and frame generation are taking turns right now
 void fitSize(size_t dw, size_t dh, size_t W, size_t H, size_t &fw, size_t &fh); // the picture inside a drawable, as show() places it (centred)
 float hudLocked();                   // hud lock: share of the picture locked at the last count, -1 while there is none

@@ -44,6 +44,9 @@ struct Settings {
     std::atomic<bool> passthrough{false};// everything off without touching the other settings
     std::atomic<bool> audio{true};
     std::atomic<double> audioTrim{0};    // seconds, positive = later
+    std::atomic<float> audioVol{1};      // the app's own volume for the speakers, a knob place 0..1 in 5 % steps, the gain is its cube. 1: samples untouched
+    std::atomic<bool> audioMute{false};  // the app's own mute, for the speakers. never saved: every start is unmuted
+    std::string audioOut;                // main thread only: the output device's uid, "" = automatic (follows the system's default)
     std::atomic<int> refresh{1};         // 0 leave the display alone, 1 auto, 2 match source rate
     std::atomic<bool> overlay{false};
     std::atomic<float> genFloor{12};     // early schedule: the least time a generated frame is waited for, ms. lower = sooner on screen with a quick generator, more late frames
@@ -58,6 +61,8 @@ struct Settings {
     // 1080p: apple's interpolator gets frames shrunk to a size it is quicker at, the generated frame is enlarged again. softer the smaller.
     // 0 off, 1 1280x720 (its fast size, ~4 ms instead of ~11; what "on" was while this was a switch, so a saved yes still means it), 2 1344x768, 3 1536x864
     std::atomic<int> genSmall{0};
+    std::atomic<bool> genDetail{false};  // genSmall 1: the generated frame is enlarged with the fine detail of the two real frames moved in along media engine vectors (detail.h). about 0.5 ms more than 720 alone, the slow few ~0.8
+    std::atomic<bool> genTrust{false};   // genDetail: a second vector field the other way, a side whose vector does not come back gives no detail. measured no better
     std::atomic<int> genDeadline{0};     // early schedule, how long a generated frame is waited for: 0 by the slowest recent one (decaying peak + 2.5 ms, never under genFloor), 1 by the usual (95th percentile of the last 120 + a margin, no floor)
     std::atomic<bool> genLateNext{false};// a generated frame that is not ready when due is still shown when it comes, while a refresh of the screen lies between it and its real frame. else dropped
     std::atomic<bool> gpuAwake{false};   // a tiny job keeps the gpu from clocking down between frames while a net or the second generator is in use. costs power
@@ -105,6 +110,10 @@ struct Settings {
     std::atomic<int> rateCushion{0};      // ticks of delay held on purpose (0 to 3): a game frame that much late (a dropped frame) is still in time, no hold
     std::atomic<bool> rateEvenLate{false}; // content by count, not arrival: a game that moves a fixed step a frame (most at 30) has its late frames
                                           // shown at its pace, the delay riding in the cushion (slots.h Clock). needs a cushion
+    std::atomic<bool> rateCatchUp{false};  // after a hiccup the output steps back to the earliest delay that still holds (rate 2,
+                                          // rate 3 with a cushion, not with rateEvenLate): slots.h Params::catchUp
+    std::atomic<bool> rateYield{false};    // a made frame that would push the next game frame a refresh on gives its place up
+                                          // (rate 0 on the early schedule near 60 fps, rates 4 and 5)
     std::atomic<bool> rateEnhanceMade{false}; // the enhance net after the generator keeps running while made frames go up, on made and real
                                           // frames alike, while the gpu keeps up (renderer.mm netMadeTick). off: the net steps aside, as before
     // side bars (sidefill.h): what the window leaves free around the picture. 0 = black, as before
