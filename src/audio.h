@@ -21,10 +21,14 @@ void pushInt32(const int32_t *s, long frames, int channels, double t, int64_t pa
 void pushFloat(const float *s, long frames, int channels, double t);   // interleaved float
 void lost();                     // no signal: packets until the next push are not continuous
 
-// once a second: aim the delay at (video capture -> glass) + trim - output device latency
-void retarget(double videoDelay, double trim, bool mute);
+// once a second: aim the delay at (video capture -> glass) + trim - output device latency, at least the floor + cushion
+// (audio > ride out sound stalls, seconds; 0: off, as 0.7.0). autoCushion: automatic, the depth follows the stalls
+// (audioout::autoRaise), cushion is then 0
+void retarget(double videoDelay, double trim, bool mute, double cushion = 0, bool autoCushion = false);
 void setMute(bool mute);
 std::string statusLine();        // for the overlay
+double autoDepth();              // ride out sound stalls > automatic: the seconds held over the floor now (the depth and one output
+                                 // call), -1 until it runs
 
 // audio > output, main thread. uid "" = automatic: the default output unit, which follows the system's choice
 struct Output { std::string name, uid, transport; int channels = 0; double rate = 0; bool isDefault = false; };
@@ -38,6 +42,7 @@ std::string playing();           // the name of the device that plays now, "" wh
 bool stalled();                  // case 4: nothing plays, follow() keeps trying
 std::vector<std::string> outNames(); // the output devices played to this run, for the debug report's name rules
 int outTest();                   // --audio-out-test: units set up on every output and taken down, never started
+int selfTest();                  // --self-test: capture stalls on a made-up timeline, cushion off and on. no unit, nothing played
 void setGain(float vol, bool mute);  // the app's own volume (0..1, a knob place) for the speakers, not recordings
 void setInput(const std::string &input); // main thread: the input and how it was found ("usb3 digital audio, auto: same name"), "" if not known
 
@@ -47,6 +52,10 @@ struct Stats {
     double peakL = 0, peakR = 0; // pushed stereo, after the fold down
     double rawPeak = 0;          // any input channel before the fold down
     double outPeak = 0;          // what was sent to the output device (0 while muted)
+    int late = 0;                // with a cushion: packets later than the old margin, ridden out unless an underrun says otherwise
+    int picked = 0;              // automatic: pick-ups where the sound stopped, after a stall longer than the depth
+    double depthMs = 0, targetMs = 0; // automatic: held now over the floor, and what it moves toward, both with the one output
+                                      // call under the depth (as autoDepth). 0 when not automatic
 };
 Stats takeStats();
 

@@ -3,8 +3,8 @@
 // additional terms under section 7 of the licence: see "licence" in README.md
 #pragma once
 
-// gpuAwake: the gpu clocks down between frames, and the same work then takes two to three times as long when the
-// next frame comes (measured on the second generator: 5.5 ms a frame, 2.6 with the gpu kept busy; research/speed-gen.md).
+// gpuAwake: the gpu clocks down between frames, and the same work then takes about twice as long when the
+// next frame comes (measured on the second generator: 5.5 ms a frame, 2.6 with the gpu kept busy, on an m4 max).
 // macos has no way to ask for the clock, so this keeps a little work on it: one group of 32 threads spinning for
 // about 1.5 ms out of every 2, on a queue of its own. the other cores stay free. it costs power for as long as it
 // runs, apple calls the trick wasteful, and an os update can stop it working: a setting, off unless chosen

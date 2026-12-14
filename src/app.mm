@@ -10,23 +10,31 @@
 #include "audio.h"
 #include "audiomatch.h"
 #include "audioout.h"
+#include "rtcap.h"
 #include "awake.h"
 #include "capcheck.h"
 #include "common.h"
 #include "display.h"
 #include "framegen.h"
+#include "fit.h"
 #include "detail.h"
 #include "flyhigh.h"
 #include "blocks.h"
+#include "mfxgen.h"
 #include "superres.h"
 #include "nets.h"
 #include "noise.h"
+#include "probe.h"
 #include "record.h"
 #include "renderer.h"
 #include "source.h"
 #include "update.h"
+#include "phase.h"
 #include "debugreport.h"
+#include "waits.h"
+#include <functional>
 #include <set>
+#include <mach/mach_time.h>
 
 static const unsigned kAudioIoFrames = 128;     // output buffer. research ran at 64; 128 leaves room on a busy machine
 static const double kDefaultVideoDelay = 0.03;  // seconds, for the audio until the picture delay has been measured
@@ -59,6 +67,7 @@ static NSString *ns(const std::string &s) { return @(s.c_str()); }
 - (NSScreen *)reportScreen;              // the debug report's parts from the running app
 - (void)reportLive:(const std::function<void(const char *, const std::string &)> &)section;
 - (void)fillOutMenu:(NSMenu *)m;         // audio > output, as the devices are now
+- (int)overlayTest:(const char *)dir;     // --self-test: the full overlay laid out at the window sizes, every switch on
 @end
 
 static AppDelegate *gApp;
@@ -96,6 +105,75 @@ static NSString *netMadeName(const renderer::RateInfo &ri) {
 // made frames give way (rateYield) can act: rates 4 and 5, or rate 0 on the early schedule with frame generation on,
 // not in turns (the deep path: its timing is the stages', give way stays out of it)
 static bool yieldActs() { return rateRuns() ? gSet.rate == 4 || gSet.rate == 5 : !gSet.rate && effFrameGen() && framegen::available() && gSet.early && !renderer::deepNow(); }
+// line up with the screen's refresh (ratePhase): what it does now, from the render thread's last word
+static NSString *phaseName(const renderer::RateInfo &ri) {
+    if (!gSet.ratePhase) return @"off";
+    if (!rateRuns() || !ri.on) return @"idle: the output rate is not running";
+    switch (ri.phase) {
+    case 1: return [NSString stringWithFormat:@"on, a frame every %d refreshes, %.0f %% waited", ri.phaseK, ri.phaseHeld * 100];
+    case 2: return @"idle: a frame is not a whole 2 or more refreshes";
+    case 3: return @"idle: full screen on a variable refresh screen, nothing to line up with";
+    case 4: return @"idle: every screen refresh lines up already";
+    case 5: return @"idle: nothing on the glass yet";
+    }
+    return @"idle";
+}
+// the display line's tail (a long info line goes on over the next lines): full screen on a screen whose variable range holds the source, and match display refresh is
+// not automatic (every screen refresh keeps the screen's rate on purpose: nothing said)
+static NSString *refreshNote() {
+    if (!display::couldVary() || display::variable() || (gSet.rate == 2 && rateRuns())) return @"";
+    return gSet.refresh == 2 ? display::noMatch() ? @". match display refresh source rate: no mode at the source rate here, meyra leaves the mode alone and times frames as for a fixed rate"
+                                                  : @". variable refresh not used: match display refresh source rate sets a fixed mode"
+         : gSet.refresh == 0 ? @". match display refresh off: meyra leaves the mode alone and times frames as for a fixed rate" : @"";
+}
+// genFit acting without a generate at size: ", at 1920×1080 (fitted)", else ""
+static NSString *fitAt() {
+    int w, h;
+    return renderer::genFitNow() == 1 && renderer::genSizeNow(w, h) ? [NSString stringWithFormat:@", at %d×%d (fitted)", w, h] : @"";
+}
+// genMulti in a few words: "" while it acts, else why not (the overlay row, the menu title, the status line)
+static NSString *multiWhy() {
+    if (!gSet.genMulti) return @"off";
+    if (!rateRuns()) return @"idle: needs an output rate";
+    if (gSet.rateBlend || framegen::model()) return @"idle: apple's generator only";
+    if (*framegen::multiNote()) return [@"refused here, " stringByAppendingString:@(framegen::multiNote())];
+    if (framegen::multiActs()) return @"";
+    int w, h, fw, fh, up, sw, sh;
+    renderer::lastSize(w, h, fw, fh, up);
+    if ((renderer::genSizeNow(sw, sh) ? (long)sw * sh : (long)w * h) <= framegen::kMultiPx) return @"idle";
+    // can generate at get this source to 1536x864 at all? 4k is more than one shrink away, a shape far from 16:9 has
+    // none of its sizes, and a size under the limit other than 1080p has no generate at. the gate as the renderer asks
+    // it, the size check stood in for (sizeOk is the render thread's): it does not decide the generate at part
+    auto any = [](int, int) { return true; };
+    if (fit::gate(true, 0, 3, gSet.genFit, w, h, framegen::limit(), any).sm) return @"idle: needs generate at 1536×864 or smaller";
+    if (!gSet.genFit && fit::gate(true, 0, 3, true, w, h, framegen::limit(), any).sm) return @"idle: needs fit larger sources and generate at 1536×864 or smaller";
+    return @"idle: this source is over 1536×864 and generate at cannot make it smaller";
+}
+// genMulti acting: what it gets done now (the drop rule leaves out what has no time before the next pair)
+static NSString *multiDoing() {
+    int s = framegen::multiNow();
+    return s == 2 ? @"on, middle only now: no time for the quarters" : s == 1 ? @"on, some quarters left out now: no time for all" : @"on, apple's makes 1/4, 1/2, 3/4";
+}
+// which generator makes only the middle of a gap (any rate): one place for every generator that does, so a later one
+// says it here too (a line of its own; until then "this generator"). apple's with every in-between on: why it is idle
+static NSString *onlyMiddle(int gm) {
+    if (gm == 0 && gSet.genMulti) return [NSString stringWithFormat:@"apple's makes only the middle (every in-between: %@)", multiWhy()];
+    if (gm <= 2) return @"apple's and the second generator make only the middle";
+    if (gm == 4) return @"the metalfx generator makes only the middle";
+    return @"this generator makes only the middle";
+}
+// even out late frames acting with a generator that makes only the middle: its slots sit anywhere in the gap, so most
+// of them show a real frame. nil: blend, block matching, or apple's making every in-between
+static NSString *evenMiddle() {
+    int gm = framegen::model();
+    if (gSet.rateBlend || gm == 3 || (gm == 0 && gSet.genMulti && framegen::multiActs())) return nil;
+    return [onlyMiddle(gm) stringByAppendingString:@", so most slots show a real frame: apple's generator makes every in-between frame at 1536×864 or smaller, or block matching, or blend"];
+}
+// audio > ride out sound stalls (audioCushion): the step and its sound delay
+static NSString *soundCushionName() {
+    int c = gSet.audioCushion;
+    if (c == audioout::kCushionAuto) return audio::running() && audio::autoDepth() >= 0 ? [NSString stringWithFormat:@"automatic (now +%.0f ms)", audio::autoDepth() * 1000] : @"automatic";
+    return c >= 1 && c <= 3 ? [NSString stringWithFormat:@"%@ (+%.0f ms)", c == 1 ? @"small" : c == 2 ? @"medium" : @"large", audioout::cushion(c) * 1000] : @"off"; }
 static NSString *cushionName() { int c = gSet.rateCushion; return c == 1 ? @"one tick (+17 ms)" : c == 2 ? @"two ticks (+33 ms)" : c == 3 ? @"three ticks (+50 ms)" : @"off"; }
 static NSString *rateText() {
     int r = gSet.rate;
@@ -232,8 +310,8 @@ static NSString *upscalerText(int up, const renderer::Stats &s, const superres::
 // "@" and the selector for items appkit runs itself; "#" and the title for a submenu; "-" for lines that only tell
 struct Tip { const char *key, *name, *what; };
 static const Tip kTips[] = {
-    {"fullscreen", "full screen", "the picture fills the screen, esc leaves it. a screen with variable refresh then shows each frame as it comes, with much less delay"},
-    {"@toggleFullScreen:", 0, "the picture fills the screen, esc leaves it. a screen with variable refresh then shows each frame as it comes, with much less delay"},
+    {"fullscreen", "full screen", "the picture fills the screen, esc leaves it. a screen with variable refresh then shows each frame as it comes, with much less delay, while match display refresh is on automatic (source rate sets a fixed mode). with an output rate, the one variable refresh screen tried did not follow it: a fixed 60 hz mode was smoother"},
+    {"@toggleFullScreen:", 0, "the picture fills the screen, esc leaves it. a screen with variable refresh then shows each frame as it comes, with much less delay, while match display refresh is on automatic (source rate sets a fixed mode). with an output rate, the one variable refresh screen tried did not follow it: a fixed 60 hz mode was smoother"},
     {"overlay", "status overlay", "source, frame rate, delay, the order things run in, and most switches with their key and what they are set to"},
     {"framegen", "frame generation", "makes a frame between every two real ones when the source repeats frames (a 30 fps game in a 60 hz signal). 60 fps content is shown as it is. one cpu core stays busy"},
     {"schedule:1", 0, "generated and real frames go up a few ms sooner (about 3)"},
@@ -243,41 +321,44 @@ static const Tip kTips[] = {
     {"genmodel:1", 0, "generated frames come from a small flow net on the gpu, working at 480 lines: sharper, holds up on fast pans, small still things can double. shares the gpu with everything else. needs its files in application support, meyra/flyhighfg (experimental)"},
     {"genmodel:2", 0, "the same net working at 720 lines: finer on slow motion, loses fast pans. needs its files in application support, meyra/flyhighfg (experimental)"},
     {"genmodel:3", 0, "generated frames come from block matching on the gpu, no net and no files. quicker than apple's, searches pans up to about 160 px a frame, edges of moving things can tear (experimental)"},
-    {"genmodel", "frame generator", "which generator makes the frames in between: apple's, a second one that is not part of meyra and runs from files you download or install yourself, or block matching, which needs no files"},
-    {"#Frame Generator", 0, "which generator makes the frames in between: apple's, a second one that is not part of meyra and runs from files you download or install yourself, or block matching, which needs no files"},
+    {"genmodel:4", 0, "generated frames come from apple's metalfx interpolator on the gpu, led by motion the media engine measures between the two real frames. as close to the real frames as apple's on test clips, worse on fades, at about 8 ms a frame at 1080p. a change of scene or a very fast turn usually shows the real frame instead. macos 26 (experimental)"},
+    {"genmodel", "frame generator", "which generator makes the frames in between: apple's, a second one that is not part of meyra and runs from files you download or install yourself, block matching, which needs no files, or apple's metalfx with motion vectors"},
+    {"#Frame Generator", 0, "which generator makes the frames in between: apple's, a second one that is not part of meyra and runs from files you download or install yourself, block matching, which needs no files, or apple's metalfx with motion vectors"},
     {"genshift", "shift first", "block matching: the shift of the whole picture is searched first and used as the start, for pans faster than about 160 px a frame (experimental)"},
     {"gensmallfast", "small fast things", "block matching: small things that move fast (a character, a ball) are followed into the made frames instead of left behind or smeared, where the search used to lose them. the search takes a little longer: 2.4 to 2.7 ms a pair (experimental)"},
     {"genoutline", "keep the followed character whole", "block matching: a still or slowly moving thing in front of moving scenery (the character the camera follows) keeps its outline, ground that only one of the two frames shows is filled from around it, and the picture's border is left alone. about 0.3 ms more a pair (experimental)"},
+    {"genhuderase", "keep still things out of the search", "block matching: what has stood still for about a second (the hud, the minimap, a logo) and the hud areas you marked are taken out of both frames before the motion is searched, filled in from around, and put back after the frame is made. the scenery passing behind a hud no longer sticks to it or smears its edges. a thing that moves is never taken out. about 0.8 ms more a pair (experimental)"},
     {"gensharp", "made frames as sharp as real ones", "block matching: the fine detail the shift loses is given back, held inside what is around each pixel so nothing rings. a slightly wrong match gets sharper too. a made frame takes 0.16 ms more (experimental)"},
     {"gencutguard", "real frame across a cut", "block matching, output rate: when most of the picture fits no motion (a cut, a camera whip), the slots show the nearer real frame instead of a made one torn between two pictures, until most fits again (experimental)"},
     {"gensides", "one side, steady", "block matching: where something covers or uncovers what is behind it, the side to show is chosen once for the pair and smoothed, so it does not turn into noise the way \"one side where frames disagree\" can. the search takes 0.4 to 0.5 ms longer a pair (experimental)"},
     {"genfallback", "soft where the match is bad", "block matching with an output rate: where the frame before and the one after still disagree after both are moved into place, the made frame is a cross-fade of the two there. soft instead of torn edges around moving things. a made frame takes 0.65 to 0.73 ms (experimental)"},
     {"gendoubt", "one side where frames disagree", "block matching: where the frame before and the one after disagree about what moves where, the side that fits its surroundings is taken instead of a double image (experimental)"},
     {"gensmall:0", 0, "apple's interpolator gets the frames at full size: about 11 ms a frame, the sharpest generated frames"},
-    {"gensmall:3", 0, "apple's interpolator gets a copy at 1536x864 and the result is scaled back up: about 7 ms instead of 11 a frame, a little softer. 1080p sources only"},
-    {"gensmall:2", 0, "apple's interpolator gets a copy at 1344x768 and the result is scaled back up: about 6 ms instead of 11 a frame, softer. 1080p sources only"},
-    {"gensmall:1", 0, "apple's interpolator gets a copy at 1280x720, its fast size, and the result is scaled back up: about 4 ms instead of 11 a frame, the softest generated frames. 1080p sources only"},
-    {"gensmall", "generate at", "the size apple's interpolator works at. smaller is quicker and softer, real frames are not touched. 1080p sources only"},
-    {"gendetail", "detail from the real frames", "with generate at 1280x720 only: the made frame is enlarged and the fine detail of the two real frames is moved into it along motion vectors from the media engine, where the two real frames agree along them. on calmer pictures ahead of 1536x864, on fast camera turns about level with it, softer than full size. still areas can shimmer more than without it. about half a ms more a frame than 1280x720 alone, the slowest about 1 ms more. 1080p sources only, macos 26, idle while the noise filter is on (experimental). shift + t turns it on and off, on also sets 1280x720"},
+    {"gensmall:3", 0, "apple's interpolator gets a copy at 1536x864 and the result is scaled back up: about 7 ms instead of 11 a frame, a little softer. 1080p sources, and 1440p with fit larger sources"},
+    {"gensmall:2", 0, "apple's interpolator gets a copy at 1344x768 and the result is scaled back up: about 6 ms instead of 11 a frame, softer. 1080p sources, and 1440p with fit larger sources"},
+    {"gensmall:1", 0, "apple's interpolator gets a copy at 1280x720, its fast size, and the result is scaled back up: about 4 ms instead of 11 a frame, the softest generated frames. 1080p sources, and 1440p with fit larger sources. also the metalfx generator: about 4 ms instead of 8, much softer, 1080p sources only"},
+    {"gensmall", "generate at", "the size apple's interpolator works at. smaller is quicker and softer, real frames are not touched. 1080p sources, and 1440p with fit larger sources. the metalfx generator takes full size or 1280x720 only, 1280x720 on 1080p sources only"},
+    {"genfit", "fit larger sources", "a source larger than apple's interpolator takes (1440p, 4k; macos 27 tells the limit, an m4 max says 1920 a side and 1920x1080 in pixels; macos 26 has no query and the same is assumed) gets a copy shrunk to fit, and the made frame is enlarged back. real frames are not touched. off: such a source makes no frames. at 1440p generate at's sizes work too, at 4k the fitted size is the only one"},
+    {"gendetail", "detail from the real frames", "with generate at 1280x720 only: the made frame is enlarged and the fine detail of the two real frames is moved into it along motion vectors from the media engine, where the two real frames agree along them. on calmer pictures ahead of 1536x864, on fast camera turns about level with it, softer than full size. still areas can shimmer more than without it. about 0.7 ms more a frame than 1280x720 alone, the slowest about 1 ms more. 1080p sources only, macos 26, idle while the noise filter is on (experimental). option + t turns it on and off, on also sets 1280x720"},
     {"gentrust", "only vectors that come back", "with detail from the real frames: a second vector field the other way, and a side whose vector does not come back gives no detail. measured on test clips: no gain, a hair worse. for looking at by eye (experimental)"},
-    {"#Generate At", 0, "the size apple's interpolator works at. smaller is quicker and softer, real frames are not touched. 1080p sources only"},
-    {"gendeadline:0", 0, "early schedule: a generated frame is waited for as long as the slowest recent one took, and never less than 12 ms. few late frames, more delay than a quick generator needs"},
+    {"#Generate At", 0, "the size apple's interpolator works at. smaller is quicker and softer, real frames are not touched. 1080p sources, and 1440p with fit larger sources"},
+    {"gendeadline:0", 0, "early schedule: a generated frame is waited for as long as the slowest recent one took, and never less than 12 ms (6 while bring back detail acts). few late frames, more delay than a quick generator needs"},
     {"gendeadline:1", 0, "early schedule: a generated frame is waited for as long as 95 in 100 of the last 120 took, plus 2 ms. less delay with a quick generator, the slow few come too late"},
     {"gendeadline", "generated frame deadline", "early schedule: how long a generated frame is waited for before the picture goes on without it"},
     {"#Generated Frame Deadline", 0, "early schedule: how long a generated frame is waited for before the picture goes on without it"},
     {"rate:0", 0, "off: the frame schedule makes one frame between every two real ones, and only when the source repeats every frame"},
-    {"rate:1", 0, "a frame for every tick of the signal: with block matching or blend every gap between two real frames is filled at the signal's rate, also when the game dips below 30 or runs unlocked (apple's and the second generator fill the middle only). needs a screen at the signal's rate or variable (experimental)"},
+    {"rate:1", 0, "a frame for every tick of the signal: with block matching or blend every gap between two real frames is filled at the signal's rate, also when the game dips below 30 or runs unlocked (apple's and the second generator fill the middle only, apple's every in-between with that switch on). needs a screen at the signal's rate or variable (experimental)"},
     {"rate:2", 0, "a frame for every refresh of the screen, at the screen's own rate (100, 120, 144 hz): with block matching or blend most of what you see is made, not real. the display is left at its rate, match display refresh stays out of it. on a screen a little off the source (60.00 hz for 59.94) nearly every frame is made, at a phase that rolls through the gap every 16 s, and the delay is about a refresh more (experimental)"},
     {"rate:3:30", 0, "30 frames a second at even times, whatever the source sends. needs a screen at a multiple of it or variable (experimental)"},
     {"rate:3:50", 0, "50 frames a second at even times, whatever the source sends. needs a screen at a multiple of it or variable (experimental)"},
     {"rate:3:60", 0, "60 frames a second at even times, whatever the source sends: with block matching or blend 25 or 40 fps filled to 60. needs a screen at a multiple of it or variable (experimental)"},
     {"rate:4:2", 0, "twice the source's frames: one made in the middle of every gap, however long. needs a screen at least that fast: a slower one gets fewer, or only the real frames (60 fps content on a 60 hz screen) (experimental)"},
-    {"rate:4:3", 0, "three times the source's frames: with block matching or blend two made in every gap, evenly spaced. needs a screen at least that fast: a slower one gets fewer, or only the real frames (60 fps content on a 60 hz screen) (experimental)"},
-    {"rate:4:4", 0, "four times the source's frames: with block matching or blend three made in every gap, evenly spaced. needs a screen at least that fast: a slower one gets fewer, or only the real frames (60 fps content on a 60 hz screen) (experimental)"},
-    {"rate:5:2", 0, "twice the usual frame rate, and with block matching or blend as many made in a longer gap as fit it: meant to keep the output steady when the game dips. needs a screen at least that fast: a slower one gets fewer, or only the real frames (experimental)"},
+    {"rate:4:3", 0, "three times the source's frames: with block matching or blend two made in every gap, evenly spaced (apple's with every in-between: at 1/4 and 3/4). needs a screen at least that fast: a slower one gets fewer, or only the real frames (60 fps content on a 60 hz screen) (experimental)"},
+    {"rate:4:4", 0, "four times the source's frames: with block matching or blend three made in every gap, evenly spaced (apple's too with every in-between). needs a screen at least that fast: a slower one gets fewer, or only the real frames (60 fps content on a 60 hz screen) (experimental)"},
+    {"rate:5:2", 0, "twice the usual frame rate, and with block matching or blend as many made in a longer gap as fit it (apple's with every in-between: up to three, at the quarters): meant to keep the output steady when the game dips. needs a screen at least that fast: a slower one gets fewer, or only the real frames (experimental)"},
     {"rate:6", 0, "the source's own frames at their own times, nothing made in between: each a fixed delay after it came, as even as the source sends them. needs frame generation on (experimental)"},
-    {"rate", "output rate", "how many frames a second go to the screen and when. the frames in between are made at any point between two real ones: block matching makes any, apple's and the second generator only the middle, the rest then show the nearer real frame. once made frames are more than one in ten, the enhance net after generation, apple super resolution and stabilise step aside until they are under one in twenty-five for 3 s (a made frame alone goes up without the net), the frame schedule switches (schedule, deadline, late frames) decide nothing, and the capture clock times the frames whatever its switch says (experimental)"},
-    {"#Output Rate", 0, "how many frames a second go to the screen and when. the frames in between are made at any point between two real ones: block matching makes any, apple's and the second generator only the middle, the rest then show the nearer real frame. once made frames are more than one in ten, the enhance net after generation, apple super resolution and stabilise step aside until they are under one in twenty-five for 3 s (a made frame alone goes up without the net), the frame schedule switches (schedule, deadline, late frames) decide nothing, and the capture clock times the frames whatever its switch says (experimental)"},
+    {"rate", "output rate", "how many frames a second go to the screen and when. the frames in between are made at any point between two real ones: block matching makes any, apple's and the second generator only the middle (apple's 1/4, 1/2 and 3/4 with every in-between on), the rest then show the nearer real frame. once made frames are more than one in ten, the enhance net after generation, apple super resolution and stabilise step aside until they are under one in twenty-five for 3 s (a made frame alone goes up without the net), the frame schedule switches (schedule, deadline, late frames) decide nothing, and the capture clock times the frames whatever its switch says (experimental)"},
+    {"#Output Rate", 0, "how many frames a second go to the screen and when. the frames in between are made at any point between two real ones: block matching makes any, apple's and the second generator only the middle (apple's 1/4, 1/2 and 3/4 with every in-between on), the rest then show the nearer real frame. once made frames are more than one in ten, the enhance net after generation, apple super resolution and stabilise step aside until they are under one in twenty-five for 3 s (a made frame alone goes up without the net), the frame schedule switches (schedule, deadline, late frames) decide nothing, and the capture clock times the frames whatever its switch says (experimental)"},
     {"ratesnap:0.05", 0, "fewest real frames: a picture goes up as itself only where a slot comes within 5 % of a gap of it, its other slots are made. the evenest motion, a step at most 1.6 ms off its time (30 fps on 100 hz: 10 of the 30 real)"},
     {"ratesnap:0.1", 0, "some real frames, the default: within 10 % of a gap. steps up to 3-4 ms off (30 fps on 100 hz: 20 of 30 real, 25 on 60: 12 of 25)"},
     {"ratesnap:0.15", 0, "more real frames: within 15 % of a gap. steps up to 4-6 ms off (30 fps on 100 hz: all 30, 40 on 100: 30 of 40, 25 on 60: 18 of 25)"},
@@ -287,16 +368,20 @@ static const Tip kTips[] = {
     {"ratecushion:2", 0, "two signal ticks held on purpose, +33 ms at 60 hz: a frame the 30 fps game missed (a 66 ms gap, the next one shown twice) is still in time, made frames fill it at even steps. a frame later still (83 or 100 ms) holds a slot or two and goes on, the delay stays: no catch-up after it"},
     {"ratecushion:3", 0, "three signal ticks held on purpose, +50 ms at 60 hz: a 30 fps game that misses two frames in a row (a 100 ms gap) holds one slot, not two, and one that misses one and a half (83 ms) none. for games whose misses come in pairs"},
     {"#Ride Out Dropped Frames", 0, "delay held on purpose so that a game frame that comes one to three ticks late (the game dropped a frame or two) is still in time: no hold and no catch-up, the longer gap is filled with made frames at even steps. the price is that delay all the time: +17 ms a tick at a 60 hz signal, 20 ms at 50 hz (experimental)"},
-    {"rateevenlate", "even out late frames", "output rate, with ride out dropped frames: a game frame that comes late is shown one frame's step after the one before, not by when it came. most games at 30 fps move their picture a fixed step a frame, late or not (measured: a 50 ms frame moved as far as a 33 ms one), and by arrival such a frame crawls at two thirds speed for three refreshes, a rattle on near detail while turning. the content then plays a little slower while the game is late, the speed eased over a third of a second, and the delay floats inside the cushion. costs about a tick and a half more delay at the same cushion, and nearly every frame is a made one. wrong for a game that catches up after a late frame (moves by the time passed): that one gets the rattle instead. a missed frame (66 ms and more) and a freeze go by arrival as before (experimental)"},
-    {"ratecatchup", "catch up after a hiccup", "output rate 2, or 3 with ride out dropped frames: after a hiccup of ours (meyra late with a frame, a short stall; a capture that delivers late is not ours and does not count) the delay can stay a refresh higher than it needs, for good on rate 3 and up to 30 s on rate 2. rate 2: the hiccup's frame is kept out of what the delay follows, it comes back in seconds. rate 3: it steps back to the earliest delay that still holds: after two seconds a refresh over it, down over a third of a second, the content that long 5 % slower. at most once in 5 s, only where the most budget of the last minute fits, and twice the wait (up to 5 minutes) each time the delay had to rise again within 30 s. it stands aside while hiccups come in a series (a second within a minute) until two quiet minutes. the delay it keeps may sit up to a tenth of a refresh (1.7 ms at 60 hz) under what ride out asks for, never under the most a frame needed lately. greyed with even out late frames on: the delay floats in the cushion there by design (experimental)"},
-    {"rateyield", "made frames give way", "a made frame that would push the next game frame to a later refresh is left out: game frames are never shown later because of a made one. it trades made frames for delay. rates 4 and 5: a made frame the screen's one a refresh would hold past its due goes. on a game that drops a frame a second about 3 % (rate 4) to 8 % (rate 5) of the made frames go, the delay to the glass from 61-73 to 53-61 ms (simulated); the wait moves to the screen's queue, one more frame there. rate 0 on the early schedule (not in turns) with a game at 55 fps and up, held a second (off again under about 51): the frame after a dropped one goes up at once without an in-between, 53 to 36 ms (simulated); a game that swings between 45 and 60 gets a refresh's step at each swing down. rates 2 and 3 have one slot a refresh and never push: greyed there (experimental)"},
+    {"rateevenlate", "even out late frames", "output rate, with ride out dropped frames: a game frame that comes late is shown one frame's step after the one before, not by when it came. most games at 30 fps move their picture a fixed step a frame, late or not (measured: a 50 ms frame moved as far as a 33 ms one), and by arrival such a frame crawls at two thirds speed for three refreshes, a rattle on near detail while turning. the content then plays a little slower while the game is late, the speed eased over a third of a second, and the delay floats inside the cushion. acts at every signal tick, every screen refresh and fixed fps only, greyed at the others. costs about a tick and a half more delay at the same cushion, and nearly every frame is a made one. wrong for a game that catches up after a late frame (moves by the time passed): that one gets the rattle instead. a missed frame (66 ms and more) and a freeze go by arrival as before. its slots sit anywhere in a gap: apple's generator (unless it makes every in-between), the second generator and the metalfx generator make only the middle, so with them most slots show a real frame; apple's generator makes every in-between frame at 1536×864 or smaller, block matching or blend fill them (experimental)"},
+    {"ratecatchup", "catch up after a hiccup", "output rate every screen refresh, or fixed fps with ride out dropped frames: after a hiccup of ours (meyra late with a frame, a short stall; a capture that delivers late is not ours and does not count) the delay can stay a refresh higher than it needs, for good on fixed fps and up to 30 s on every screen refresh. every screen refresh: the hiccup's frame is kept out of what the delay follows, it comes back in seconds. fixed fps: it steps back to the earliest delay that still holds: after two seconds a refresh over it, down over a third of a second, the content that long 5 % slower. at most once in 5 s, only where the most budget of the last minute fits, and twice the wait (up to 5 minutes) each time the delay had to rise again within 30 s. it stands aside while hiccups come in a series (a second within a minute) until two quiet minutes. the delay it keeps may sit up to a tenth of a refresh (1.7 ms at 60 hz) under what ride out asks for, never under the most a frame needed lately. greyed with even out late frames on: the delay floats in the cushion there by design. gains simulated only, not yet checked on a screen (experimental)"},
+    {"rateyield", "made frames give way", "a made frame that would push the next game frame to a later refresh is left out: game frames are never shown later because of a made one. it trades made frames for delay. times and times following the gap: a made frame the screen's one a refresh would hold past its due goes. on a game that drops a frame a second about 3 % (times) to 8 % (times following the gap) of the made frames go, the delay to the glass from 61-73 to 53-61 ms (simulated); the wait moves to the screen's queue, one more frame there. output rate off, on the early schedule (not in turns) with a game at 55 fps and up, held a second (off again under about 51): the frame after a dropped one goes up at once without an in-between, 53 to 36 ms (simulated); a game that swings between 45 and 60 gets a refresh's step at each swing down. every screen refresh and fixed fps have one slot a refresh and never push: greyed there (experimental)"},
+    {"ratephase", "line up with the screen's refresh", "output rate: where one output frame spans two or more refreshes of the screen (60 fps on a 120 hz screen, fixed 30 on a 60 hz one), a frame about to go up less than 4 ms before a refresh waits until just after it. without it such a frame lands on that refresh or the next by a fraction of a ms, and while the output and the screen drift apart that comes in bursts every few seconds: uneven steps, 300 to 450 a minute, about 40 with it. the cost: a frame that waits goes up a whole refresh later (8 ms at 120 hz). on average about 2 ms more delay; with even out late frames 2 to 7 ms more. where the screen runs locked to the game that is every frame or none, for as long as it stays locked: mostly where frames would flip without it, but also for a frame handed over 3 to 4 ms before the refresh, which would have been fine. idle at one frame a refresh, at 60 on 100 hz, in full screen on a variable refresh screen, and at every screen refresh (it lines up already). simulated only, not yet checked on a screen (experimental)"},
     {"rateenhancemade", "enhance made frames", "output rate: the enhance net keeps running while made frames go up, on every frame that goes up, made or real. without it the net steps aside as soon as more than one frame in ten is made, and with even out late frames nearly every frame is: the picture loses the net's sharpness. the net then runs on twice as many frames or more, a 6x16 net at 1080p costs several ms each; when the gpu cannot keep up (a frame's gpu time past nine tenths of a slot, or made frames coming late) it steps aside for 15 s on all frames and tries again, longer each time. with enhance real frames only, made frames get the net itself here, not the real frame's kept change. a net in the chain before frame generation needs none of this (experimental)"},
     {"ratecushion", "ride out dropped frames", "output rate: delay held on purpose so that a game frame that comes late (the game dropped one) is still in time: no hold and no catch-up, the longer gap is filled with made frames at even steps. the price is that delay all the time: +17 ms a tick at 60 hz, 20 ms at 50 hz (experimental)"},
     {"ratesnap", "real frames", "output rate, where the screen's rate is not a whole multiple of the source's (30 fps on 100 hz, 25 on 60): how many pictures go up as themselves instead of a made frame a little off their time. more real pictures: fewer made ones and their faults, a little less even motion, as a real one is shown up to a few ms from its own time. a whole multiple (30 on 60 or 120) shows them all whatever this says (experimental)"},
+    {"genmulti", "every in-between", "output rate, apple's generator: it makes every in-between the slots ask for, not only the middle. 1/4, 1/2 and 3/4 of a gap, each handed on the moment it is out, and a slot shows the nearest of them; a slot within an eighth of a gap of a real frame shows the real one. times 2 and every tick: the middle, as before. times 3: 1/4 and 3/4 instead of the thirds, a twelfth of a gap off (3 ms at 30 fps). times 4, every refresh at 120 hz: on time. every refresh at 100 hz: up to an eighth of a gap off (4 ms at 30 fps), the steps a little uneven. even out late frames: its slots sit anywhere in the gap; without this most of them show a real frame, with it most get a made one, up to an eighth of a gap off. block matching makes each at its own time. use it at generate at 1536×864 (for a 60 fps game 1344×768: at 1536×864 the quarters are hit and miss there): at 1280×720 the made frames are softer, on some scenes no better than the real ones, and 1536×864 is softer than full size too, so it is worth it only where slots fall off the middle (times 3 and 4, every refresh at 100 or 144 hz, even out). all three take about 10 ms at 1280×720 and 20 at 1536×864, against 4 and 7 for the middle alone; the delay rises by up to about 3 ms at 1280×720, 7 at 1536×864, and while more than a few pairs in a hundred get quarters it is held up on every pair, not only on theirs: about 2-3 ms at 1280×720, 5-6 at 1536×864 (a 30 fps game with even out: no change, most of its pairs get quarters anyway). at full size it is idle. a pair gets only the frames that are out before the next one is due, else the middle as before: the overlay says \"middle only now\" then. detail from the real frames idles while it makes quarters. the first calls are checked: one that fails turns it off until frame generation is off for a few seconds, and so do three calls that did not finish in time within 10 s; two calls given up on that were still running 3 s later turn it off until meyra is started again. the overlay says which (experimental)"},
     {"rateblend", "blend in-betweens", "output rate: the frames in between are a cross-fade of the two real frames by time, not generated. no motion to go wrong, softer, little gpu time. works whichever generator is chosen, but needs block matching to start on this mac (experimental)"},
     {"genlatenext", "late generated frames", "a generated frame that is not ready when due is shown when it comes, a refresh later, instead of being left out. only on a screen that refreshes faster than the source sends (100, 120 hz, variable): at 60 hz the next refresh is the real frame's"},
     {"nethalf", "half precision", "the enhance net does the sums of its layers of up to 24 features in half precision: about 1.2 times quicker on 4x8 and 8x24 nets, next to nothing on 6x16 ones, the picture differs by a level or two of 255 at most. nets of 32 features are slower that way and stay as they are"},
-    {"gpuawake", "keep the gpu awake", "a tiny job keeps the gpu busy so it does not slow its clock between frames: the enhance net and the second generator then run about one and a half times as quick, unless something else already has the gpu full. it uses more power and makes more heat for as long as meyra is in front with a picture and one of the two is on"},
+    {"presentstats", "log where frames wait", "for a log: two more lines a second say where each frame waited between the present call and the screen (our command buffer late, or done on the gpu in time and held by macos), how the window stands (covered, in front, full screen, its screen's refresh, a scaled mode; other windows over it only when turned on here) and how busy the processor is (time meyra's threads waited for a core, the load). the frame log gets three more columns. on by itself for a run started with --log or -frameLog (-presentStats NO: not). costs about 30 ns a frame and half a ms a second on the main thread, measured outside the app; its effect on frame pacing on a screen is not measured yet"},
+    {"gpuawake", "keep the gpu awake", "a tiny job keeps the gpu busy so it does not slow its clock between frames: the enhance net and the second generator then run about one and a half times as quick, unless something else already has the gpu full. it uses more power and makes more heat for as long as meyra is in front with a picture and gpu work runs for every frame: an enhance net, a generator on the gpu (the second one, block matching, metalfx) or bring back detail"},
+    {"rtcapture", "capture on time", "on a busy mac (big builds running), the thread that brings each picture and its sound in from a blackmagic device waits its turn for the processor: the picture stutters and the sound breaks up. with this on it is woken on time, the way meyra's own drawing thread is, ahead of every ordinary thread. next to no extra work (measured in a test program, not yet with a card). if the system takes it back (the thread ran too long) or it keeps running past its slot, it gives up, says so in the overlay and the log, and the thread gets its earlier scheduling back (not its earlier priority class: macos does not allow that, the log says at what priority it goes on). only with a blackmagic device's (blackmagic driver) entry; other entries are greyed, unless it is on already: then it stays clickable so it can be turned off. it may change nothing if the delay comes from further up (the device's own software). not yet tried with a card"},
     {"genstill:0", 0, "unmoved pixels in generated frames come from the real frames, only where the two real pixels are the same. safe, does little on game pictures"},
     {"genstill:1", 0, "unmoved pixels in generated frames come from the real frames, small dither differences allowed. steadier huds and backgrounds"},
     {"genstill:2", 0, "compares how much a pixel changed with how much contrast is around it. steadiest backgrounds, can fade a thin line moving over a busy area"},
@@ -308,8 +393,8 @@ static const Tip kTips[] = {
     {"levels:1", 0, "the source's black is 16 and its white 235. pick it when blacks look grey"},
     {"levels:2", 0, "the source's black is 0 and its white 255. pick it when shadows look crushed"},
     {"levels", "levels", "which range of values the source sends. if blacks look grey or shadows look crushed, pick it by hand"},
-    {"colour:0", 0, "what the source says its colours are. the same on every screen, a little flat"},
-    {"colour:1", 0, "the contrast of a tv"},
+    {"colour:0", 0, "the video standard, what the source says its colours are. on macos 27 shown as a tv shows it: deeper shadows, best in a dim room"},
+    {"colour:1", 0, "the computer standard: lighter shadows and mid-tones than bt.709 on macos 27, easier in a bright room"},
     {"colour:2", 0, "no colour management: most saturated, and different on each screen"},
     {"colour", "colour", "how the picture's colours are handed to macos"},
     {"deband", "dither removal", "takes out the fine checker or noise pattern games add to hide banding, before upscaling and sharpening turn it into grain"},
@@ -366,24 +451,31 @@ static const Tip kTips[] = {
     {"upscale:5", 0, "a small trained filter per pixel, chosen by the edge under it, makes the picture at twice the size, which is then brought to the window. cannot ring, can look softer than metalfx (experimental)"},
     {"upscale", "upscaling", "how the picture gets from the source's size to the window's. it only runs when the window is larger than the source"},
     {"sharp:0", 0, "no sharpening"},
-    {"sharp:0.3", 0, "a little. brightness only, colour is left alone. the one to pick with enhance or metalfx on"},
-    {"sharp:0.6", 0, "the usual amount. brightness only, colour is left alone, edges get no bright halos"},
+    {"sharp:0.3", 0, "a little. brightness only, colour is left alone. the one to pick with an enhance net on"},
+    {"sharp:0.6", 0, "the usual amount, also with metalfx upscaling. brightness only, colour is left alone, edges get no bright halos"},
     {"sharp:0.9", 0, "a lot. brightness only, edges get no bright halos, grain gets sharper too"},
     {"sharp+", 0, "one step sharper. brightness only, colour is left alone"},
     {"sharp-", 0, "one step softer"},
-    {"sharp", "sharpening", "brightness only, colour is left alone, and limited so edges get no bright halos. with enhance or metalfx on, go lower"},
+    {"sharp", "sharpening", "brightness only, colour is left alone, and limited so edges get no bright halos. with an enhance net on, go lower"},
     {"audio", "audio", "the source's sound, held back so it lands with the picture. switching it restarts the source"},
     {"trim-", "audio", "the sound 5 ms earlier, for when lips and voices are off"},
     {"trim+", "audio", "the sound 5 ms later, for when lips and voices are off"},
     {"trim0", "audio", "back to the measured delay, no nudge"},
+    {"audiofollow", "follow the picture's delay", "the sound always follows the picture's measured delay, moving halfway to it each second. on: a change of more than 10 ms is taken at once, one short fade instead of a few over several seconds. halfway still: past half a second, a small or repeated jump back within two figures, and with even out, as that picture swings on purpose (experimental)"},
+    {"audiocushion:0", 0, "off: the sound plays with the least delay it can, about 15 ms past what the output adds. when a busy mac hands the sound over late, it breaks up for a moment"},
+    {"audiocushion:1", 0, "60 ms held in reserve, about 63 ms more sound delay with the output's own call: a stall of the mac up to about 60 ms is ridden out, not heard. on headphones or speakers that wait for the picture anyway (frame generation, wired) this costs little or nothing; where the sound is already behind the picture (bluetooth) it is about 63 ms more behind"},
+    {"audiocushion:2", 0, "100 ms held in reserve, about 103 ms more sound delay with the output's own call: a stall of the mac up to about 100 ms is ridden out, not heard. where the sound is already behind the picture (bluetooth) it is about 103 ms more behind"},
+    {"audiocushion:3", 0, "150 ms held in reserve, about 153 ms more sound delay with the output's own call: a stall of the mac up to about 150 ms is ridden out, not heard. where the sound is already behind the picture (bluetooth) it is about 153 ms more behind: lips are visibly off"},
+    {"audiocushion:4", 0, "as much sound delay as the stalls of the last minutes asked for, 10 to 150 ms and a few ms more. it starts low; a stall after a calm spell is heard once, as a short pause after which the sound goes on where it stopped, at least 10 ms, and the ones after it, no larger, are ridden out. nothing is played twice. five minutes without a stall that large and it falls back slowly. where the sound is already behind the picture (bluetooth) it is about 13 to 33 ms more behind while the mac is calm, up to 150 ms while it stalls"},
+    {"audiocushion", "ride out sound stalls", "sound delay held on purpose, so that a busy mac handing the sound over late does not break it up. it is the least delay the sound keeps: where the sound waits for a later picture anyway, that wait is the cushion and nothing is added. earlier / later and follow the picture's delay act as before above it. a stall longer than the cushion fades out and back in once, in step (experimental)"},
     {"audioout", "audio output", "where the sound plays. automatic follows the output chosen in system settings. a chosen device is kept: while it is not connected the default plays, and it plays again when it is back. switching keeps the picture running"},
     {"#Output", 0, "where the sound plays. automatic follows the output chosen in system settings. a chosen device is kept: while it is not connected the default plays, and it plays again when it is back. switching keeps the picture running"},
     {"volume+", "volume", "meyra's own volume one step up (5 %), not the mac's. recordings keep the full level"},
     {"volume-", "volume", "meyra's own volume one step down (5 %), not the mac's. recordings keep the full level"},
     {"audiomute", "mute", "meyra's sound off and on again, the mac's volume is left alone. recordings keep the sound. every start is unmuted"},
-    {"refresh:0", 0, "the display's mode is left alone"},
-    {"refresh:1", 0, "the display is only switched when its rate is not a multiple of the source's, and only while meyra runs"},
-    {"refresh:2", 0, "the display runs at the source's rate while meyra runs"},
+    {"refresh:0", 0, "the display's mode is left alone. on a variable refresh screen in full screen meyra times frames as for a fixed rate"},
+    {"refresh:1", 0, "the display is only switched when its rate is not a multiple of the source's, and only while meyra runs. a variable refresh screen in full screen is left alone and follows each frame, where the source's rate is inside its range"},
+    {"refresh:2", 0, "the display runs at the source's rate while meyra runs: a fixed mode, also on a variable refresh screen in full screen. a screen with no mode at that rate is left alone"},
     {"refresh", "match display refresh", "whether meyra may switch the display's refresh rate to fit the source"},
     {"source", "source", "show this source"},
     {"format", "format", "the signal format asked of the device. choosing one restarts the source"},
@@ -400,6 +492,7 @@ static const Tip kTips[] = {
     {"snapshot", "snapshot", "one processed frame as png in pictures, without the overlay"},
     {"actual", "window", "one picture pixel per screen pixel: the source's own size"},
     {"winsize+", "window size", "steps through 720p, 900p, 1080p, 1440p, 2160p, whatever fits the screen. in full screen: the size the picture is made at"},
+    {"winsize-", "window size", "steps back through 2160p, 1440p, 1080p, 900p, 720p, whatever fits the screen. in full screen: the size the picture is made at"},
     {"winsize", "window size", "the picture this many pixels high, the width follows the source's shape"},
     {"keys", 0, "the list of single keys that work while the picture has focus"},
     {"helpfixes", 0, "opens the help on the project page in the browser: tearing, stutter, too slow, too much delay, no picture, sound, each with what to do"},
@@ -426,7 +519,7 @@ static const Tip kTips[] = {
     {"keepres", "full screen keeps the window's resolution", "renders at the window's size and stretches that to the screen, instead of rendering at the screen's size. lighter on the gpu"},
     {"power", 0, "off: the capture device is let go and nothing is drawn, generated or played, as if meyra were closed. the window, the settings and what the last seconds kept stay. on: the same source starts again"},
     {"vsync", "vsync", "frames wait for the display. off shows them a few ms sooner and can tear"},
-    {"latedrawable", "late screen buffer", "the screen's buffer is asked for after the frame's gpu work is written down, not before: a waiting buffer no longer holds the work up. costs gpu time (about twice the work in one test), whether it buys delay is not measured yet (experimental)"},
+    {"latedrawable", "late screen buffer", "the screen's buffer is asked for after the frame's gpu work is written down, not before: a waiting buffer no longer holds the work up. costs gpu time (about twice the work in one test). measured at 100 hz: no gain in delay; at 60 hz not measured (experimental)"},
     {"drawables", "two screen buffers", "the layer cycles two buffers, not three: one frame less can queue before the screen, can stall when a frame takes long (experimental)"},
     {"gamemode", "game mode", "meyra tells macos it is a game, so full screen gets game mode: more cpu and gpu priority. off is macos' own per-app switch, the same as in the game mode item in the menu bar, the app itself is not changed. it may count only from the next start"},
     {"@orderFrontStandardAboutPanel:", 0, "version and licence"},
@@ -438,8 +531,8 @@ static const Tip kTips[] = {
     {"@performZoom:", 0, "the window as large as the screen lets it be"},
     {"@arrangeInFront:", 0, "meyra's windows in front of the other apps'"},
     {"#Compare", 0, "the original against the finished picture, or every stage of the chain, on the picture"},
-    {"#Presets", 0, "ten sets of switches on the number keys. shift + a number saves the switches as they are now on that key"},
-    {"#Save Current Switches As", 0, "keeps the switches a preset sets, as they are now, under a number key (also: shift + the number)"},
+    {"#Presets", 0, "ten sets of switches on the number keys 1 … 9, 0. shift + a number key saves the switches as they are now on that key"},
+    {"#Save Current Switches As", 0, "keeps the switches a preset sets, as they are now, under a number key (also: shift + that number key)"},
     {"#Meyra", 0, "the app itself: vsync, screen buffers, game mode, updates"},
     {"#Source", 0, "which device or recording is shown, its format and sound, snapshots"},
     {"#Picture", 0, "what is done to every frame: levels, colour, dither removal, upscaling, enhance, sharpening"},
@@ -490,17 +583,88 @@ static void setTips(NSMenu *m) {
 static bool muteOutput() { return [[[NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain][@"muteOutput"] description] boolValue]; }
 
 // the I and M keys: every choice the menu has, in turn. I without the second generator's files stops on it once
-// (return downloads it there), not twice. M skips apple super resolution where the menu greys it
-static int nextGenModel(int g, bool missing) {
-    static const int kMissing[4] = {1, 3, 3, 0};
-    g = ((g % 4) + 4) % 4;
-    return missing ? kMissing[g] : (g + 1) % 4;
+// (return downloads it there), not twice, and skips metalfx where the menu greys it. M skips apple super resolution
+// where the menu greys it
+static int nextGenModel(int g, bool missing, bool mfx) {
+    static const int kMissing[5] = {1, 3, 3, 4, 0};
+    g = ((g % 5) + 5) % 5;
+    int n = missing ? kMissing[g] : (g + 1) % 5;
+    return n == 4 && !mfx ? 0 : n;
 }
+// shift + I: one back, the same stops: without the files the second generator once (as 480), no metalfx where greyed
+static int prevGenModel(int g, bool missing, bool mfx) {
+    static const int kMissing[5] = {4, 0, 1, 1, 3};
+    g = ((g % 5) + 5) % 5;
+    int n = missing ? kMissing[g] : (g + 4) % 5;
+    return n == 4 && !mfx ? 3 : n;
+}
+// T: full, 864, 768, 720 lines, full. with metalfx only full and 720 act, the key steps between those
+static int nextGenSmall(int s, bool mfx) { return mfx ? (s == 1 ? 0 : 1) : (s + 3) % 4; }
+// shift + T: 720, 768, 864, full, 720. metalfx: the same two
+static int prevGenSmall(int s, bool mfx) { return mfx ? (s == 0 ? 1 : 0) : (s + 1) % 4; }
 static int nextUpscale(int u, bool srThere) {
     int n = (((u % 6) + 6) % 6 + 1) % 6;
     return n == 2 && !srThere ? 3 : n;
 }
-// shift + t: why bring back detail cannot go on now, null when it can. w 0: no picture yet, it may still be 1080p
+static int prevUpscale(int u, bool srThere) {
+    int n = (((u % 6) + 6) % 6 + 5) % 6;
+    return n == 2 && !srThere ? 1 : n;
+}
+// N: off, then each net in turn, one back with shift. slow(i): the still-picture net, too slow to land on by key (the
+// menu has it)
+static int stepEnhance(int n, int count, bool back, const std::function<bool(int)> &slow) {
+    do n = (n + (back ? count : 1)) % (count + 1); while (n && slow(n));
+    return n;
+}
+// H: off, compact, every switch, off (0, 1, 2). shift: the other way
+static int stepOverlay(int st, bool back) { return (st + (back ? 2 : 1)) % 3; }
+// W in a window: the next height up that fits the screen, after the biggest the smallest. back: the next one down,
+// from the smallest the biggest that fits (none fits: the smallest)
+static int stepWindowed(const int *sizes, int n, double cur, bool back, const std::function<bool(int)> &fits) {
+    int px = sizes[0];
+    if (!back) { for (int i = 0; i < n; i++) if (sizes[i] > cur + 1 && fits(sizes[i])) { px = sizes[i]; break; } return px; }
+    for (int i = n - 1; i >= 0; i--) if (fits(sizes[i])) { px = sizes[i]; break; }
+    for (int i = n - 1; i >= 0; i--) if (sizes[i] < cur - 1 && fits(sizes[i])) { px = sizes[i]; break; }
+    return px;
+}
+// W in full screen: the height the picture is made at, 0 for the screen's own. up: the next size under the screen,
+// after the biggest the screen's own, from there the smallest. back: the same the other way
+static int stepFull(const int *sizes, int n, double cur, double top, bool keep, bool back) {
+    int next = 0;
+    if (!back) {
+        for (int i = 0; i < n; i++) if (sizes[i] > cur + 1 && sizes[i] < top - 1) { next = sizes[i]; break; }
+        if (!next && !keep) next = sizes[0]; // from the screen's own size around to the smallest
+        return next;
+    }
+    for (int i = n - 1; i >= 0; i--) if (sizes[i] < top - 1 && (!keep || sizes[i] < cur - 1)) { next = sizes[i]; break; }
+    return next; // none under it: the screen's own
+}
+// the single keys while the picture has focus. k: the key's character as typed (shift included), what 0.7.0 looked up;
+// base: the same key with no modifiers; code: the key code (option + t also by where t is, for a layout that types
+// no latin letter there). a cycle key with shift steps one back; option + t is bring back detail; every
+// other key as k says (shift + a switch's key does nothing, a layout that types a key's character with shift keeps it).
+// nil: not one of these (the caller's other rules, then the menu). pure, --self-test walks it
+static NSDictionary<NSString *, NSString *> *keyMap() {
+    static NSDictionary *m = @{@"f": @"fullscreen", @"v": @"vsync", @"w": @"winsize+", @"h": @"overlay", @"g": @"framegen", @"e": @"schedule", @"z": @"passthrough", @"r": @"levels+", @"c": @"colour+", @"x": @"keepres",
+                               @"b": @"deband", @"m": @"upscale+", @"n": @"enhance+", @"d": @"denoise", @"s": @"genstill+", @"t": @"gensmall", @"i": @"genmodel+", @"l": @"hudlock", @"k": @"cuttest", @"p": @"repeattol", @"j": @"ptstime", @"o": @"enhancereal", @"y": @"enhancehold", @"u": @"supersample", @".": @"look+", @"q": @"hudmark", @"[": @"sharp-", @"]": @"sharp+", @"a": @"audio", @";": @"trim-", @"'": @"trim+"};
+    return m;
+}
+static NSDictionary<NSString *, NSString *> *keyBack() {
+    static NSDictionary *m = @{@"w": @"winsize-", @"h": @"overlay-", @"r": @"levels-", @"c": @"colour-", @"m": @"upscale-", @"n": @"enhance-", @"s": @"genstill-", @"t": @"gensmall-", @"i": @"genmodel-", @".": @"look-"};
+    return m;
+}
+static NSString *keyCommand(NSString *k, NSString *base, bool shift, bool option, int code = -1) {
+    // 17: t's place, for layouts that type no latin letter there (cjk, cyrillic, greek ...). where a latin letter sits
+    // at 17 (colemak g, dvorak y, turkish f o) only the key that types t counts, else option + g would turn detail on
+    bool latin = base.length == 1 && [base characterAtIndex:0] < 128 && isalpha([base characterAtIndex:0]);
+    if (option) return !shift && ([base isEqual:@"t"] || (code == 17 && !latin)) ? @"gendetail:key" : nil;
+    if (shift && base && keyBack()[base]) return keyBack()[base];
+    return k ? keyMap()[k] : nil;
+}
+// the menu items that carry a single key (no command key): taken from the table above, so the two cannot differ
+struct MenuKey { const char *cmd, *key; NSEventModifierFlags mods; };
+static const MenuKey kMenuKeys[] = {{"vsync", "v", 0}, {"hudmark", "q", 0}, {"winsize+", "w", 0}, {"winsize-", "W", NSEventModifierFlagShift}, {"gendetail", "t", NSEventModifierFlagOption}};
+// option + t: why bring back detail cannot go on now, null when it can. w 0: no picture yet, it may still be 1080p
 static const char *detailKeyWhy(bool pass, bool usable, const char *note, bool fgThere, int model, int w, int h) {
     return pass ? "does nothing while plain passthrough is on" : !usable ? note : !fgThere ? "frame generation is not on this mac"
          : model ? "apple's generator only (I chooses it)" : w && (w != 1920 || h != 1080) ? "1080p sources only" : nullptr;
@@ -691,10 +855,15 @@ static double stretchX(double f, float r, float c) {
 - (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self fit]; }
 // single key shortcuts. only reach here while the picture has focus, never while typing in a text field
 - (void)keyDown:(NSEvent *)ev {
-    if (ev.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption)) { [super keyDown:ev]; return; }
-    NSString *k = ev.charactersIgnoringModifiers;
-    NSDictionary *map = @{@"f": @"fullscreen", @"v": @"vsync", @"w": @"winsize+", @"h": @"overlay", @"g": @"framegen", @"e": @"schedule", @"z": @"passthrough", @"r": @"levels+", @"c": @"colour+", @"x": @"keepres",
-                          @"b": @"deband", @"m": @"upscale+", @"n": @"enhance+", @"d": @"denoise", @"s": @"genstill+", @"t": @"gensmall", @"i": @"genmodel+", @"l": @"hudlock", @"k": @"cuttest", @"p": @"repeattol", @"j": @"ptstime", @"o": @"enhancereal", @"y": @"enhancehold", @"u": @"supersample", @".": @"look+", @"q": @"hudmark", @"[": @"sharp-", @"]": @"sharp+", @"a": @"audio", @";": @"trim-", @"'": @"trim+"};
+    if (ev.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) { [super keyDown:ev]; return; }
+    NSString *k = ev.charactersIgnoringModifiers, *base = [ev charactersByApplyingModifiers:0] ?: k.lowercaseString; // base: the key with no shift or option
+    bool shift = ev.modifierFlags & NSEventModifierFlagShift;
+    if (ev.modifierFlags & NSEventModifierFlagOption) { // option + t, by where t is or by what the key types. any other: the menu
+        if (NSString *c = keyCommand(k, base, shift, true, ev.keyCode)) { if (!ev.isARepeat) [gApp command:c]; }
+        else [super keyDown:ev];
+        return;
+    }
+    NSDictionary *map = keyMap();
     static const int kDigit[] = {29, 18, 19, 20, 21, 23, 22, 26, 28, 25}; // key codes of 0..9, shift changes the character
     int digit = -1;
     for (int i = 0; i < 10; i++) if (ev.keyCode == kDigit[i]) digit = i;
@@ -709,8 +878,7 @@ static double stretchX(double f, float r, float c) {
     else if (ev.keyCode == 125 || ev.keyCode == 78) [gApp command:@"volume-"]; // down arrow, number pad minus
     else if (ev.keyCode == 39 && !map[k]) [gApp command:@"trim+"]; // the apostrophe's place: a french keyboard has the apostrophe on the 4, which is a preset
     else if (ev.keyCode == 42 && !map[k]) { if (!ev.isARepeat) [gApp command:@"audiomute"]; } // the backslash's place, by the return key on every layout
-    else if ([k isEqual:@"T"] && (ev.modifierFlags & NSEventModifierFlagShift)) { if (!ev.isARepeat) [gApp command:@"gendetail:key"]; } // shift + t, by what the key types like t itself
-    else if (map[k]) [gApp command:map[k]]; // before the slash's place: dvorak types z there, turkish and russian a full stop
+    else if (NSString *c = keyCommand(k, base, shift, false)) [gApp command:c]; // before the slash's place: dvorak types z there, turkish and russian a full stop
     else if (ev.keyCode == 44 || ev.keyCode == 75 || [k isEqual:@"/"] || [k isEqual:@"?"]) [gApp command:(ev.modifierFlags & NSEventModifierFlagShift) ? @"compare-" : @"compare+"]; // slash by what the key types or where it is, and the number pad's
     else if (k.length == 1 && [k characterAtIndex:0] >= '0' && [k characterAtIndex:0] <= '9') [gApp command:[NSString stringWithFormat:@"preset:%d", k.intValue ? k.intValue : 10]]; // the number pad
     else if (ev.keyCode == 53 && (self.window.styleMask & NSWindowStyleMaskFullScreen)) [self.window toggleFullScreen:nil];
@@ -729,6 +897,17 @@ static void liveActivity(bool on) {
 }
 
 static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:@"recMaxHeight"]; return v ? [v intValue] : 1080; } // as shown: 0
+
+// --self-test (overlayTest): the overlay laid out for a picture of this size and backing scale instead of the
+// window's, written as a png there; what it measured comes back. 0: the window's own
+static int gOvlTestW, gOvlTestH;
+static CGFloat gOvlTestScale;
+static NSString *gOvlTestPng;
+static NSSize gOvlTestSize;
+static int gOvlTestCut; // labels and keys that would touch what follows them (a value goes on over the next rows instead)
+static NSDictionary<NSString *, NSString *> *gOvlTestVals; // rows' longest real values, by command or by "now" name
+static CGFloat gOvlTestPt; // the size it was drawn at
+static bool gOvlTestSmall; // drawn without the switches' table
 
 @implementation AppDelegate {
     NSWindow *_win;
@@ -760,7 +939,11 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     int _genWant;                  // the generator to switch to when its download ends, 0 once something else was chosen
     NSString *_hint;               // what the last command set and what that does, shown until _hintUntil
     double _hintUntil;
+    CGFloat _ovlPt;                // the overlay's text size last drawn, for the picture height and scale beside it
+    double _ovlH, _ovlScale;
+    NSUInteger _ovlLines, _ovlLinesAt; // the lines of the last layout; of the one the size was taken at
     double _videoDelay, _noiseMs;
+    audioout::FollowState _follow; // audio > follow the picture's delay: its last jump
     NSMenu *_sourceMenu;
     NSMenu *_outMenu;
     std::string _curDefaultFormat;
@@ -777,6 +960,9 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     std::set<std::string> _autoPacked; // sources switched to a compressed layout on their own this run, once each
     NSString *_lastMessage;        // the last message shown in the window, for the debug report
     double _lastMessageAt, _lastMessageGone; // when it came up, when it went (0: still shown), sinceStart()
+    // presentStats: the window's state as last logged, the overlap part of it, and the observers while it is on
+    std::string _waitState, _waitOver;
+    NSMutableArray *_waitObs;
 }
 
 
@@ -834,11 +1020,12 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
             }
     [_win makeKeyAndOrderFront:nil];
     [_win makeFirstResponder:_view];
-    // shift + t goes to the picture before the menu: the menu item shows the key, and while it is greyed it would take
+    // option + t goes to the picture before the menu: the menu item shows the key, and while it is greyed it would take
     // the key and say nothing. the picture's key says why
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
-        if (e.window != self->_win || self->_win.firstResponder != self->_view || !(e.modifierFlags & NSEventModifierFlagShift)
-            || (e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption)) || ![e.charactersIgnoringModifiers isEqual:@"T"]) return e;
+        if (e.window != self->_win || self->_win.firstResponder != self->_view || !(e.modifierFlags & NSEventModifierFlagOption)
+            || (e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagShift))
+            || !keyCommand(e.charactersIgnoringModifiers, [e charactersByApplyingModifiers:0] ?: e.charactersIgnoringModifiers.lowercaseString, false, true, e.keyCode)) return e;
         [self->_view keyDown:e];
         return nil;
     }];
@@ -847,6 +1034,8 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     if (!gArgs.test || [NSUserDefaults.standardUserDefaults boolForKey:@"activate"]) [NSApp activateIgnoringOtherApps:YES];
     if ([NSUserDefaults.standardUserDefaults boolForKey:@"gpuAwakeBack"]) awake::setFront(true);
     if (gArgs.fullscreen) { _goingFull = true; [_win toggleFullScreen:nil]; } // the will-enter callback can come after the first frame
+    // -probe 1 (hidden): once the window is up, it has to be on screen to be offered
+    if (gSet.probe) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ probe::start((__bridge void *)self->_win); });
 
     liveActivity(true);
     [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *) { [self second]; }];
@@ -898,7 +1087,9 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
 
 - (void)applicationWillTerminate:(NSNotification *)n {
     awake::stop();
+    if (gSet.probe) probe::stop();
     [self stopSource];
+    for (auto &l : rtcap::lines()) logLine("%s", l.c_str()); // keep capture on time: the give-back at the source's stop (the per-second log is over)
     renderer::stopThread();
     record::finish(); // closes the file
     framegen::stopThread();
@@ -1044,6 +1235,33 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     if (_picker.visible) [self fillPicker];
 }
 
+// presentStats: the window's state, logged when it changes. the observers are there only while it is on
+- (void)windowEvent:(const char *)why {
+    if (!waits::on() || !_win) return;
+    std::string st = waits::windowText(_win, false) + _waitOver;
+    if (st == _waitState) return;
+    _waitState = st;
+    logLine("window state: %s (%s)", st.c_str(), why);
+}
+- (void)watchWindow {
+    bool on = waits::on();
+    if (on == (_waitObs != nil)) return;
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    if (!on) { for (id o in _waitObs) [nc removeObserver:o]; _waitObs = nil; _waitState.clear(); _waitOver.clear(); return; }
+    _waitObs = [NSMutableArray new];
+    __weak AppDelegate *me = self;
+    const struct { NSNotificationName n; const char *why; bool app; } kWatch[] = {
+        {NSWindowDidChangeOcclusionStateNotification, "occlusion", false}, {NSWindowDidBecomeKeyNotification, "key", false}, {NSWindowDidResignKeyNotification, "not key", false},
+        {NSWindowDidChangeScreenNotification, "screen", false}, {NSWindowDidChangeBackingPropertiesNotification, "backing", false}, {NSWindowDidEnterFullScreenNotification, "full screen", false},
+        {NSWindowDidExitFullScreenNotification, "windowed", false}, {NSWindowDidMiniaturizeNotification, "minimised", false}, {NSWindowDidDeminiaturizeNotification, "back from the dock", false},
+        {NSApplicationDidBecomeActiveNotification, "in front", true}, {NSApplicationDidResignActiveNotification, "behind", true}};
+    for (auto &w : kWatch) {
+        const char *why = w.why;
+        [_waitObs addObject:[nc addObserverForName:w.n object:w.app ? NSApp : _win queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *) { [me windowEvent:why]; }]];
+    }
+    [self windowEvent:"on"];
+}
+
 // once a second: stats, log, overlay, messages
 
 - (void)second {
@@ -1065,14 +1283,16 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     double vg = rateOn && s.cNewN ? s.cNewSum / s.cNewN : s.toGlassN ? s.toGlassSum / s.toGlassN : 0;
     if (vg > 0) {
         double vd = vg / 1000 + (s.lagN ? s.lagSum / s.lagN / 1000 : 0);
-        _videoDelay = _videoDelay > 0 ? _videoDelay + (vd - _videoDelay) * 0.5 : vd; // halfway each second: steady, still quick
+        // halfway each second: steady, still quick. audio > follow the picture's delay: see audioout::follow
+        _videoDelay = audioout::follow(_videoDelay, vd, gSet.audioFollow, true, rateOn && renderer::rateInfo().even, _follow); // true: the figure is sound at its source now (renderer.mm), a second of changed repeats counts too
     }
     // muteOutput: automated tests keep the speakers quiet while still measuring the sound path
     { AudioInputInfo ai = _source ? _source->audioInput() : AudioInputInfo();
       audio::setInput(ai.state == 1 ? ai.name + ", " + ai.how : "");
       if (!ai.name.empty() && std::find(_audioNames.begin(), _audioNames.end(), ai.name) == _audioNames.end()) _audioNames.push_back(ai.name); }
     audio::follow(); // a chosen output that went or came back. automatic: nothing to do
-    audio::retarget(_videoDelay > 0 ? _videoDelay : kDefaultVideoDelay, gSet.audioTrim, !gSet.audio || muteOutput());
+    audio::retarget(_videoDelay > 0 ? _videoDelay : kDefaultVideoDelay, gSet.audioTrim, !gSet.audio || muteOutput(), audioout::cushion(gSet.audioCushion),
+                    gSet.audioCushion == audioout::kCushionAuto);
 
     int w, h, fw, fh, up;
     renderer::lastSize(w, h, fw, fh, up);
@@ -1133,6 +1353,7 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
             s.gpuBusy, g.waitN ? g.waitSum / g.waitN : 0, g.waitMax, _noiseMs, nz.maxMs, s.noiseRaw,
             s.net, s.netPx / 1e6, renderer::extraText(0, s).c_str(), renderer::extraText(1, s).c_str(), renderer::extraText(2, s).c_str(), s.drained, gSet.hudN.load());
     if (gSet.hudShow || _view.marking) [_view showAreas:0]; // the picture's place can have changed
+    if (gSet.probe) probe::second(display::period()); // the window server's count, next to "on screen" above
     // the experimental switches: a line of their own, only while one is on
     if (gSet.hudLock || gSet.cutTest || gSet.repeatTol || gSet.ptsTime || renderer::rateClock())
         logLine("extras: hud lock %.2f%% of the picture locked (-100: not counted) | cuts %d flashes %d | repeats: most samples over the band %d, largest block shift %.3f | "
@@ -1142,6 +1363,13 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     if (gSet.genDeadline || gSet.genLateNext || gSet.gpuAwake)
         logLine("speed: deadline %s %.1f ms after arrival | late frames shown a refresh on %d (room %d) | gpu awake %s, job %.2f ms",
                 gSet.genDeadline ? "by the usual" : "by the slowest", renderer::genBudgetMs(), s.genNext, (int)renderer::genLateRoom(), awake::running() ? "running" : gSet.gpuAwake ? "resting" : "off", awake::jobMs());
+    if (effFrameGen() && framegen::model() == 4) { // metalfx: pairs asked, primed first (the history chain broke), handed back. this second
+        static long lp, lpr, lb;
+        long p, pr, b;
+        mfxgen::counts(p, pr, b);
+        logLine("metalfx: pairs %ld primed %ld handed back %ld", p - lp, pr - lpr, b - lb);
+        lp = p; lpr = pr; lb = b;
+    }
     // the frame log's pair figures (any rate, block generator, see framegen::Figures): only while it is on
     if (blocks::measuring()) {
         framegen::PairStats p = framegen::takePairStats();
@@ -1159,9 +1387,14 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     }
     if (audio::running())
         logLine("   audio %d frames/s | delay %.0f ms (video %.0f, trim %+.0f) | underruns %d overruns %d resyncs %d gaps %d | jitter %.1f ms | "
-                "peak in %.3f %.3f (any channel %.3f) out %.3f | %s",
+                "peak in %.3f %.3f (any channel %.3f) out %.3f | %s%s%s",
                 a.frames, a.delayMs, _videoDelay * 1000, gSet.audioTrim * 1000, a.underruns, a.overruns, a.resyncs, a.gaps, a.jitterMs,
-                a.peakL, a.peakR, a.rawPeak, a.outPeak, [self soundText].UTF8String);
+                a.peakL, a.peakR, a.rawPeak, a.outPeak, [self soundText].UTF8String, (std::string(gSet.audioFollow ? " | follows the picture's delay" : "") +
+                (gSet.audioCushion == audioout::kCushionAuto ? " | cushion automatic, now " + std::to_string(lround(a.depthMs)) + " ms (target " + std::to_string(lround(a.targetMs)) +
+                                                                   "), late packets " + std::to_string(a.late) + ", picked up " + std::to_string(a.picked)
+                 : gSet.audioCushion ? " | cushion " + std::to_string(lround(audioout::cushion(gSet.audioCushion) * 1000)) + " ms, late packets " + std::to_string(a.late) : "")).c_str(), // only when on: off logs as before
+                s.leftOut ? [NSString stringWithFormat:@" | left out %d", s.leftOut].UTF8String : ""); // samples of the delay renderer.mm left out
+    for (auto &l : rtcap::lines()) logLine("%s", l.c_str()); // keep capture on time: its line a second only while on, a give-back once
     if (s.in) logLine("   order %s | cadence %s%s%s", [[self orderParts:s] componentsJoinedByString:@" -> "].UTF8String, [self cadence:s].UTF8String,
                       gSet.frameGen && [self genWhy:s] ? " | not generating: " : "", gSet.frameGen ? ([self genWhy:s] ?: @"").UTF8String : "");
     // content time per present (renderer.h): even motion moves content exactly as far as the presents are apart. only
@@ -1184,9 +1417,26 @@ static int recMaxH() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     if (gSet.rateCatchUp || gSet.rateYield) // the two switches: what they did this second
         logLine("   rate: catch up %s, %ld caught, %ld late pictures kept out of the peak | made give way %s, %d given up", !gSet.rateCatchUp ? "off" : ri.on && ri.catchUp ? "on" : "idle",
                 ri.on ? ri.caught : 0L, ri.on ? ri.lateOut : 0L, !gSet.rateYield ? "off" : yieldActs() ? "on" : "idle", s.yielded);
+    if (gSet.ratePhase) logLine("   rate: line up with the refresh: %s", phaseName(ri).UTF8String);
+    if (gSet.genMulti) { long a, b; framegen::multiCuts(a, b); // the drop rule this second: pairs that got fewer quarters than they asked
+        logLine("   rate: every in-between %s, pairs cut to fit before asking %ld, after waiting %ld", ri.on && framegen::multiActs() ? multiDoing().UTF8String : "idle", a, b); }
     if (s.stageN) logLine("   stages %s | their sum %.2f of %.2f ms, the gpu time of the %d command buffers measured", [[self stageParts:s] componentsJoinedByString:@"  "].UTF8String,
                           [self stageSum:s], s.stageCb, s.stageN);
     if (_hasCap) logLine("   capture %s", [self capText].UTF8String); // system capture: what the device itself delivered
+    waits::sync(); // a setting written from outside (defaults, --command) counts from the next second
+    [self watchWindow];
+    if (waits::on()) { // presentStats: where frames waited, the window, the processor. off: nothing read, nothing logged
+        static const bool overlap = argOn([NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain][@"presentOverlap"], true); // hidden: -presentOverlap NO leaves the window list alone
+        int over = -1;
+        // other apps' windows: only when asked for by name (the menu, a saved on, -presentStats YES), never for a run the
+        // switch is on by itself for (--log, -frameLog): a log must not read the window list unasked
+        std::string ov = overlap && gSet.presentStats ? waits::overlapText(_win, over) : "";
+        _waitOver = over < 0 ? "" : over ? ", other windows over it" : ", no other window over it";
+        [self windowEvent:"second"];
+        logLine("   present %s | %s%s%s", waits::presentText().c_str(), waits::windowText(_win, true).c_str(), ov.empty() ? "" : ", ", ov.c_str());
+        std::string cpu = waits::cpuText();
+        if (!cpu.empty()) logLine("   cpu %s", cpu.c_str());
+    }
     [self updateOverlay:s gen:g sr:r];
     if (_win.styleMask & NSWindowStyleMaskFullScreen) [NSCursor setHiddenUntilMouseMoves:YES];
 }
@@ -1313,6 +1563,7 @@ static NSString *oo(bool b) { return b ? @"on" : @"off"; }
     if (rateRuns() && gSet.rateBlend && blocks::refused()) return [@"blend is the block generator's and it did not start: " stringByAppendingString:@(blocks::note())]; // see tick: no other generator stands in
     const char *st = framegen::status();
     if (!strcmp(st, "starting")) return @"starting";
+    if (*st && renderer::genFitNow() == -1) { fit::Limit l = framegen::limit(); return [NSString stringWithFormat:@"failed, too large for apple's interpolator, and no size it takes is near this picture's shape and at least half its size (it takes up to %d a side, %ld pixels)", l.dim, l.px]; } // genFit on, and no size found
     if (*st) return [@"failed, " stringByAppendingString:@(st)];
     if (s.gen > 0) return nil;
     if (!s.in) return @"no picture";
@@ -1323,13 +1574,14 @@ static NSString *oo(bool b) { return b ? @"on" : @"off"; }
              : !gSet.repeatTol && ![self curLayout].empty() ? @"source sends no repeated frames (compressed: a repeat is unpacked a little differently, try tolerant repeats, P)" // mjpeg noise hides repeats
              : @"source sends no repeated frames";
     if (s.genSkipped) return @"too much changes from frame to frame";
+    if (s.genBack) return @"the metalfx generator handed back the real frame (a cut or a fast turn)";
     if (s.genLate) return @"generated frames not ready in time";
     return @"waiting for a pair of frames";
 }
 
 // any rate: slots that fell back to a real frame because this generator only makes the middle of a gap
 - (NSString *)rateNote:(const renderer::Stats &)s {
-    return renderer::rateInfo().on && s.slotMid ? @"apple's and the second generator make only the middle: pick block matching or blend" : nil;
+    return renderer::rateInfo().on && s.slotMid ? [onlyMiddle(framegen::model()) stringByAppendingString:@": pick block matching or blend"] : nil;
 }
 
 // new frames in the signal's frames, as counted this second
@@ -1370,14 +1622,15 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
     if (gSet.frameGen && !pass) {
         NSString *why = [self genWhy:s];
         int gm = framegen::model();
-        NSString *by = gm == 3 ? [NSString stringWithFormat:@", block matching%@%@%@%@%@%@%@%@", gSet.genShift ? @", shift first" : @"", gSet.genDoubt ? @", one side" : @"", gSet.genSmallFast ? @", small fast things" : @"", gSet.genFallback && renderer::rateInfo().on ? @", soft where bad" : @"", gSet.genSides ? @", one side steady" : @"", gSet.genOutline ? @", character whole" : @"", gSet.genCutGuard && renderer::rateInfo().on ? @", real frame at a cut" : @"", gSet.genSharp ? @", sharp" : @""]
+        NSString *by = gm == 4 ? @", metalfx with motion vectors" : gm == 3 ? [NSString stringWithFormat:@", block matching%@%@%@%@%@%@%@%@%@", gSet.genShift ? @", shift first" : @"", gSet.genDoubt ? @", one side" : @"", gSet.genSmallFast ? @", small fast things" : @"", gSet.genFallback && renderer::rateInfo().on ? @", soft where bad" : @"", gSet.genSides ? @", one side steady" : @"", gSet.genOutline ? @", character whole" : @"", gSet.genHudErase ? blocks::erasedShare() == 0 ? @", still things out (nothing still)" : @", still things out" : @"", gSet.genCutGuard && renderer::rateInfo().on ? @", real frame at a cut" : @"", gSet.genSharp ? @", sharp" : @""]
                      : gm ? [NSString stringWithFormat:@", second generator at %d lines", gm == 2 ? 720 : 480] : *framegen::modelNote() ? [NSString stringWithFormat:@", apple's: %s", framegen::modelNote()] : @"";
         bool rateOn = renderer::rateInfo().on; // set but not running (another picture format, starting): the usual schedule names it
         if (rateOn) by = gSet.rateBlend ? @", blend" : by;
+        if (rateOn && !gm && !gSet.rateBlend && framegen::multiActs()) by = [by stringByAppendingString:@", every in-between"];
         NSString *rt = rateOn ? [@"output rate: " stringByAppendingString:rateText()] : nil;
         if (rt && why && gSet.rate == 6) [o addObject:[NSString stringWithFormat:@"frame generation (%@)", rt]]; // nothing in between is what was asked
         else if (!why) [o addObject:[NSString stringWithFormat:@"frame generation (%@%@%@%@%@%@)", rt ?: renderer::deepNow() ? @"in turns" : gSet.early ? @"early" : @"tick", by,
-                               renderer::genSmallNow() ? [NSString stringWithFormat:@", at %dp%@", kGenSmallH[renderer::genSmallNow()], renderer::detailNow() && detail::usable() ? gSet.genTrust ? @", detail, trust" : @", detail" : @""] : @"", gSet.hudLock ? @", hud lock" : @"", gSet.cutTest ? @", cut test" : @"",
+                               renderer::genSmallNow() ? [NSString stringWithFormat:@", at %dp%@%@", kGenSmallH[renderer::genSmallNow()], renderer::detailNow() && detail::usable() ? gSet.genTrust ? @", detail, trust" : @", detail" : @"", renderer::genFitNow() == 1 ? @" (fitted)" : @""] : fitAt(), gSet.hudLock ? @", hud lock" : @"", gSet.cutTest ? @", cut test" : @"",
                                gSet.hudN ? [NSString stringWithFormat:@", %d hud area%s", gSet.hudN.load(), gSet.hudN == 1 ? "" : "s"] : @""]];
         else if ([why isEqual:@"starting"]) [o addObject:@"frame generation starting"];
         else [o addObject:[@"frame generation idle: " stringByAppendingString:[why componentsSeparatedByString:@" ("].firstObject]];
@@ -1485,19 +1738,48 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
     renderer::setLabels(tex);
 }
 
+// the overlay fits the picture's height: laid out at 11 points, and if it is taller than the room, again smaller (the
+// columns get wider too, so fewer values wrap), down to 8 points. still too tall there: the switches' table is left
+// out and a line says so, the header, the legend and the hint stay
+static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
 - (void)updateOverlay:(const renderer::Stats &)s gen:(const framegen::Stats &)g sr:(const superres::Stats &)r {
     [self updateLabels];
+    // the size it fitted at last time, while the picture's height and the scale are the same: one layout a second.
+    // it starts again from 11 only when they change, or when it fitted smaller and now has fewer lines than then
+    int w, h, fw, fh, up;
+    renderer::lastSize(w, h, fw, fh, up);
+    double H = gOvlTestW ? gOvlTestH : fh, sc = gOvlTestW ? gOvlTestScale : (_win.backingScaleFactor ?: 1);
+    bool same = _ovlPt > 0 && H == _ovlH && sc == _ovlScale;
+    CGFloat pt = same ? _ovlPt : kOvlPt;
+    for (int i = 0; i < 24; i++) { // 11 to 8 in quarter points is 12 steps at most, and one start over
+        CGFloat need = [self buildOverlay:s gen:g sr:r pt:pt small:false final:pt <= kOvlPtMin];
+        if (need <= 0) { // drawn (or nothing to draw)
+            if (same && pt < kOvlPt && _ovlLines < _ovlLinesAt) { same = false; pt = kOvlPt; continue; } // room to grow, maybe
+            _ovlPt = pt; _ovlH = H; _ovlScale = sc; _ovlLinesAt = _ovlLines;
+            return;
+        }
+        pt = fmax(kOvlPtMin, fmin(pt - 0.25, floor(pt * need * 4) / 4)); // need: the share of the height that fits; quarter points
+    }
+}
+// lays the overlay out at pt points. returns 0 when it was drawn, else (too tall, not final) the share of its height
+// that fits. final and still too tall: drawn without the switches' table
+- (CGFloat)buildOverlay:(const renderer::Stats &)s gen:(const framegen::Stats &)g sr:(const superres::Stats &)r pt:(CGFloat)pt small:(bool)small final:(bool)final {
     bool hinting = _hint && nowSec() < _hintUntil;
-    if (!gSet.overlay && !hinting) { renderer::setHud(nil); return; }
+    if (!gSet.overlay && !hinting) { renderer::setHud(nil); return 0; }
+    bool full = gSet.overlayFull && !small;
     int w, h, fw, fh, up;
     renderer::lastSize(w, h, fw, fh, up);
     CGFloat scaleF = _win.backingScaleFactor ?: 1;
-    NSFont *font = [NSFont monospacedSystemFontOfSize:11 * scaleF weight:NSFontWeightMedium];
+    if (gOvlTestW) { w = 1920; h = 1080; fw = gOvlTestW; fh = gOvlTestH; scaleF = gOvlTestScale; }
+    NSFont *font = [NSFont monospacedSystemFontOfSize:pt * scaleF weight:NSFontWeightMedium];
     NSDictionary *attrs = @{NSFontAttributeName: font, NSForegroundColorAttributeName: NSColor.whiteColor};
     size_t pad = (size_t)(10 * scaleF);
     // as many characters as the picture is wide (the renderer leaves 12 points around the overlay)
     double room = (fw > 0 ? fw : _view.bounds.size.width * scaleF) - 2 * 12 * scaleF - 2 * pad;
-    NSUInteger wide = (NSUInteger)fmax(48, floor(room / [@"0" sizeWithAttributes:attrs].width)); // what fits. the table may use it all
+    // what fits. the table may use it all. never under 48: one row of the table (a dot, a key, a name, a value) is about
+    // that wide, so a narrower picture (under about 280 points with the margins, at 8 points) cannot show it whole whatever the
+    // wrap; there the renderer cuts the overlay at the picture's edge, the output rate's lines included
+    NSUInteger wide = (NSUInteger)fmax(48, floor(room / [@"0" sizeWithAttributes:attrs].width));
     NSUInteger cols = MIN((NSUInteger)140, wide); // and no wider than reads well
     // two sizes: compact is the order line and one line of numbers, full adds every switch as a row in two columns
     // (key, name, what it is set to). off is dimmed, so what is on stands out
@@ -1531,6 +1813,7 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
     double gpu = s.gpuN ? s.gpuSum / s.gpuN : 0, budget = _fps > 0 ? 1000 / _fps : 0;
     NSString *gpuT = [NSString stringWithFormat:@"%.1f of %.1f ms a frame (%.0f%%)", gpu, budget, budget > 0 ? 100 * gpu / budget : 0];
     NSArray<NSString *> *stages = [self stageParts:s];
+    if (gOvlTestW) stages = @[@"convert 0.3", @"dither 0.3", @"enhance 1.2", @"upscale 3.6", @"net+scale 2.1", @"shrink 0.4", @"sharpen 0.2", @"overlay 0.1", @"stabilise 0.5"]; // --self-test: a running picture's
     { // the chain left to right as it ran: each step with a dot (green ran, amber on but idle) and its key
         NSColor *ranC = [NSColor colorWithRed:0.45 green:0.9 blue:0.5 alpha:1];
         static NSString *const kKey[][2] = {{@"noise filter", @"D"}, {@"dither removal", @"B"}, {@"enhance", @"N"}, {@"frame generation", @"G"}, {@"levels", @"R"}, {@"sharpen", @"[ ]"}, {@"look", @"."},
@@ -1554,20 +1837,29 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
     double vg = renderer::rateInfo().on && s.cNewN ? s.cNewSum / s.cNewN : s.toGlassN ? s.toGlassSum / s.toGlassN : 0; // any rate: glass - content, as the audio
     double delay = vg > 0 ? vg + (s.lagN ? s.lagSum / s.lagN : 0) : 0;
     renderer::RateInfo ri = renderer::rateInfo(); // (the cushion: part of the delay, held on purpose to ride out dropped frames)
-    put([NSString stringWithFormat:@"%d fps in, %d new   delay %.0f ms%@   gpu %@", s.in, s.real, delay,
+    put([NSString stringWithFormat:@"%d fps in, %d new   delay %@%@   gpu %@", s.in, s.real, delay > 0 ? [NSString stringWithFormat:@"%.0f ms", delay] : @"-", // -: nothing new reached the screen
                                    ri.on && ri.cushion > 0 && delay > 0 ? [NSString stringWithFormat:@" (%.0f held for drops)", ri.cushion * 1000] : @"", gpuT], dim);
     if (gSet.audioMute) put(@"   muted", idleC); // meyra's own volume, only when it is not full
     else if (audioout::percent(gSet.audioVol) < 100) put([NSString stringWithFormat:@"   vol %d %%", audioout::percent(gSet.audioVol)], dim);
+    if (gSet.audioCushion == audioout::kCushionAuto && audio::running() && audio::autoDepth() >= 0) put([NSString stringWithFormat:@"   sound +%.0f ms for stalls (automatic)", audio::autoDepth() * 1000], dim);
+    else if (gSet.audioCushion && gSet.audioCushion != audioout::kCushionAuto && audio::running()) put([NSString stringWithFormat:@"   sound +%.0f ms for stalls", audioout::cushion(gSet.audioCushion) * 1000], dim);
+    NSString *outT = nil, *noteT = nil; // any rate: lines of their own, wrapped to the width (they ran past a small window's edge)
     if (ri.on) { // any rate: what went up this second, by kind. nearer real: the in-between was never asked for
         int all = s.slotReal + s.slotGen + s.slotLate + s.slotFall + s.slotHold;
-        put([NSString stringWithFormat:@"   out %d /s: %d real %d made %d nearer real %d late %d held%@%@%@", all, s.slotReal, s.slotGen, s.slotFall, s.slotLate, s.slotHold,
+        outT = ([NSString stringWithFormat:@"out %d /s: %d real %d made %d nearer real %d late %d held%@%@%@", all, s.slotReal, s.slotGen, s.slotFall, s.slotLate, s.slotHold,
                                        s.drained || s.yielded ? [NSString stringWithFormat:@" %d left out", s.drained + s.yielded] : @"",
                                        ri.even ? [NSString stringWithFormat:@", late evened: %.1f %% speed, %+.0f ms", ri.speed * 100, ri.level * 1000] : @"",
-                                       ri.screen > 0 ? [NSString stringWithFormat:@", the screen takes %.0f /s", ri.screen] : ri.hz > 0 ? [NSString stringWithFormat:@", screen %.2f hz", ri.hz] : @""], dim);
-        NSString *note = [self rateNote:s] ?: why ? [@"not generating: " stringByAppendingString:why] : nil;
-        if (note) put([@"   " stringByAppendingString:note], idleC);
-    } else if (gSet.frameGen) put([NSString stringWithFormat:@"   %@", why ? [@"not generating: " stringByAppendingString:why] : [NSString stringWithFormat:@"generating %d /s", s.gen]], why ? idleC : dim);
+                                       ri.screen > 0 ? [NSString stringWithFormat:@", the screen takes %.0f /s", ri.screen] : ri.hz > 0 ? [NSString stringWithFormat:@", screen %.2f hz", ri.hz] : @""]);
+        noteT = [self rateNote:s] ?: why ? [@"not generating: " stringByAppendingString:why] : nil;
+    } else if (gSet.frameGen) put([NSString stringWithFormat:@"   %@", why ? [@"not generating: " stringByAppendingString:why] : [NSString stringWithFormat:@"generating %d /s%@", s.gen, s.genBack ? [NSString stringWithFormat:@", %d handed back", s.genBack] : @""]], why ? idleC : dim);
+    if (gOvlTestW) { // --self-test: a running output rate's longest numbers and its note, as a picture gives them
+        outT = @"out 120 /s: 60 real 58 made 2 nearer real 1 late 3 held 2 left out, late evened: 99.9 % speed, +12 ms, the screen takes 120 /s";
+        noteT = @"apple's makes only the middle (every in-between: idle: this source is over 1536×864 and generate at cannot make it smaller): pick block matching or blend";
+    }
     put(gSet.overlayFull ? @"   [H] hide\n" : @"   [H] the switches\n", keyC);
+    if (outT) for (NSString *l in [self wrap:outT cols:cols]) put([l stringByAppendingString:@"\n"], dim);
+    if (noteT) for (NSString *l in [self wrap:noteT cols:cols]) put([l stringByAppendingString:@"\n"], idleC);
+    if (gSet.overlayFull && small) put(@"the switches need a taller window (full screen, or W for a larger size)\n", idleC);
     if (_starved) for (NSString *l in [self wrap:[self starveHint] cols:cols]) put([l stringByAppendingString:@"\n"], idleC); // the card sends too few frames
     { // the ten presets in a row, the one in use lit. changed by hand since: amber, with a mark
         NSColor *onP = [NSColor colorWithRed:0.45 green:0.9 blue:0.5 alpha:1];
@@ -1583,7 +1875,7 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
         }
         put(@"\n", dim);
     }
-    if (gSet.overlayFull) {
+    if (full) {
         // one row per switch: a dot for its state (green on, amber on but idle, hollow off, small for a choice), the
         // key, the name, a short value. the long story is the hint line. rows sit under what they belong to
         enum { kOff, kOn, kIdle, kPick, kHead, kGap, kInfo };
@@ -1601,13 +1893,27 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
         int e0 = ex(0), e1 = ex(1), e2 = ex(2);
         int smallSt = !gSet.genSmall ? kOff : renderer::genSmallNow() ? kOn : kIdle, hudN = gSet.hudN;
         renderer::RateInfo netRi = renderer::rateInfo(); // rateEnhanceMade's row
-        NSString *smallT = !gSet.genSmall ? @"full size" : [NSString stringWithFormat:@"%d×%d%@", kGenSmallW[gSet.genSmall], kGenSmallH[gSet.genSmall], smallSt == kIdle ? @", idle" : @""];
+        int sw4, sh4, sfw4, sfh4, sup4; // metalfx: why its size is idle
+        renderer::lastSize(sw4, sh4, sfw4, sfh4, sup4);
+        NSString *idle4 = gSet.genSmall >= 2 ? @", idle: metalfx takes 1280×720 only" : sw4 && (sw4 != 1920 || sh4 != 1080) ? @", idle: 1080p sources only" : @", idle";
+        NSString *smallT = !gSet.genSmall ? @"full size" : [NSString stringWithFormat:@"%d×%d%@", kGenSmallW[gSet.genSmall], kGenSmallH[gSet.genSmall], smallSt == kIdle ? framegen::model() == 4 ? idle4 : @", idle" : @""];
+        // genFit: on while a larger source gets a fitted copy. generate at then says the size it runs at
+        int fitHow = renderer::genFitNow(), fitW = 0, fitH = 0;
+        bool fitting = fitHow == 1 && renderer::genSizeNow(fitW, fitH);
+        if (fitting && !renderer::genSmallNow()) smallT = gSet.genSmall ? [NSString stringWithFormat:@"%d×%d, idle: this source runs at the fitted %d×%d", kGenSmallW[gSet.genSmall], kGenSmallH[gSet.genSmall], fitW, fitH]
+                                                                       : [NSString stringWithFormat:@"%d×%d (fitted)", fitW, fitH];
+        if (fitting && !renderer::genSmallNow() && !gSet.genSmall) smallSt = kOn;
+        int fitSt = !gSet.genFit ? kOff : fitting ? kOn : kIdle;
+        NSString *fitT = !gSet.genFit ? @"off" : fitting ? [NSString stringWithFormat:@"on, %d×%d at %d×%d", sw4, sh4, fitW, fitH] : !framegen::available() ? @"idle: apple's generator is not on this mac"
+                       : fitHow == -1 ? @"idle: no size apple's generator takes is near this picture's shape and at least half its size"
+                       : framegen::model() || (renderer::rateInfo().on && gSet.rateBlend) ? @"idle: apple's generator only" : !sw4 || !gSet.frameGen || gSet.passthrough ? @"idle" : @"idle: the source fits as it is";
         // gendetail: on while generate at 1280x720 runs without the noise filter. how many pairs came back small (late vectors) since launch
         int detSt = !gSet.genDetail ? kOff : renderer::detailNow() && detail::usable() && genSt == kOn ? kOn : kIdle;
         int dw, dh, dfw, dfh, dup;
         renderer::lastSize(dw, dh, dfw, dfh, dup);
         NSString *detT = !gSet.genDetail ? @"off" : !detail::usable() ? @"idle: not on this mac" : gSet.genSmall != 1 ? @"idle: needs 1280×720" : dw && (dw != 1920 || dh != 1080) ? @"idle: 1080p sources only"
                        : effNoise() ? @"idle: noise filter on" : framegen::model() ? @"idle: apple's generator only" : detSt == kIdle ? @"idle" : detail::skipped() ? [NSString stringWithFormat:@"on, %ld small", detail::skipped()] : @"on";
+        if (detSt == kOn && rateRuns() && framegen::multiRecent()) detT = [detT stringByAppendingString:@", idle while every in-between makes quarters"];
         int trustSt = !gSet.genTrust ? kOff : detSt == kOn ? kOn : kIdle;
         // the two only act on the early schedule resp. a screen quicker than the source: amber when chosen and idle
         bool usual = gSet.genDeadline == 1, dlOn = genSt == kOn && (gSet.early || renderer::deepNow()), byRate = renderer::rateInfo().on; // the output rate decides: its own budget and holds
@@ -1619,13 +1925,20 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
         bool half = enOn && nets::half(en);
         int awakeSt = !gSet.gpuAwake ? kOff : awake::running() ? kOn : kIdle;
         NSString *lv = gSet.levels == 1 ? @"video" : gSet.levels == 2 ? @"full" : renderer::fullRange() ? @"auto: full" : @"auto: video";
-        NSString *gm = !gmSet ? @"apple's" : gmSet == 3 ? @"blocks" : [NSString stringWithFormat:@"second, %d", gmSet == 2 ? 720 : 480];
+        NSString *gm = !gmSet ? @"apple's" : gmSet == 3 ? @"blocks" : gmSet == 4 ? @"metalfx" : [NSString stringWithFormat:@"second, %d", gmSet == 2 ? 720 : 480];
         // the block generator's two switches only act while it makes the frames: amber when on and it does not
-        auto blk = [&](bool on) { return !on ? kOff : gmNow == 3 && genSt == kOn ? kOn : kIdle; };
         // soft where bad and real frame at a cut act only on the output rate's frames
         bool rateNow = renderer::rateInfo().on;
+        // blend in-betweens runs the block generator for its time blend: none of these acts then
+        auto blk = [&](bool on) { return !on ? kOff : gmNow == 3 && genSt == kOn && !(rateNow && gSet.rateBlend) ? kOn : kIdle; };
         auto blkR = [&](bool on) { return !on ? kOff : rateNow ? blk(on) : kIdle; };
         auto ooR = [&](bool on) { return on && !rateNow ? @"idle: needs an output rate" : oo(on); };
+        // still things out: how much the last pair took out, and say so while nothing has stood still long enough yet
+        float erased = blocks::erasedShare();
+        bool eraseBad = gSet.genHudErase && blocks::eraseFailed();
+        NSString *eraseWord = eraseBad ? @"idle: could not be set up, the log says why" : rateNow && gSet.rateBlend && gSet.genHudErase ? @"idle: blend in-betweens"
+                            : !gSet.genHudErase || blk(true) != kOn || erased < 0 ? oo(gSet.genHudErase)
+                            : erased < 0.0005f ? @"on, nothing still" : [NSString stringWithFormat:@"on, %.1f%% taken out", erased * 100];
         int grainSt = gSet.grain <= 0 ? kOff : gSet.passthrough ? kIdle : kOn;
         int stabSt = !gSet.stabilise ? kOff : !gSet.passthrough && renderer::stabRan() ? kOn : kIdle; // by what ran: it steps aside while frames are made
         int sideSt = !gSet.sideFill ? kOff : gSet.passthrough || !sideBarsNow() ? kIdle : kOn;
@@ -1670,6 +1983,7 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
             {blk(gSet.genSmallFast), @"", @" small fast things", oo(gSet.genSmallFast), @"gensmallfast"}, {blkR(gSet.genFallback), @"", @" soft where bad", ooR(gSet.genFallback), @"genfallback"},
             {blk(gSet.genSides), @"", @" one side, steady", oo(gSet.genSides), @"gensides"},
             {blk(gSet.genOutline), @"", @" character whole", oo(gSet.genOutline), @"genoutline"},
+            {eraseBad ? kIdle : blk(gSet.genHudErase), @"", @" still things out", eraseWord, @"genhuderase"},
             {blkR(gSet.genCutGuard), @"", @" real frame at cut", ooR(gSet.genCutGuard), @"gencutguard"},
             {blk(gSet.genSharp), @"", @" made frames sharp", oo(gSet.genSharp), @"gensharp"},
             {kPick, @"S", @" still areas", still, @"genstill"},
@@ -1677,7 +1991,8 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
             {_view.marking ? kOn : !hudN ? kPick : genSt == kOn ? kOn : kIdle, @"Q", @" hud areas", _view.marking ? @"drag one now" : hudN ? [NSString stringWithFormat:@"%d marked%@", hudN, gSet.hudShow ? @", shown" : @""] : @"mark one", @"hudmark"},
             {sw(gSet.cutTest), @"K", @" better cut test", oo(gSet.cutTest), @"cuttest"},
             {smallSt == kOff ? kPick : smallSt, @"T", @" made at", smallT, @"gensmall"},
-            {detSt, @"", @"  detail", detT, @"gendetail"},
+            {fitSt, @"", @"  fit larger", fitT, @"genfit"},
+            {detSt, @"⌥T", @"  detail", detT, @"gendetail"},
             {trustSt, @"", @"  trust vectors", !gSet.genTrust ? @"off" : trustSt == kOn ? @"on" : @"idle", @"gentrust"},
             {byRate ? kIdle : usual && !dlOn ? kIdle : kPick, @"", @" deadline", byRate ? @"by the output rate" : dlT, @"gendeadline"},
             {byRate ? kIdle : lateSt, @"", @" late frames", byRate ? @"by the output rate" : lateSt == kOn ? @"a refresh later" : lateSt == kIdle ? @"idle" : @"left out", @"genlatenext"},
@@ -1685,25 +2000,32 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
             {byRate ? kIdle : kPick, @"E", @"schedule", byRate ? @"by the output rate" : renderer::deepNow() ? @"in turns" : gSet.early ? @"early" : @"on the tick", @"schedule"},
             {gSet.rate && !renderer::rateInfo().on ? kIdle : kPick, @"", @"output rate", gSet.rate && !rateRuns() ? [rateText() stringByAppendingString:gSet.passthrough ? @", idle in passthrough" : !gSet.frameGen ? @", needs frame generation" : !framegen::available() ? @", idle: frame generation is not there" : !renderer::rateSourceOk() ? @", idle: the source's picture format is not one it takes" : @", idle"] : gSet.rate && !renderer::rateInfo().on ? [rateText() stringByAppendingString:@", starting"] : rateText(), @"rate"},
             {rateRuns() ? sw(gSet.rateBlend) : gSet.rateBlend ? kIdle : kOff, @"", @" blend in-betweens", oo(gSet.rateBlend), @"rateblend"},
+            {!gSet.genMulti ? kOff : framegen::multiActs() && rateRuns() ? kOn : kIdle, @"", @" every in-between", multiWhy().length ? multiWhy() : multiDoing(), @"genmulti"},
             {rateRuns() ? kPick : kIdle, @"", @" real frames", snapName(gSet.rateSnap), @"ratesnap"},
             {rateRuns() ? kPick : kIdle, @"", @" ride out drops", cushionName(), @"ratecushion"},
-            {!rateRuns() || !gSet.rateCushion ? (gSet.rateEvenLate ? kIdle : kOff) : sw(gSet.rateEvenLate), @"", @" even late frames", gSet.rateEvenLate && !gSet.rateCushion ? @"idle: needs ride out drops" : oo(gSet.rateEvenLate), @"rateevenlate"},
-            {!gSet.rateCatchUp ? kOff : rateRuns() && netRi.catchUp ? kOn : kIdle, @"", @" catch up", !gSet.rateCatchUp ? @"off" : rateRuns() && netRi.catchUp ? (gSet.rate == 2 ? [NSString stringWithFormat:@"on, %ld hiccups kept out", netRi.lateOut] : [NSString stringWithFormat:@"on, %ld caught", netRi.caught]) : gSet.rateEvenLate && gSet.rateCushion && (gSet.rate == 2 || gSet.rate == 3) ? @"idle: even late frames holds the delay" : @"idle: rate 2, or 3 with ride out", @"ratecatchup"},
-            {!gSet.rateYield ? kOff : yieldActs() ? kOn : kIdle, @"", @" made give way", !gSet.rateYield ? @"off" : yieldActs() ? @"on" : @"idle: rate 0 early (not in turns), or rate 4 / 5", @"rateyield"},
+            {!rateRuns() || !gSet.rateCushion || gSet.rate > 3 ? (gSet.rateEvenLate ? kIdle : kOff) : sw(gSet.rateEvenLate), @"", @" even late frames", gSet.rateEvenLate && !gSet.rateCushion ? @"idle: needs ride out drops"
+                : gSet.rateEvenLate && rateRuns() && (gSet.rate < 1 || gSet.rate > 3) ? @"idle: needs every tick, every refresh or fixed fps" : gSet.rateEvenLate && netRi.on && netRi.even && evenMiddle() ? @"on, mostly real frames: this generator makes only the middle" : oo(gSet.rateEvenLate), @"rateevenlate"},
+            {!gSet.rateCatchUp ? kOff : rateRuns() && netRi.catchUp ? kOn : kIdle, @"", @" catch up", !gSet.rateCatchUp ? @"off" : rateRuns() && netRi.catchUp ? (gSet.rate == 2 ? [NSString stringWithFormat:@"on, %ld hiccups kept out", netRi.lateOut] : [NSString stringWithFormat:@"on, %ld caught", netRi.caught]) : gSet.rateEvenLate && gSet.rateCushion && (gSet.rate == 2 || gSet.rate == 3) ? @"idle: even late frames holds the delay" : @"idle: every refresh, or fixed fps with ride out", @"ratecatchup"},
+            {!gSet.rateYield ? kOff : yieldActs() ? kOn : kIdle, @"", @" made give way", !gSet.rateYield ? @"off" : yieldActs() ? @"on" : @"idle: output rate off on the early schedule (not in turns), or times", @"rateyield"},
+            {!gSet.ratePhase ? kOff : rateRuns() && netRi.phase == 1 ? kOn : kIdle, @"", @" line up refresh", phaseName(netRi), @"ratephase"},
             {!gSet.rateEnhanceMade ? kOff : rateRuns() && netRi.net == 1 ? kOn : kIdle, @"", @" enhance made too", netMadeName(netRi), @"rateenhancemade"},
             {renderer::rateClock() ? kIdle : sw(gSet.ptsTime), @"J", @"capture clock", renderer::rateClock() ? @"used by the rate" : oo(gSet.ptsTime), @"ptstime"}, {sw(gSet.repeatTol), @"P", @"tolerant repeats", oo(gSet.repeatTol), @"repeattol"},
             {sw(gSet.repeatRoll), @"", @"skip after backlog", oo(gSet.repeatRoll), @"repeatroll"},
+            {!gSet.rtCapture ? kOff : _sourceId.rfind("decklink:", 0) || *rtcap::why() ? kIdle : kOn, @"", @"capture on time", !gSet.rtCapture ? @"off" : _sourceId.rfind("decklink:", 0) ? @"idle: needs a blackmagic device's (blackmagic driver) entry"
+                : *rtcap::why() ? [@"not holding: " stringByAppendingString:@(rtcap::why())] : rtcap::holding() ? @"on" : @"on, no frames yet", @"rtcapture"},
             {sw(gSet.vsync), @"V", @"vsync", oo(gSet.vsync), @"vsync"},
             {sw(gSet.lateDrawable), @"", @"late screen buffer", oo(gSet.lateDrawable), @"latedrawable"},
             {sw(gSet.drawables == 2), @"", @"screen buffers", gSet.drawables == 2 ? @"2" : @"3", @"drawables"},
             {awakeSt, @"", @"gpu kept awake", awakeSt == kOn ? @"on, uses power" : word(awakeSt), @"gpuawake"},
+            {sw(waits::on()), @"", @"log where frames wait", waits::on() && !gSet.presentStats ? @"on for this run" : oo(waits::on()), @"presentstats"},
             {kGap, nil, nil, nil, nil}, {kHead, nil, @"sound", nil, nil},
             {sw(audio::running()), @"A", @"audio", !audio::running() ? @"off" : fabs(gSet.audioTrim) > 0.0005 ? [NSString stringWithFormat:@"on, %+.0f ms", gSet.audioTrim * 1000] : @"on", @"audio"},
             {kPick, @"; '", @" earlier / later", @"5 ms a press", @"trim"},
+            {!gSet.audioFollow ? kOff : !audio::running() ? kIdle : kOn, @"", @" follow picture delay", !gSet.audioFollow ? @"off" : !audio::running() ? @"idle: audio is off" : renderer::rateInfo().on && renderer::rateInfo().even ? @"halfway: even out" : @"on", @"audiofollow"},
+            {!audio::running() ? (gSet.audioCushion ? kIdle : kOff) : gSet.audioCushion ? kOn : kOff, @"", @" ride out stalls", gSet.audioCushion && !audio::running() ? [soundCushionName() stringByAppendingString:@", idle: audio is off"] : soundCushionName(), @"audiocushion"},
             {kPick, @"↑ ↓", @" volume", gSet.audioMute ? [NSString stringWithFormat:@"muted (%d %%)", audioout::percent(gSet.audioVol)] : [NSString stringWithFormat:@"%d %%", audioout::percent(gSet.audioVol)], @"volume"},
             {sw(gSet.audioMute), @"\\", @"mute", oo(gSet.audioMute), @"audiomute"},
             {kPick, @"", @" output", audio::outputState() == 4 ? @"nothing plays" : audio::outputState() == 5 ? @"the new one did not start, the old one plays on" : gSet.audioOut.empty() ? @"automatic" : audio::outputState() == 2 ? @"not connected" : audio::outputState() == 3 ? @"did not start" : @"chosen", @"audioout"}};
-        const NSUInteger keyW = 4, nameW = 21, valW = 18, cellW = 4 + keyW + nameW + valW;
         NSString *aud = [self soundText].lowercaseString;
         std::vector<Row> inf = {
             {kHead, nil, @"now", nil, nil},
@@ -1712,7 +2034,7 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
             {kInfo, nil, @"cadence", [self cadence:s], nil},
             {kInfo, nil, @"frames", [NSString stringWithFormat:@"drawn %d, rolled %d, uneven %d of %d", s.drawn, s.rolled, s.gapBad, s.gapN], nil},
             {kInfo, nil, @"darkest", s.in ? [NSString stringWithFormat:@"%d (16 = video range)", s.darkest] : @"–", nil},
-            {kInfo, nil, @"display", @(display::status().c_str()).lowercaseString, nil},
+            {kInfo, nil, @"display", [@(display::status().c_str()).lowercaseString stringByAppendingString:refreshNote()], nil},
             {kInfo, nil, @"audio", aud, nil},
             {kGap, nil, nil, nil, nil}, {kHead, nil, @"gpu ms per stage", nil, nil}};
         { // system capture: only when there is something to see. after "frames"
@@ -1732,13 +2054,29 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
             {sw(gSet.keepRes), @"X", @"keep resolution", oo(gSet.keepRes), @"keepres"},
             {gSet.freeze ? kOn : kOff, @"␣", @"freeze picture", gSet.freeze ? @"frozen" : @"off", @"freeze"},
             {!gSet.compare ? kOff : gSet.passthrough ? kIdle : kOn, @"/", @"compare", kCmp[gSet.compare & 7], @"compare"},
-            {kPick, @"1-0", @"presets", _preset ? [NSString stringWithFormat:@"%d", _preset % 10] : @"", @"preset"}, {kPick, @"⇧ +", @"that: save as preset", @"", @"presetsave"},
+            {kPick, @"1-0", @"presets", _preset ? [NSString stringWithFormat:@"%d", _preset % 10] : @"", @"preset"}, {kPick, @"⇧1-0", @"save as preset", @"", @"presetsave"},
             {kPick, @"⌘S", @"snapshot", @"", @"snapshot"}, {kPick, @"H", @"this overlay", @"hide", @"overlay"}});
+        if (gOvlTestVals) // --self-test: each row with the longest value it really has
+            for (auto *rows : {&pic, &mot, &inf})
+                for (auto &r : *rows) if (NSString *v = gOvlTestVals[r.cmd ?: (r.st == kInfo ? r.name : @"")]) r.val = v;
+        // the key and name columns as wide as the longest of them and one more, so none touches what follows; the value
+        // column takes the rest of a third of the room (18 to 40), so fewer values go on over a second row
+        NSUInteger keyW = 4, nameW = 21;
+        for (auto *rows : {&pic, &mot, &inf})
+            for (auto &r : *rows) {
+                if (r.st == kHead || r.st == kGap || r.st == kInfo) continue;
+                keyW = MAX(keyW, r.key.length + 1);
+                nameW = MAX(nameW, ([r.name hasPrefix:@" "] ? r.name.length - 1 + 3 : r.name.length) + 1);
+            }
+        const NSUInteger fixedW = 4 + keyW + nameW, third = wide > 6 ? (wide - 6) / 3 : 0;
+        const NSUInteger valW = third >= fixedW + 18 ? MIN((NSUInteger)40, third - fixedW) : 18, cellW = fixedW + valW;
+        NSUInteger infoW = 10; // "now" and the stages: a name, then the value
+        for (auto &r : inf) if (r.st == kInfo) infoW = MAX(infoW, r.name.length + 1);
         { // a long value goes on over the next lines instead of being cut off
             std::vector<Row> o;
             for (auto &r : inf) {
-                if (r.st != kInfo || r.val.length <= cellW - 12) { o.push_back(r); continue; }
-                NSArray<NSString *> *ls = [self wrap:r.val cols:cellW - 12];
+                if (r.st != kInfo || r.val.length <= cellW - 2 - infoW) { o.push_back(r); continue; }
+                NSArray<NSString *> *ls = [self wrap:r.val cols:cellW - 2 - infoW];
                 for (NSUInteger i = 0; i < ls.count; i++) o.push_back({kInfo, nil, i ? @"" : r.name, ls[i], nil});
             }
             inf = o;
@@ -1766,11 +2104,12 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
                 put([@"" stringByPaddingToLength:cellW > h.length ? cellW - h.length : 0 withString:@"─" startingAtIndex:0], [faint colorWithAlphaComponent:0.6]);
                 return;
             }
-            if (r.st == kInfo) { put(@"  ", dim); put(fit(r.name, 10), faint); put(fit(r.val ?: @"", cellW - 12), dim); return; }
+            if (r.st == kInfo) { if (r.name.length >= infoW) gOvlTestCut++; put(@"  ", dim); put(fit(r.name, infoW), faint); put(fit(r.val ?: @"", cellW - 2 - infoW), dim); return; }
             put(@"  ", dim);
             bool mine = last && [r.cmd isEqual:last], sub = [r.name hasPrefix:@" "]; // the switch just used stands out
             if (r.more) { put(fit(@"", 2 + keyW + nameW), dim); put(fit(r.val, valW), mine ? hintC : r.st == kOff ? faint : r.st == kIdle ? idleC : r.st == kOn ? onC : NSColor.whiteColor); return; }
             put(r.st == kOn ? @"● " : r.st == kIdle ? @"◐ " : r.st == kOff ? @"○ " : @"· ", r.st == kOn ? onC : r.st == kIdle ? idleC : faint);
+            if (r.key.length >= keyW || (sub ? r.name.length - 1 + 3 : r.name.length) >= nameW) gOvlTestCut++; // touches what follows
             put(fit(r.key, keyW), r.st == kOff ? [keyC colorWithAlphaComponent:0.6] : keyC);
             if (sub) put(@" └ ", faint);
             put(fit(sub ? [r.name substringFromIndex:1] : r.name, nameW - (sub ? 3 : 0)), mine ? hintC : r.st == kOff ? faint : NSColor.whiteColor);
@@ -1783,6 +2122,21 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
         std::vector<Row> now(inf.begin(), inf.begin() + nowN);
         if (ncol == 2) { mot.push_back({kGap, nil, nil, nil, nil}); mot.insert(mot.end(), now.begin(), now.end()); colsV = {&pic, &mot}; } // what does not fit beside goes below
         if (ncol == 1) { pic.push_back({kGap, nil, nil, nil, nil}); pic.insert(pic.end(), mot.begin(), mot.end()); pic.push_back({kGap, nil, nil, nil, nil}); pic.insert(pic.end(), now.begin(), now.end()); colsV = {&pic}; }
+        // even out the columns: the tallest one's last section (a head and its rows) goes to the end of the shortest
+        // while that makes the tallest shorter. sections move whole, in their order; a column keeps its first
+        for (int n = 0; colsV.size() > 1 && n < 8; n++) {
+            size_t hi = 0, lo = 0;
+            for (size_t k = 1; k < colsV.size(); k++) { if (colsV[k]->size() > colsV[hi]->size()) hi = k; if (colsV[k]->size() < colsV[lo]->size()) lo = k; }
+            std::vector<Row> &H = *colsV[hi], &L = *colsV[lo];
+            size_t at = H.size();
+            while (at > 0 && H[at - 1].st != kHead) at--;
+            if (at <= 1) break; // its only section
+            size_t from = at - 1, cut = from > 0 && H[from - 1].st == kGap ? from - 1 : from, sec = H.size() - from;
+            if (L.size() + 1 + sec >= H.size()) break; // no shorter that way
+            L.push_back({kGap, nil, nil, nil, nil});
+            L.insert(L.end(), H.begin() + from, H.end());
+            H.erase(H.begin() + cut, H.end());
+        }
         size_t rows = 0;
         for (auto c : colsV) rows = MAX(rows, c->size());
         for (size_t i = 0; i < rows; i++) {
@@ -1795,15 +2149,32 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
             put(@"\n", dim);
             if (stages.count) for (NSString *l in [self wrap:[@"gpu ms per stage   " stringByAppendingString:[stages componentsJoinedByString:@"   "]] cols:cols]) put([l stringByAppendingString:@"\n"], faint);
             put(@"F", keyC); put(@" full screen   ", dim); put(@"W", keyC); put(@" window size   ", dim); put(@"X", keyC); put([NSString stringWithFormat:@" keep resolution %@   ", oo(gSet.keepRes)], dim);
-            put(@"⇧ + number", keyC); put(@" save as preset   ", dim); put(@"⌘S", keyC); put(@" snapshot\n", dim);
+            put(@"⇧1 … ⇧0", keyC); put(@" save as preset   ", dim); put(@"⌘S", keyC); put(@" snapshot\n", dim);
         }
-        put(@"\n● on  ", onC); put(@"◐ on, not acting now  ", idleC); put(@"○ off  · a choice or a key\n", faint);
+        put(@"\n● on  ", onC); put(@"◐ on, not acting now  ", idleC); put(@"○ off  · a choice or a key, with ⇧ a choice back\n", faint);
     }
     }
     if (hinting) for (NSString *l in [self wrap:_hint cols:cols]) put([l stringByAppendingString:@"\n"], hintC);
     if (text.length && [text.string hasSuffix:@"\n"]) [text deleteCharactersInRange:NSMakeRange(text.length - 1, 1)];
+    _ovlLines = [text.string componentsSeparatedByString:@"\n"].count;
     NSSize ts = [text boundingRectWithSize:NSMakeSize(4000, 4000) options:NSStringDrawingUsesLineFragmentOrigin].size;
     size_t tw = (size_t)ceil(ts.width) + 2 * pad, th = (size_t)ceil(ts.height) + 2 * pad;
+    { // the room: the picture's height less the renderer's 12 points above and below. the hint line counts as two lines
+      // whether there is one or not, so the overlay does not jump when a hint comes
+        double room = (fh > 0 ? fh : _view.bounds.size.height * scaleF) - 2 * 12 * scaleF;
+        NSUInteger hintN = hinting ? [self wrap:_hint cols:cols].count : 0;
+        double need = th + (hintN < 2 ? 2 - hintN : 0) * [[NSLayoutManager new] defaultLineHeightForFont:font];
+        if (room > 0 && need > room) {
+            if (!final) return fmax(0.01, room / need);
+            if (full) { // the compact overlay instead, laid out from 11 points again (as 0.7.0 drew it), smaller only if it needs it
+                for (CGFloat p2 = kOvlPt;;) {
+                    CGFloat n2 = [self buildOverlay:s gen:g sr:r pt:p2 small:true final:p2 <= kOvlPtMin];
+                    if (n2 <= 0) return 0;
+                    p2 = fmax(kOvlPtMin, fmin(p2 - 0.25, floor(p2 * n2 * 4) / 4));
+                }
+            }
+        }
+    }
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef ctx = CGBitmapContextCreate(NULL, tw, th, 8, tw * 4, cs, kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
     NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
@@ -1816,8 +2187,91 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:tw height:th mipmapped:NO];
     id<MTLTexture> t = [renderer::layer().device newTextureWithDescriptor:d];
     [t replaceRegion:MTLRegionMake2D(0, 0, tw, th) mipmapLevel:0 withBytes:CGBitmapContextGetData(ctx) bytesPerRow:tw * 4];
+    if (gOvlTestW) {
+        gOvlTestSize = NSMakeSize(tw, th); gOvlTestPt = pt; gOvlTestSmall = gSet.overlayFull && !full;
+        if (gOvlTestPng) {
+            CGImageRef im = CGBitmapContextCreateImage(ctx);
+            CGImageDestinationRef dst = CGImageDestinationCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:gOvlTestPng], CFSTR("public.png"), 1, NULL);
+            if (dst && im) { CGImageDestinationAddImage(dst, im, NULL); CGImageDestinationFinalize(dst); }
+            if (dst) CFRelease(dst);
+            if (im) CGImageRelease(im);
+        }
+    }
     CGContextRelease(ctx); CGColorSpaceRelease(cs);
     renderer::setHud(t);
+    return 0;
+}
+
+- (int)overlayTest:(const char *)dir {
+    // every switch on and no picture running: the rows show their idle reasons, the longest values they have in use;
+    // a long source and signal in "now", and a hint of two lines
+    gSet.overlay = true; gSet.overlayFull = true;
+    gSet.frameGen = true; gSet.early = true; gSet.rate = 4; gSet.genMulti = true; gSet.ratePhase = true; gSet.rateYield = true; gSet.rateEven = true;
+    gSet.rateEvenLate = true; gSet.rateCatchUp = true; gSet.rateEnhanceMade = true; gSet.audioFollow = true; gSet.audioCushion = 4; gSet.rtCapture = true;
+    gSet.presentStats = true; gSet.genHudErase = true; gSet.genFit = true; gSet.genShift = true; gSet.genDoubt = true; gSet.genSmallFast = true;
+    gSet.genFallback = true; gSet.genSides = true; gSet.genOutline = true; gSet.genSharp = true; gSet.genCutGuard = true; gSet.gpuAwake = true; gSet.genSmall = 3;
+    gSet.genDetail = true; gSet.genTrust = true; gSet.genLateNext = true; gSet.denoise = true; gSet.hudLock = true; gSet.cutTest = true; gSet.repeatTol = true;
+    gSet.ptsTime = true; gSet.enhance = 1; gSet.enhanceReal = true; gSet.enhanceHold = true; gSet.superSample = true; gSet.stabilise = true; gSet.grain = 0.5f;
+    gSet.sideFill = 3; gSet.letterboxCrop = true; gSet.sideStretch = 1; gSet.keepRes = true; gSet.lateDrawable = true; gSet.netHalf = true; gSet.repeatRoll = true;
+    gSet.audioMute = true; gSet.look = 1; gSet.compare = 0;
+    _sourceName = "UltraStudio Recorder 3G (Blackmagic driver)";
+    _status.text = "1920x1080 @ 59.94, the signal as the card reports it";
+    _hint = @"window size: 1080p — steps through 720p, 900p, 1080p, 1440p, 2160p, whatever fits the screen. in full screen: the size the picture is made at";
+    _hintUntil = nowSec() + 1000;
+    // a running source's capture counts ("macos runs", "dropped" in "now")
+    _hasCap = true; _cap = CaptureCounts(); _cap.mismatch = true; _cap.asked = "2vuy 1920x1080 @ 60.00"; _cap.active = "420v 1920x1080 @ 59.94";
+    _cap.late = 12; _cap.outOfBuffers = 3; _cap.discontinuity = 1; _cap.otherDrop = 2; _cap.noImage = 4;
+    // and the rows with values longer than these states give: each the longest it really has (the code's own texts)
+    gOvlTestVals = @{
+        @"genfit": @"idle: no size apple's generator takes is near this picture's shape and at least half its size",
+        @"genmulti": @"idle: this source is over 1536×864 and generate at cannot make it smaller",
+        @"gensmall": @"1536×864, idle: this source runs at the fitted 1920×1080",
+        @"genhuderase": @"idle: could not be set up, the log says why",
+        @"audioout": @"the new one did not start, the old one plays on",
+        @"rtcapture": @"not holding: the system took it back, the thread ran too long",
+        @"schedule": @"by the output rate",
+        @"rate": @"times 2 following the gap, idle: the source's picture format is not one it takes",
+        @"rateyield": @"idle: output rate off on the early schedule (not in turns), or times",
+        @"rateevenlate": @"on, mostly real frames: this generator makes only the middle",
+        @"stabilise": @"idle: steps aside while frames are made",
+        @"gendetail": @"on, 9999 small, idle while every in-between makes quarters",
+        @"source": @"UltraStudio Recorder 3G (Blackmagic driver)",
+        @"signal": @"1920x1080 @ 59.94, the signal as the card reports it",
+        @"display": @"qx27b4m 60 hz (matched while running), 100 hz before",
+        @"audio": @"no sound coming in (input: ultrastudio recorder 3g (blackmagic driver), chosen; output: macbook pro speakers, chosen)"};
+    renderer::Stats s{};
+    framegen::Stats g{};
+    superres::Stats r{};
+    // full: the whole table must fit there. 1280x720 with a running output rate and every row at its longest, and the
+    // 2x 1920x1080 window (960x540 points), give the compact overlay with its note
+    struct Z { const char *n; int w, h; double sc; bool full; } zs[] = {{"1280x720", 1280, 720, 1, false}, {"1600x900", 1600, 900, 1, true}, {"1920x1080", 1920, 1080, 1, true},
+                                                                        {"2560x1440", 2560, 1440, 1, true}, {"3440x1440-fullscreen-16x9", 2560, 1440, 1, true},
+                                                                        {"3440x1440-fullscreen-stretched", 3440, 1440, 1, true}, {"1920x1080-2x", 1920, 1080, 2, false},
+                                                                        {"2704x1520-2x-builtin", 2704, 1520, 2, true}};
+    int bad = 0;
+    for (auto &z : zs) {
+        gOvlTestW = z.w; gOvlTestH = z.h; gOvlTestScale = z.sc; gOvlTestCut = 0; gOvlTestSize = NSZeroSize; _ovlPt = 0;
+        gOvlTestPng = dir ? [NSString stringWithFormat:@"%s/overlay-%s.png", dir, z.n] : nil;
+        [self updateOverlay:s gen:g sr:r];
+        double room = z.h - 2 * 12 * z.sc, roomW = z.w - 2 * 12 * z.sc; // the renderer draws it 12 points in from the picture's edge
+        bool ok = gOvlTestSize.height > 0 && gOvlTestSize.height <= room && gOvlTestSize.width <= roomW && !gOvlTestCut && (!z.full || !gOvlTestSmall)
+                  && (!gOvlTestSmall || gOvlTestPt == kOvlPt); // the compact one at full size, as 0.7.0
+        printf("%s overlay at %s: %.0f×%.0f px of %.0f×%.0f at %.2f pt%s, %d labels touching their value\n", ok ? "ok  " : "FAIL", z.n, gOvlTestSize.width, gOvlTestSize.height,
+               roomW, room, gOvlTestPt, gOvlTestSmall ? ", the switches left out" : "", gOvlTestCut);
+        bad += !ok;
+    }
+    { // the cost: a window where it fits only smaller, once with the size to find, then as each second goes on
+        gOvlTestW = 1280; gOvlTestH = 720; gOvlTestScale = 1; gOvlTestPng = nil; _ovlPt = 0;
+        double t0 = nowSec();
+        [self updateOverlay:s gen:g sr:r];
+        double first = nowSec() - t0;
+        t0 = nowSec();
+        for (int i = 0; i < 10; i++) [self updateOverlay:s gen:g sr:r];
+        double each = (nowSec() - t0) / 10;
+        printf("note overlay at 1280x720: %.1f ms to find its size, then %.1f ms an update (kept at %.2f pt)\n", first * 1000, each * 1000, _ovlPt);
+    }
+    gOvlTestW = 0; gOvlTestPng = nil; gOvlTestVals = nil; _ovlPt = 0;
+    return bad;
 }
 
 // commands from menus and single keys
@@ -1895,34 +2349,38 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     if ([c isEqual:@"helpfixes"]) { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/k33bs/meyra#help"]]; return; }
     if ([c isEqual:@"discord"]) { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://discord.gg/UpgbaZEUj4"]]; return; }
     NSDictionary *before = presetNow(); // the preset's number stays up until one of its own switches is changed
-    if (![c isEqual:@"overlay"]) _lastCmd = [c hasPrefix:@"trim"] ? @"trim" : c;
+    if (![c isEqual:@"overlay"] && ![c isEqual:@"overlay-"]) _lastCmd = [c hasPrefix:@"trim"] ? @"trim" : c;
     if ([c isEqual:@"fullscreen"]) [_win toggleFullScreen:nil];
-    else if ([c isEqual:@"overlay"]) { // off -> compact -> every switch -> off
+    else if ([c isEqual:@"overlay"] || [c isEqual:@"overlay-"]) { // off -> compact -> every switch -> off, shift + h the other way
         if (arg) { gSet.overlay = !gSet.overlay; gSet.overlayFull = false; } // the menu item: on or off
-        else if (!gSet.overlay) { gSet.overlay = true; gSet.overlayFull = false; }
-        else if (!gSet.overlayFull) gSet.overlayFull = true;
-        else { gSet.overlay = false; gSet.overlayFull = false; }
+        else {
+            int st = stepOverlay(!gSet.overlay ? 0 : !gSet.overlayFull ? 1 : 2, [c hasSuffix:@"-"]);
+            gSet.overlay = st > 0; gSet.overlayFull = st == 2;
+        }
         settingsSave("overlay"); settingsSave("overlayFull");
         [_view showAreas:0]; // the hud areas' outlines go with the overlay
     }
     else if ([c isEqual:@"framegen"]) { gSet.frameGen = !gSet.frameGen; settingsSave("frameGen"); [self applyRefresh]; } // every screen refresh runs or not
     else if ([c isEqual:@"schedule"]) { gSet.early = arg ? arg.intValue != 0 : !gSet.early; settingsSave("early"); }
-    else if ([c isEqual:@"gensmall"]) { // the key steps down in size: full, 864, 768, 720 lines, full
-        gSet.genSmall = arg ? MAX(0, MIN(3, arg.intValue)) : (gSet.genSmall + 3) % 4;
+    else if ([c isEqual:@"gensmall"] || [c isEqual:@"gensmall-"]) { // the key steps down in size: full, 864, 768, 720 lines, full. shift + t the other way
+        gSet.genSmall = arg ? MAX(0, MIN(3, arg.intValue)) : [c hasSuffix:@"-"] ? prevGenSmall(gSet.genSmall, framegen::model() == 4) : nextGenSmall(gSet.genSmall, framegen::model() == 4);
         settingsSave("genSmall");
     }
+    else if ([c isEqual:@"genfit"]) { gSet.genFit = !gSet.genFit; settingsSave("genFit"); }
     else if ([c isEqual:@"gendeadline"]) { gSet.genDeadline = arg ? arg.intValue == 1 : !gSet.genDeadline; settingsSave("genDeadline"); }
     else if ([c isEqual:@"genlatenext"]) { gSet.genLateNext = !gSet.genLateNext; settingsSave("genLateNext"); }
     else if ([c isEqual:@"nethalf"]) { gSet.netHalf = !gSet.netHalf; settingsSave("netHalf"); }
     else if ([c isEqual:@"gpuawake"]) { gSet.gpuAwake = !gSet.gpuAwake; settingsSave("gpuAwake"); }
-    else if ([c isEqual:@"genmodel"] || [c isEqual:@"genmodel+"]) { // choosing it again looks at the files again
+    else if ([c isEqual:@"presentstats"]) { bool was = waits::on(); gSet.presentStats = !was; waits::setRun(false); settingsSave("presentStats"); [self watchWindow]; } // on for the run (--log) counts as on
+    else if ([c isEqual:@"genmodel"] || [c isEqual:@"genmodel+"] || [c isEqual:@"genmodel-"]) { // choosing it again looks at the files again
         bool missing = !flyhigh::complete();
         if (missing && arg.intValue > 0 && arg.intValue < 3) { [self command:[NSString stringWithFormat:@"genget:%d", arg.intValue]]; return; } // picked in the menu: ask. the key only hints
         _genWant = 0;
-        gSet.genModel = [c hasSuffix:@"+"] ? nextGenModel(gSet.genModel, missing) :
-                         arg.intValue == 3 ? 3 : ((arg.intValue % 3) + 3) % 3;
+        gSet.genModel = [c hasSuffix:@"+"] ? nextGenModel(gSet.genModel, missing, mfxgen::available()) : [c hasSuffix:@"-"] ? prevGenModel(gSet.genModel, missing, mfxgen::available()) :
+                         arg.intValue == 3 || arg.intValue == 4 ? arg.intValue : ((arg.intValue % 3) + 3) % 3;
         flyhigh::retry();
         blocks::retry();
+        mfxgen::retry();
         settingsSave("genModel");
     }
     else if ([c isEqual:@"genget"]) { // the licence first
@@ -1963,11 +2421,13 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
         [self applyRefresh]; // 2 leaves the screen's rate alone, the others match it again
     }
     else if ([c isEqual:@"rateblend"]) { gSet.rateBlend = !gSet.rateBlend; settingsSave("rateBlend"); }
+    else if ([c isEqual:@"genmulti"]) { gSet.genMulti = !gSet.genMulti; settingsSave("genMulti"); long x, y; framegen::multiCuts(x, y); } // the log's counts start over
     else if ([c isEqual:@"ratesnap"]) { if (arg.length) { gSet.rateSnap = clampRateSnap(arg.floatValue); settingsSave("rateSnap"); } } // no number: kept, as the side commands
     else if ([c isEqual:@"ratecushion"]) { gSet.rateCushion = MIN(3, MAX(0, arg.intValue)); settingsSave("rateCushion"); }
     else if ([c isEqual:@"rateevenlate"]) { gSet.rateEvenLate = !gSet.rateEvenLate; settingsSave("rateEvenLate"); }
     else if ([c isEqual:@"ratecatchup"]) { gSet.rateCatchUp = !gSet.rateCatchUp; settingsSave("rateCatchUp"); }
     else if ([c isEqual:@"rateyield"]) { gSet.rateYield = !gSet.rateYield; settingsSave("rateYield"); }
+    else if ([c isEqual:@"ratephase"]) { gSet.ratePhase = !gSet.ratePhase; settingsSave("ratePhase"); }
     else if ([c isEqual:@"rateenhancemade"]) { gSet.rateEnhanceMade = !gSet.rateEnhanceMade; settingsSave("rateEnhanceMade"); }
     else if ([c isEqual:@"genshift"]) { gSet.genShift = !gSet.genShift; settingsSave("genShift"); }
     else if ([c isEqual:@"gendoubt"]) { gSet.genDoubt = !gSet.genDoubt; settingsSave("genDoubt"); }
@@ -1978,15 +2438,18 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     else if ([c isEqual:@"genfallback"]) { gSet.genFallback = !gSet.genFallback; settingsSave("genFallback"); }
     else if ([c isEqual:@"gensides"]) { gSet.genSides = !gSet.genSides; settingsSave("genSides"); }
     else if ([c isEqual:@"genoutline"]) { gSet.genOutline = !gSet.genOutline; settingsSave("genOutline"); }
+    else if ([c isEqual:@"genhuderase"]) { gSet.genHudErase = !gSet.genHudErase; settingsSave("genHudErase"); }
     else if ([c isEqual:@"gencutguard"]) { gSet.genCutGuard = !gSet.genCutGuard; settingsSave("genCutGuard"); }
     else if ([c isEqual:@"gensharp"]) { gSet.genSharp = !gSet.genSharp; settingsSave("genSharp"); }
     else if ([c isEqual:@"genstill"]) { gSet.genStill = ((arg.intValue % 5) + 5) % 5; settingsSave("genStill"); }
     else if ([c isEqual:@"genstill+"]) { gSet.genStill = (gSet.genStill + 1) % 4; settingsSave("genStill"); }
+    else if ([c isEqual:@"genstill-"]) { gSet.genStill = (gSet.genStill + 3) % 4; settingsSave("genStill"); }
     else if ([c isEqual:@"passthrough"]) { gSet.passthrough = !gSet.passthrough; settingsSave("passthrough"); [self applyRefresh]; }
     else if ([c isEqual:@"levels"]) { gSet.levels = ((arg.intValue % 3) + 3) % 3; settingsSave("levels"); }
     else if ([c isEqual:@"levels+"]) { gSet.levels = (gSet.levels + 1) % 3; settingsSave("levels"); }
-    else if ([c isEqual:@"colour"] || [c isEqual:@"colour+"]) {
-        gSet.colour = ((([c isEqual:@"colour"] ? arg.intValue : gSet.colour + 1) % 3) + 3) % 3;
+    else if ([c isEqual:@"levels-"]) { gSet.levels = (gSet.levels + 2) % 3; settingsSave("levels"); }
+    else if ([c isEqual:@"colour"] || [c isEqual:@"colour+"] || [c isEqual:@"colour-"]) {
+        gSet.colour = ((([c isEqual:@"colour"] ? arg.intValue : gSet.colour + ([c hasSuffix:@"-"] ? 2 : 1)) % 3) + 3) % 3;
         settingsSave("colour");
         renderer::applyColour();
     }
@@ -2022,18 +2485,19 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     else if ([c isEqual:@"sidestretch"]) { gSet.sideStretch = arg ? arg.intValue : gSet.sideStretch ? 0 : 2; clampSide(); settingsSave("sideStretch"); }
     else if ([c isEqual:@"enhancereal"]) { gSet.enhanceReal =!gSet.enhanceReal; settingsSave("enhanceReal"); }
     else if ([c isEqual:@"enhancehold"]) { gSet.enhanceHold = !gSet.enhanceHold; settingsSave("enhanceHold"); }
-    else if ([c isEqual:@"look"] || [c isEqual:@"look+"]) { gSet.look = ((([c isEqual:@"look"] ? arg.intValue : gSet.look + 1) % 4) + 4) % 4; settingsSave("look"); }
+    else if ([c isEqual:@"look"] || [c isEqual:@"look+"] || [c isEqual:@"look-"]) { gSet.look = ((([c isEqual:@"look"] ? arg.intValue : gSet.look + ([c hasSuffix:@"-"] ? 3 : 1)) % 4) + 4) % 4; settingsSave("look"); }
     else if ([c isEqual:@"supersample"]) { gSet.superSample = !gSet.superSample; settingsSave("superSample"); }
     else if ([c isEqual:@"srpad"]) { gSet.srPad = !gSet.srPad; settingsSave("srPad"); }
     else if ([c isEqual:@"srgen"]) { gSet.srWithGen = !gSet.srWithGen; settingsSave("srWithGen"); }
     else if ([c isEqual:@"enhance"]) { gSet.enhance = MAX(0, arg.intValue); settingsSave("enhance"); saveNetName(); }
-    else if ([c isEqual:@"enhance+"]) { int n = gSet.enhance;
-        do n = (n + 1) % (nets::count() + 1); while (n && nets::passes(n) > 64); // the still-picture net takes far too long to land on by key, the menu has it
-        gSet.enhance = n; settingsSave("enhance"); saveNetName(); }
+    else if ([c isEqual:@"enhance+"] || [c isEqual:@"enhance-"]) { // the still-picture net takes far too long to land on by key, the menu has it
+        gSet.enhance = stepEnhance(gSet.enhance, nets::count(), [c hasSuffix:@"-"], [](int i) { return nets::passes(i) > 64; });
+        settingsSave("enhance"); saveNetName(); }
     else if ([c isEqual:@"enhanceat"]) { gSet.enhanceAt = ((arg.intValue % 3) + 3) % 3; settingsSave("enhanceAt"); }
     else if ([c isEqual:@"enhancedown"]) { gSet.enhanceDown = ((arg.intValue % 2) + 2) % 2; settingsSave("enhanceDown"); }
     else if ([c isEqual:@"upscale"]) { gSet.upscale = arg.intValue == 5 ? 5 : ((arg.intValue % 5) + 5) % 5; settingsSave("upscale"); }
     else if ([c isEqual:@"upscale+"]) { gSet.upscale = nextUpscale(gSet.upscale, superres::available()); settingsSave("upscale"); }
+    else if ([c isEqual:@"upscale-"]) { gSet.upscale = prevUpscale(gSet.upscale, superres::available()); settingsSave("upscale"); }
     else if ([c isEqual:@"sharp"]) { gSet.sharpen = fminf(1, fmaxf(0, arg.floatValue)); settingsSave("sharpen"); }
     else if ([c isEqual:@"sharp+"]) { gSet.sharpen = fminf(1, roundf(gSet.sharpen * 10 + 1) / 10); settingsSave("sharpen"); }
     else if ([c isEqual:@"sharp-"]) { gSet.sharpen = fmaxf(0, roundf(gSet.sharpen * 10 - 1) / 10); settingsSave("sharpen"); }
@@ -2041,6 +2505,8 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     else if ([c isEqual:@"trim+"]) { gSet.audioTrim = gSet.audioTrim + 0.005; settingsSave("audioTrimMs"); }
     else if ([c isEqual:@"trim-"]) { gSet.audioTrim = gSet.audioTrim - 0.005; settingsSave("audioTrimMs"); }
     else if ([c isEqual:@"trim0"]) { gSet.audioTrim = 0; settingsSave("audioTrimMs"); }
+    else if ([c isEqual:@"audiofollow"]) { gSet.audioFollow = !gSet.audioFollow; settingsSave("audioFollow"); }
+    else if ([c isEqual:@"audiocushion"]) { gSet.audioCushion = MIN(4, MAX(0, arg.intValue)); settingsSave("audioCushion"); } // taken at the next second, as the trim
     else if ([c isEqual:@"audioout"]) { gSet.audioOut = arg.UTF8String ?: ""; settingsSave("audioOut"); audio::setOutput(gSet.audioOut); }
     else if (!gSet.audio && ([c isEqual:@"volume+"] || [c isEqual:@"volume-"] || [c isEqual:@"audiomute"])) { [self say:@"volume: play audio is off (A turns it on)"]; return; }
     else if ([c isEqual:@"volume+"] || [c isEqual:@"volume-"]) { // a step unmutes, like any player
@@ -2055,10 +2521,13 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     else if ([c isEqual:@"format"]) [self setPerSource:@"formats" value:arg];
     else if ([c isEqual:@"layout"]) [self setPerSource:@"layouts" value:arg ?: @""];
     else if ([c isEqual:@"debugreport"]) {
-        NSPasteboard *pb = NSPasteboard.generalPasteboard;
-        [pb clearContents];
-        [pb setString:ns([self debugReport]) forType:NSPasteboardTypeString];
-        [self say:@"debug report copied: paste it into your message"];
+        NSString *t = ns([self debugReport]);
+        if (!t.length) [self say:@"debug report: could not be made, the clipboard is left as it was"]; // never cleared for nothing
+        else {
+            NSPasteboard *pb = NSPasteboard.generalPasteboard;
+            [pb clearContents];
+            [self say:[pb setString:t forType:NSPasteboardTypeString] ? @"debug report copied: paste it into your message" : @"debug report: could not be copied, try again"];
+        }
     }
     else if ([c isEqual:@"ain"]) [self setPerSource:@"audioInputs" value:arg];
     else if ([c isEqual:@"restart"]) { // a deliberate restart also forgets the detected levels
@@ -2070,11 +2539,12 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     else if ([c isEqual:@"picker"]) [self showPicker];
     else if ([c isEqual:@"snapshot"]) [self saveSnapshot];
     else if ([c isEqual:@"actual"]) [self actualSize];
-    else if ([c isEqual:@"winsize"]) [self windowHeight:arg.intValue];
-    else if ([c isEqual:@"winsize+"]) [self windowHeight:0];
+    else if ([c isEqual:@"winsize"]) [self windowHeight:arg.intValue back:false];
+    else if ([c isEqual:@"winsize+"] || [c isEqual:@"winsize-"]) [self windowHeight:0 back:[c hasSuffix:@"-"]];
     else if ([c isEqual:@"keys"]) [self showKeys];
     else if ([c isEqual:@"updates"]) [self checkForUpdates:NO];
     else if ([c isEqual:@"keepres"]) { gSet.keepRes = !gSet.keepRes; settingsSave("keepRes"); [_view fit]; }
+    else if ([c isEqual:@"rtcapture"]) { gSet.rtCapture = !gSet.rtCapture; settingsSave("rtCapture"); }
     else if ([c isEqual:@"freeze"]) gSet.freeze = !gSet.freeze;
     else if ([c isEqual:@"compare"] || [c isEqual:@"compare+"] || [c isEqual:@"compare-"]) { gSet.compare = ([c isEqual:@"compare"] ? arg.intValue : gSet.compare + ([c hasSuffix:@"-"] ? 7 : 1)) & 7; settingsSave("compare"); _view.marking = NO; } // a drag is mapped by the view it started in
     else if ([c isEqual:@"power"]) { // off: the capture device is let go, nothing is drawn, generated or played. the window and the settings stay
@@ -2157,8 +2627,8 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
 static NSArray<NSString *> *presetKeys() {
     return @[@"passthrough", @"deband", @"upscale", @"sharpen", @"enhance", @"enhanceAt", @"enhanceReal", @"enhanceHold", @"superSample", @"denoise", @"frameGen", @"early",
              @"genSmall", @"genStill", @"genModel", @"hudLock", @"cutTest", @"repeatTol", @"ptsTime", @"vsync", @"netHalf", @"genDeadline", @"genLateNext", @"look", @"enhanceDown", @"srWithGen", @"srPad",
-             @"genShift", @"genDoubt", @"repeatRoll", @"grain", @"stabilise", @"rate", @"rateNum", @"rateBlend",
-             @"genSmallFast", @"genFallback", @"genSides", @"genOutline", @"genCutGuard", @"genSharp", @"rateSnap", @"rateCushion", @"rateEvenLate", @"rateEnhanceMade", @"genDetail", @"genTrust", @"rateCatchUp", @"rateYield"];
+             @"genShift", @"genDoubt", @"repeatRoll", @"grain", @"stabilise", @"rate", @"rateNum", @"rateBlend", @"genMulti",
+             @"genSmallFast", @"genFallback", @"genSides", @"genOutline", @"genHudErase", @"genCutGuard", @"genSharp", @"rateSnap", @"rateCushion", @"rateEvenLate", @"rateEnhanceMade", @"genDetail", @"genTrust", @"rateCatchUp", @"rateYield", @"ratePhase", @"genFit"];
 }
 // what those are set to right now, as the running state has them (a command line's -key value included)
 static NSDictionary *presetNow() {
@@ -2170,11 +2640,64 @@ static NSDictionary *presetNow() {
              @"netHalf": @((bool)gSet.netHalf), @"genDeadline": @(gSet.genDeadline.load()), @"genLateNext": @((bool)gSet.genLateNext), @"look": @(gSet.look.load()),
              @"enhanceDown": @(gSet.enhanceDown.load()), @"srWithGen": @((bool)gSet.srWithGen), @"srPad": @((bool)gSet.srPad),
              @"genShift": @((bool)gSet.genShift), @"genDoubt": @((bool)gSet.genDoubt), @"repeatRoll": @((bool)gSet.repeatRoll), @"grain": @(round(gSet.grain * 100) / 100),
-             @"stabilise": @((bool)gSet.stabilise), @"rate": @(gSet.rate.load()), @"rateNum": @(round(gSet.rateNum * 100) / 100), @"rateBlend": @((bool)gSet.rateBlend),
-             @"genSmallFast": @((bool)gSet.genSmallFast), @"genFallback": @((bool)gSet.genFallback), @"genSides": @((bool)gSet.genSides), @"genOutline": @((bool)gSet.genOutline),
+             @"stabilise": @((bool)gSet.stabilise), @"rate": @(gSet.rate.load()), @"rateNum": @(round(gSet.rateNum * 100) / 100), @"rateBlend": @((bool)gSet.rateBlend), @"genMulti": @((bool)gSet.genMulti),
+             @"genSmallFast": @((bool)gSet.genSmallFast), @"genFallback": @((bool)gSet.genFallback), @"genSides": @((bool)gSet.genSides), @"genOutline": @((bool)gSet.genOutline), @"genHudErase": @((bool)gSet.genHudErase),
              @"genCutGuard": @((bool)gSet.genCutGuard), @"genSharp": @((bool)gSet.genSharp), @"rateSnap": @(round(gSet.rateSnap * 1000) / 1000), @"rateCushion": @(gSet.rateCushion.load()),
              @"rateEvenLate": @((bool)gSet.rateEvenLate), @"rateEnhanceMade": @((bool)gSet.rateEnhanceMade), @"genDetail": @((bool)gSet.genDetail), @"genTrust": @((bool)gSet.genTrust),
-             @"rateCatchUp": @((bool)gSet.rateCatchUp), @"rateYield": @((bool)gSet.rateYield)};
+             @"rateCatchUp": @((bool)gSet.rateCatchUp), @"rateYield": @((bool)gSet.rateYield), @"ratePhase": @((bool)gSet.ratePhase), @"genFit": @((bool)gSet.genFit)};
+}
+// the plain base every preset starts from, the same keys as presetKeys and presetNow (--self-test checks)
+static NSDictionary *presetBase() {
+    return @{@"passthrough": @NO, @"deband": @YES, @"upscale": @1, @"sharpen": @0.6, @"enhance": @0, @"enhanceAt": @0, @"enhanceReal": @NO, @"enhanceHold": @NO,
+             @"superSample": @NO, @"denoise": @NO, @"frameGen": @YES, @"early": @NO, @"genSmall": @0, @"genStill": @0, @"genModel": @0, @"hudLock": @NO,
+             @"cutTest": @NO, @"repeatTol": @NO, @"ptsTime": @NO, @"vsync": @YES, @"netHalf": @NO, @"genDeadline": @0, @"genLateNext": @NO, @"look": @0, @"enhanceDown": @0, @"srWithGen": @YES, @"srPad": @YES,
+             @"genShift": @NO, @"genDoubt": @NO, @"repeatRoll": @NO, @"grain": @0, @"stabilise": @NO, @"rate": @0, @"rateNum": @0, @"rateBlend": @NO, @"genMulti": @NO,
+             @"genSmallFast": @NO, @"genFallback": @NO, @"genSides": @NO, @"genOutline": @NO, @"genHudErase": @NO, @"genCutGuard": @NO, @"genSharp": @NO,
+             @"rateSnap": @0.1, @"rateCushion": @0, @"rateEvenLate": @NO, @"rateEnhanceMade": @NO, @"genDetail": @NO, @"genTrust": @NO, @"rateCatchUp": @NO, @"rateYield": @NO, @"ratePhase": @NO, @"genFit": @YES};
+}
+// --self-test: the switches a set of preset values turns on that would sit idle by the settings alone (the screen, the
+// source and the gpu decide the rest, and only a run shows those). netScale: the chosen net's (enhance, or the preset's
+// nets) scale, 2 or 1 (same size out), 0 for none. each rule follows the place that decides it: validateMenuItem's
+// greying, yieldActs, multiWhy, renderer.mm's tick (genSmall), the enhance gate (renderer.mm, en = 0 while made frames
+// go up), netMadeTick and the supersample gate (renderer.mm: a net whose picture is wider than the source)
+static NSArray<NSString *> *presetGates(NSDictionary *v, int netScale) {
+    auto i = [&](NSString *k) { return [v[k] intValue]; };
+    auto b = [&](NSString *k) { return [v[k] boolValue]; };
+    NSMutableArray<NSString *> *o = [NSMutableArray new];
+    int rate = i(@"rate"), gm = i(@"genModel"), small = i(@"genSmall"), cushion = i(@"rateCushion");
+    bool gen = b(@"frameGen") && !b(@"passthrough"), rr = rate && gen, blend = rr && b(@"rateBlend");
+    bool net = netScale > 0 && !b(@"passthrough");
+    if (!gen) for (NSString *k in @[@"rate", @"genSmall", @"genDetail", @"genMulti", @"genModel", @"genStill", @"hudLock", @"cutTest", @"early", @"rateYield", @"rateEnhanceMade"])
+        if (i(k)) [o addObject:[k stringByAppendingString:@": frame generation is off"]];
+    if (!gen) return o;
+    if (b(@"rateEvenLate") && !(rr && cushion > 0 && rate >= 1 && rate <= 3)) [o addObject:@"rateEvenLate: needs ride out and every signal tick, every screen refresh or a fixed rate"];
+    if (b(@"rateCatchUp") && (!(rr && (rate == 2 || (rate == 3 && cushion))) || (b(@"rateEvenLate") && cushion))) [o addObject:@"rateCatchUp: needs every screen refresh or a fixed rate with ride out, not even out"];
+    if (b(@"rateYield") && !(rr ? rate == 4 || rate == 5 : !rate && b(@"early"))) [o addObject:@"rateYield: needs times, times following the gap, or no rate on the early schedule"];
+    if (b(@"ratePhase") && (!rr || rate == 2)) [o addObject:@"ratePhase: needs an output rate other than every screen refresh"];
+    if (b(@"rateBlend") && !rr) [o addObject:@"rateBlend: needs an output rate"];
+    if (b(@"rateEnhanceMade") && (!rr || !net)) [o addObject:@"rateEnhanceMade: needs an output rate and a net"];
+    if (net && rr && rate != 6 && !b(@"rateEnhanceMade")) [o addObject:@"enhance: not after frame generation with an output rate (enhance made frames too is off)"];
+    if (b(@"genMulti") && (!rr || blend || gm || small < 1 || small > 3)) [o addObject:@"genMulti: needs an output rate, apple's generator and generate at 1536x864 or smaller"];
+    if (small && (blend || !(gm == 0 || (gm == 4 && small == 1)))) [o addObject:@"genSmall: apple's generator only (the metalfx one at 1280x720)"];
+    if (b(@"genDetail") && (small != 1 || gm || blend)) [o addObject:@"genDetail: needs apple's generator at 1280x720"];
+    if (b(@"genDetail") && b(@"genMulti") && rr) [o addObject:@"genDetail: idle while every in-between makes quarters"];
+    if (b(@"genTrust") && !b(@"genDetail")) [o addObject:@"genTrust: needs genDetail"];
+    if (rr && (b(@"early") || i(@"genDeadline") || b(@"genLateNext"))) [o addObject:@"early / genDeadline / genLateNext: the output rate decides"];
+    if (!rr && i(@"genDeadline") && !b(@"early")) [o addObject:@"genDeadline: needs the early schedule"];
+    for (NSString *k in @[@"genShift", @"genDoubt", @"genSmallFast", @"genSides", @"genOutline", @"genHudErase", @"genSharp", @"genFallback", @"genCutGuard"])
+        if (b(k) && (gm != 3 || (([k isEqual:@"genFallback"] || [k isEqual:@"genCutGuard"]) && !rr))) [o addObject:[k stringByAppendingString:@": block matching only"]];
+    if ((b(@"enhanceReal") || b(@"enhanceHold") || b(@"netHalf")) && !net) [o addObject:@"enhanceReal / enhanceHold / netHalf: no net"];
+    if (b(@"superSample") && net && netScale == 2) [o addObject:@"superSample: idle with a 2x enhance net"];
+    if (b(@"stabilise") && rr) [o addObject:@"stabilise: steps aside while made frames go up"];
+    if (i(@"upscale") == 2 && (!b(@"srWithGen") || rr)) [o addObject:@"upscale apple super resolution: waits while frame generation is on, or while made frames go up"];
+    return o;
+}
+// a built-in's net: the first of its names that is installed, as its number (0: none of them)
+static int presetNet(NSArray<NSString *> *names) {
+    for (NSString *want in names)
+        for (int i = 1; i <= nets::count(); i++)
+            if ([[@(nets::name(i)).lowercaseString stringByReplacingOccurrencesOfString:@"-" withString:@" "] containsString:want]) return i;
+    return 0;
 }
 static void logPreset(const char *what, int n) {
     NSDictionary *v = presetNow();
@@ -2191,7 +2714,7 @@ static void logPreset(const char *what, int n) {
     [NSUserDefaults.standardUserDefaults setObject:v forKey:[NSString stringWithFormat:@"customPreset%d", n]];
     _preset = n;
     logPreset("saved", n);
-    [self say:[NSString stringWithFormat:@"saved the switches as they are now as preset %d. key %d brings them back", n % 10, n % 10]];
+    [self say:[NSString stringWithFormat:@"saved the switches as they are now as preset %d. key %d brings them back, shift + %d saves over it again", n % 10, n % 10, n % 10]];
 }
 
 - (void)applyPreset:(int)n {
@@ -2199,12 +2722,7 @@ static void logPreset(const char *what, int n) {
     const Preset &p = presets()[n - 1];
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSDictionary *own = [d dictionaryForKey:[NSString stringWithFormat:@"customPreset%d", n]]; // saved over this slot with shift + the number
-    NSMutableDictionary *v = [@{@"passthrough": @NO, @"deband": @YES, @"upscale": @1, @"sharpen": @0.6, @"enhance": @0, @"enhanceAt": @0, @"enhanceReal": @NO, @"enhanceHold": @NO,
-                               @"superSample": @NO, @"denoise": @NO, @"frameGen": @YES, @"early": @NO, @"genSmall": @0, @"genStill": @0, @"genModel": @0, @"hudLock": @NO,
-                               @"cutTest": @NO, @"repeatTol": @NO, @"ptsTime": @NO, @"vsync": @YES, @"netHalf": @NO, @"genDeadline": @0, @"genLateNext": @NO, @"look": @0, @"enhanceDown": @0, @"srWithGen": @YES, @"srPad": @YES,
-                               @"genShift": @NO, @"genDoubt": @NO, @"repeatRoll": @NO, @"grain": @0, @"stabilise": @NO, @"rate": @0, @"rateNum": @0, @"rateBlend": @NO,
-                               @"genSmallFast": @NO, @"genFallback": @NO, @"genSides": @NO, @"genOutline": @NO, @"genCutGuard": @NO, @"genSharp": @NO,
-                               @"rateSnap": @0.1, @"rateCushion": @0, @"rateEvenLate": @NO, @"rateEnhanceMade": @NO, @"genDetail": @NO, @"genTrust": @NO, @"rateCatchUp": @NO, @"rateYield": @NO} mutableCopy]; // built-ins: no output rate. your own keep theirs (saved before these keys: the defaults, what they were then)
+    NSMutableDictionary *v = [presetBase() mutableCopy]; // built-ins: the base (no output rate) and their own set. your own keep theirs (saved before these keys: the defaults, what they were then)
     [v addEntriesFromDictionary:own ?: p.set];
     NSString *netNote = @"";
     if (NSString *name = v[@"enhanceName"]) { // your own: the net by its name
@@ -2215,12 +2733,7 @@ static void logPreset(const char *what, int n) {
         if (!found) netNote = [NSString stringWithFormat:@" (its enhance net, %@, is not installed: enhance is off)", name.lowercaseString];
     }
     if (p.nets && !own) { // the first of its nets that is there
-        int found = 0;
-        for (NSString *want in p.nets) {
-            for (int i = 1; i <= nets::count() && !found; i++)
-                if ([[@(nets::name(i)).lowercaseString stringByReplacingOccurrencesOfString:@"-" withString:@" "] containsString:want]) found = i;
-            if (found) break;
-        }
+        int found = presetNet(p.nets);
         v[@"enhance"] = @(found);
         netNote = found ? [NSString stringWithFormat:@" (enhance: %@)", @(nets::name(found)).lowercaseString] : @" (no enhance net found)";
     }
@@ -2229,6 +2742,7 @@ static void logPreset(const char *what, int n) {
     saveNetName();
     renderer::layer().displaySyncEnabled = gSet.vsync;
     if (gSet.genModel == 3) blocks::retry();
+    if (gSet.genModel == 4) { mfxgen::retry(); if (!framegen::model()) netNote = [netNote stringByAppendingFormat:@" (%s, apple's stays in use)", *framegen::modelNote() ? framegen::modelNote() : "metalfx generator not in use"]; }
     if (gSet.genModel == 1 || gSet.genModel == 2) { // as choosing it in the menu: look at its files again, and say so when they are not there
         flyhigh::retry();
         if (!framegen::model()) netNote = [netNote stringByAppendingFormat:@" (second generator: %s, apple's stays in use)", !flyhigh::complete() ? "not installed, return downloads it, 1.6 mb" : *framegen::modelNote() ? framegen::modelNote() : "not in use"];
@@ -2242,7 +2756,7 @@ static void logPreset(const char *what, int n) {
     for (NSString *k in presetKeys()) if (fabs([now[k] doubleValue] - [v[k] doubleValue]) > 0.006) [kept addObject:k];
     if (kept.count) logLine("preset %d: not taken, set on the command line for this run: %s", n % 10, [kept componentsJoinedByString:@" "].UTF8String);
     [self say:own ? [NSString stringWithFormat:@"preset %d, your own — the switches as you saved them with shift + %d%@", n % 10, n % 10, netNote]
-                  : [NSString stringWithFormat:@"preset %d, %s — %s%@", n % 10, p.name, p.what, netNote]];
+                  : [NSString stringWithFormat:@"preset %d, %s — %s%@. shift + %d saves the switches as they are then on this key", n % 10, p.name, p.what, netNote, n % 10]];
 }
 
 // the volume keys: the level as a bar for 1.5 s, also with the overlay off, then gone. the same hint line as other
@@ -2259,7 +2773,7 @@ static void logPreset(const char *what, int n) {
         [self updateOverlay:self->_last gen:self->_lastGen sr:self->_lastSr];
     });
 }
-// shift + t: bring back detail on or off. on also picks 1280x720, so the key always shows something on a 1080p
+// option + t: bring back detail on or off. on also picks 1280x720, so the key always shows something on a 1080p
 // source. off leaves the size alone and always works
 - (NSString *)detailKey {
     if (!gSet.genDetail) {
@@ -2285,7 +2799,21 @@ static void logPreset(const char *what, int n) {
     return @"chosen one not connected, the default plays";
 }
 
-// after a command: one line for about 3 seconds saying what is set now and what that does, also while the overlay
+// why a greyed switch cannot act now, for the hint line after its key (a key works while its menu item is greyed)
+static NSString *greyWhy(NSString *b) {
+    if (gSet.passthrough) return @"does nothing while plain passthrough is on";
+    if ([b isEqual:@"refresh"]) return @"every screen refresh keeps the screen's rate";
+    bool sched = [b isEqual:@"schedule"] || [b isEqual:@"gendeadline"] || [b isEqual:@"genlatenext"];
+    if ((sched || [b hasPrefix:@"rate"] || [b isEqual:@"genmulti"]) && !gSet.frameGen) return @"needs frame generation on";
+    if (sched && rateRuns()) return @"the output rate decides";
+    if ([b isEqual:@"gendeadline"]) return @"early schedule only";
+    if ([b isEqual:@"enhancereal"] || [b isEqual:@"enhancehold"]) return @"needs an enhance net, N";
+    if ([b isEqual:@"srpad"] || [b isEqual:@"srgen"]) return @"apple super resolution only";
+    if ([b isEqual:@"rate"] && !renderer::rateSourceOk()) return @"the source's picture format is not one it takes";
+    if ([b isEqual:@"rateevenlate"] && rateRuns()) return gSet.rateCushion ? @"needs every signal tick, every screen refresh or a fixed rate" : @"needs ride out dropped frames";
+    return @"cannot run here";
+}
+// after a command: one line for about 6 seconds saying what is set now and what that does, also while the overlay
 // itself is hidden (the line then stands alone and goes away again). commands that open a window say nothing
 - (void)hint:(NSString *)c {
     static NSString *const kStill[] = {@"exact match only", @"soft", @"by motion against contrast", @"by motion against contrast, allows for dither", @"not kept (test)"};
@@ -2296,11 +2824,13 @@ static void logPreset(const char *what, int n) {
     if ([c isEqual:@"volume+"] || [c isEqual:@"volume-"] || [c isEqual:@"audiomute"]) { [self showVolume]; return; }
     NSString *b = [c stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"+-"]], *state = nil, *key = c;
     auto valued = [&](int v, NSString *name) { key = [NSString stringWithFormat:@"%@:%d", b, v]; state = name; };
+    if ([c isEqual:@"overlay-"]) key = b; // shift + h: the same line as h
     if ([b isEqual:@"genstill"]) valued(gSet.genStill, kStill[gSet.genStill % 5]);
     else if ([b isEqual:@"genmodel"]) {
-        static NSString *const kGen[] = {@"apple's", @"second generator, 480 lines", @"second generator, 720 lines", @"block matching"};
+        static NSString *const kGen[] = {@"apple's", @"second generator, 480 lines", @"second generator, 720 lines", @"block matching", @"metalfx with motion vectors"};
         const char *note = framegen::modelNote();
-        valued(gSet.genModel, *note ? [NSString stringWithFormat:@"%@ (%s%s, apple's stays in use)", kGen[gSet.genModel % 4], flyhigh::complete() ? note : "not installed", flyhigh::complete() ? "" : ", return downloads it, 1.6 mb"] : kGen[gSet.genModel % 4]);
+        bool files = gSet.genModel >= 3 || flyhigh::complete(); // block matching and metalfx need no files: their own note
+        valued(gSet.genModel, *note ? [NSString stringWithFormat:@"%@ (%s%s, apple's stays in use)", kGen[gSet.genModel % 5], files ? note : "not installed", files ? "" : ", return downloads it, 1.6 mb"] : kGen[gSet.genModel % 5]);
     }
     else if ([b isEqual:@"rate"]) { // the tip of the one picked, by its menu key
         int r = gSet.rate;
@@ -2310,6 +2840,7 @@ static void logPreset(const char *what, int n) {
     }
     else if ([b isEqual:@"ratesnap"]) { key = [NSString stringWithFormat:@"ratesnap:%g", snapKey(gSet.rateSnap)]; state = snapName(gSet.rateSnap); }
     else if ([b isEqual:@"ratecushion"]) { key = [NSString stringWithFormat:@"ratecushion:%d", gSet.rateCushion.load()]; state = cushionName(); }
+    else if ([b isEqual:@"audiocushion"]) { key = [NSString stringWithFormat:@"audiocushion:%d", gSet.audioCushion.load()]; state = soundCushionName(); }
     else if ([b isEqual:@"gensmall"]) { int n = gSet.genSmall; valued(n, n ? [NSString stringWithFormat:@"%d×%d", kGenSmallW[n], kGenSmallH[n]] : @"full size"); }
     else if ([b isEqual:@"gendeadline"]) valued(gSet.genDeadline, gSet.genDeadline ? @"by the usual" : @"by the slowest");
     else if ([b isEqual:@"levels"]) valued(gSet.levels, kLevels[gSet.levels % 3]);
@@ -2334,6 +2865,8 @@ static void logPreset(const char *what, int n) {
     else if ([b isEqual:@"grain"]) { float g = gSet.grain; state = g <= 0 ? @"off" : g < 0.375f ? @"light" : g < 0.625f ? @"medium" : g < 0.875f ? @"strong" : @"full"; }
     else if ([b isEqual:@"sharp"]) state = gSet.sharpen > 0 ? [NSString stringWithFormat:@"%.1f", gSet.sharpen.load()] : @"off";
     else if ([b isEqual:@"audioout"]) state = [self outputText];
+    else if ([b isEqual:@"rateevenlate"] && gSet.rateEvenLate && renderer::rateInfo().on && renderer::rateInfo().even && evenMiddle()) state = [@"on, " stringByAppendingString:evenMiddle()];
+    else if ([b isEqual:@"audiofollow"] && gSet.audioFollow && renderer::rateInfo().on && renderer::rateInfo().even) state = @"on, halfway each second while even out runs";
     else if ([b hasPrefix:@"trim"]) state = fabs(gSet.audioTrim) > 0.0005 ? [NSString stringWithFormat:@"%+.0f ms", gSet.audioTrim * 1000] : @"no nudge";
     else if ([b isEqual:@"winsize"]) state = (_win.styleMask & NSWindowStyleMaskFullScreen) ? [NSString stringWithFormat:@"%.0fp%@", gSet.keepRes ? gWindowed.height : renderer::layer().drawableSize.height, gSet.keepRes ? @", stretched to the screen" : @", the screen's own"]
                                                                     : [NSString stringWithFormat:@"%.0fp", _win.contentView.bounds.size.height * (_win.backingScaleFactor ?: 1)];
@@ -2353,9 +2886,7 @@ static void logPreset(const char *what, int n) {
     mi.representedObject = key;
     bool can = [self validateMenuItem:mi];
     if (!state && ![b isEqual:@"fullscreen"]) state = mi.state == NSControlStateValueOn ? @"on" : @"off";
-    if (!can && ![b isEqual:@"trim0"] && ![b isEqual:@"hudclear"])
-        state = [state stringByAppendingString:gSet.passthrough ? @" (does nothing while plain passthrough is on)" : [b isEqual:@"refresh"] ? @" (every screen refresh keeps the screen's rate)"
-                                             : ([b isEqual:@"rate"] || [b isEqual:@"rateblend"]) && !gSet.frameGen ? @" (needs frame generation on)" : @" (cannot run here)"];
+    if (!can && ![b isEqual:@"trim0"] && ![b isEqual:@"hudclear"]) state = [state stringByAppendingFormat:@" (%@)", greyWhy(b)];
     else if (renderer::rateInfo().on && ([b isEqual:@"schedule"] || [b isEqual:@"gendeadline"] || [b isEqual:@"genlatenext"] || ([b isEqual:@"ptstime"] && renderer::rateClock()))) state = [state ?: @"" stringByAppendingString:@" (the output rate decides)"];
     const Tip *t = tipFor(key), *named = tipRow(b) ?: tipRow(c) ?: t;
     if (!t || !named || !named->name) return;
@@ -2475,18 +3006,15 @@ static void logPreset(const char *what, int n) {
 }
 
 // picture height in pixels for the window, width from the source's shape. 0 = the next size up that fits the screen,
-// back to the smallest after the biggest
-- (void)windowHeight:(int)px {
+// back to the smallest after the biggest (back: the next one down, stepWindowed / stepFull)
+- (void)windowHeight:(int)px back:(bool)back {
     static const int sizes[] = {720, 900, 1080, 1440, 2160};
     int w, h, fw, fh, up;
     renderer::lastSize(w, h, fw, fh, up);
     double aspect = w && h ? (double)w / h : 16.0 / 9, s = _win.backingScaleFactor ?: 1;
     if (_win.styleMask & NSWindowStyleMaskFullScreen) { // no window to resize: step the size the picture is made at, the screen stretches it
         double top = _view.bounds.size.height * s, cur = gSet.keepRes ? gWindowed.height : top;
-        int next = 0;
-        if (px > 0) next = px < top - 1 ? px : 0;
-        else for (int z : sizes) if (z > cur + 1 && z < top - 1) { next = z; break; }
-        if (!next && px <= 0 && !gSet.keepRes) next = sizes[0]; // from the screen's own size around to the smallest
+        int next = px > 0 ? (px < top - 1 ? px : 0) : stepFull(sizes, 5, cur, top, gSet.keepRes, back);
         gSet.keepRes = next > 0;
         settingsSave("keepRes");
         if (next) gWindowed = CGSizeMake(round(next * aspect), next);
@@ -2495,11 +3023,7 @@ static void logPreset(const char *what, int n) {
     }
     NSSize room = [_win contentRectForFrameRect:_win.screen.visibleFrame].size;
     auto fits = [&](int p) { return p / s <= room.height && p * aspect / s <= room.width; };
-    if (px <= 0) {
-        double cur = _win.contentView.bounds.size.height * s;
-        px = sizes[0];
-        for (int z : sizes) if (z > cur + 1 && fits(z)) { px = z; break; }
-    }
+    if (px <= 0) px = stepWindowed(sizes, 5, _win.contentView.bounds.size.height * s, back, fits);
     [_win setContentSize:NSMakeSize(round(px * aspect) / s, px / s)];
     NSRect f = _win.frame, v = _win.screen.visibleFrame; // keep it on the screen
     f.origin.x = fmax(v.origin.x, fmin(f.origin.x, NSMaxX(v) - f.size.width));
@@ -2518,29 +3042,30 @@ static void logPreset(const char *what, int n) {
 - (void)showKeys {
     NSAlert *a = [NSAlert new];
     a.messageText = @"Single-key shortcuts";
-    a.informativeText = @"These work while the picture has keyboard focus.\n\n"
-                         "F  full screen        H  status overlay\n"
+    a.informativeText = @"These work while the picture has keyboard focus. Shift + a key that steps through choices (W H R C M N S T I .) steps one back.\n\n"
+                         "F  full screen        H  status overlay: compact, with the switches, off\n"
                          "G  frame generation   E  frame schedule\n"
                          "Z  plain passthrough  R  levels\n"
                          "B  dither removal     M  upscaling\n"
                          "N  enhance            D  noise filter\n"
                          "S  still areas in generated frames\n"
                          "Q  mark a hud area: drag a rectangle that always shows the real frame\n"
-                         "T  generate at: full size, 864, 768, 720 lines\n"
-                         "shift + T  bring back detail from the real frames on, off (on also sets 720 lines)\n"
-                         "I  frame generator: apple's, second at 480 lines, second at 720 lines, block matching\n"
+                         "T  generate at: full size, 864, 768, 720 lines   shift + T: the other way\n"
+                         "option + T  bring back detail from the real frames on, off (on also sets 720 lines)\n"
+                         "I  frame generator: apple's, second at 480 lines, second at 720 lines, block matching, metalfx\n"
                          "return  download the second generator, while it is chosen and missing\n"
                          "O  enhance on real frames only   Y  steady enhance   U  supersample\n"
                          "space  freeze the picture\n"
                          "tab  record what is on screen: start, stop. the file goes to movies/meyra\n"
                          "shift + tab  keep the last 30 s instead: tab then saves them\n"
-                         "/  compare: original against final (cut, side by side), every stage, off   shift: back\n"
+                         "/  compare: original against final (cut, side by side), every stage, off   shift + /: back\n"
                          ".  look: off, mild, middle, strong\n"
                          "L  hud lock   K  better cut test   P  tolerant repeats   J  capture clock\n"
                          "[ ]  sharpening       A  audio on/off\n"
                          "C  colour             V  vsync\n"
                          "W  window size        X  full screen keeps the window's resolution\n"
-                         "1 … 9, 0  presets     shift + number  save the switches as they are over that preset\n"
+                         "1 … 9, 0  presets\n"
+                         "shift + 1 … 9, 0  save the switches as they are over that preset (the number row)\n"
                          ";  '  audio earlier / later\n"
                          "↑ ↓  volume (also the number pad's + −)   \\  mute\n"
                          "Esc  leave full screen";
@@ -2553,6 +3078,12 @@ static NSMenuItem *item(NSString *title, NSString *cmd, NSString *key, NSEventMo
     i.keyEquivalentModifierMask = mods;
     i.representedObject = cmd;
     return i;
+}
+
+// an item whose key is a single key of the picture's (kMenuKeys)
+static NSMenuItem *keyItem(NSString *title, NSString *cmd) {
+    for (auto &m : kMenuKeys) if ([cmd isEqual:@(m.cmd)]) return item(title, cmd, @(m.key), m.mods);
+    return item(title, cmd, nil);
 }
 
 static NSMenu *submenu(NSMenu *parent, NSString *title) {
@@ -2568,11 +3099,12 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [app addItemWithTitle:@"About Meyra" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
     [app addItem:item(@"Turn Meyra Off", @"power", nil)];
     [app addItem:NSMenuItem.separatorItem];
-    [app addItem:item(@"VSync", @"vsync", @"v", 0)];
+    [app addItem:keyItem(@"VSync", @"vsync")];
     [app addItem:item(@"Take the Screen Buffer Late", @"latedrawable", nil)];
     [app addItem:item(@"Two Screen Buffers Instead of Three", @"drawables", nil)];
     [app addItem:item(@"Game Mode in Full Screen", @"gamemode", nil)];
     [app addItem:item(@"Keep the GPU Awake (uses more power)", @"gpuawake", nil)];
+    [app addItem:item(@"Log Where Frames Wait", @"presentstats", nil)];
     [app addItem:NSMenuItem.separatorItem];
     [app addItem:item(@"Check for Updates…", @"updates", nil)];
     [app addItem:item(@"Check for Updates at Launch", @"updatesAtLaunch", nil)];
@@ -2600,8 +3132,8 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [lv addItem:item(@"Video Range (16–235)", @"levels:1", nil)];
     [lv addItem:item(@"Full Range (0–255)", @"levels:2", nil)];
     NSMenu *co = submenu(pic, @"Colour");
-    [co addItem:item(@"BT.709 (Exact)", @"colour:0", nil)];
-    [co addItem:item(@"sRGB (More Contrast)", @"colour:1", nil)];
+    [co addItem:item(@"BT.709 (The Video Standard)", @"colour:0", nil)];
+    [co addItem:item(@"sRGB (The Computer Standard)", @"colour:1", nil)];
     [co addItem:item(@"The Screen's Own (Most Saturated)", @"colour:2", nil)];
     [pic addItem:item(@"Noise Filter", @"denoise", nil)];
     [pic addItem:item(@"Stabilise", @"stabilise", nil)];
@@ -2691,6 +3223,7 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [orr addItem:item(@"Source Rate (real frames only)", @"rate:6", nil)]; // not match display refresh's source rate
     [orr addItem:NSMenuItem.separatorItem];
     [orr addItem:item(@"Blend In-Betweens Instead of Generating", @"rateblend", nil)];
+    [orr addItem:item(@"Apple's Generator Makes Every In-Between Frame", @"genmulti", nil)];
     NSMenu *real = submenu(orr, @"Real Frames");
     [real addItem:item(@"Fewest (evenest motion)", @"ratesnap:0.05", nil)];
     [real addItem:item(@"Some", @"ratesnap:0.1", nil)];
@@ -2704,12 +3237,14 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [orr addItem:item(@"Even Out the Game's Late Frames", @"rateevenlate", nil)];
     [orr addItem:item(@"Catch Up After a Hiccup", @"ratecatchup", nil)];
     [orr addItem:item(@"Made Frames Give Way", @"rateyield", nil)];
+    [orr addItem:item(@"Line Up With the Screen's Refresh", @"ratephase", nil)];
     [orr addItem:item(@"Enhance the Made Frames Too", @"rateenhancemade", nil)];
     NSMenu *gm = submenu(mo, @"Frame Generator");
     [gm addItem:item(@"Apple's Interpolator", @"genmodel:0", nil)];
     [gm addItem:item(@"Second Generator, 480 Lines", @"genmodel:1", nil)];
     [gm addItem:item(@"Second Generator, 720 Lines", @"genmodel:2", nil)];
     [gm addItem:item(@"Block Matching (No Files)", @"genmodel:3", nil)];
+    [gm addItem:item(@"MetalFX With Motion Vectors", @"genmodel:4", nil)];
     [gm addItem:NSMenuItem.separatorItem];
     [gm addItem:item(@"Find the Whole Picture's Shift First", @"genshift", nil)];
     [gm addItem:item(@"Take One Side Where the Frames Disagree", @"gendoubt", nil)];
@@ -2717,6 +3252,7 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [gm addItem:item(@"Go Soft Where the Match Is Bad", @"genfallback", nil)];
     [gm addItem:item(@"Take One Side, Steady", @"gensides", nil)];
     [gm addItem:item(@"Keep the Followed Character Whole", @"genoutline", nil)];
+    [gm addItem:item(@"Keep Still Things Out of the Search", @"genhuderase", nil)];
     [gm addItem:item(@"Show a Real Frame Across a Cut", @"gencutguard", nil)];
     [gm addItem:item(@"Made Frames as Sharp as Real Ones", @"gensharp", nil)];
     NSMenu *ga = submenu(mo, @"Generate At");
@@ -2725,7 +3261,9 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [ga addItem:item(@"1344×768 (faster, softer)", @"gensmall:2", nil)];
     [ga addItem:item(@"1280×720 (fastest, softest)", @"gensmall:1", nil)];
     [ga addItem:NSMenuItem.separatorItem];
-    [ga addItem:item(@"Bring Back Detail From the Real Frames", @"gendetail", @"T", NSEventModifierFlagShift)];
+    [ga addItem:item(@"Fit Larger Sources", @"genfit", nil)];
+    [ga addItem:NSMenuItem.separatorItem];
+    [ga addItem:keyItem(@"Bring Back Detail From the Real Frames", @"gendetail")];
     [ga addItem:item(@"Trust Only Vectors That Come Back", @"gentrust", nil)];
     NSMenu *gd = submenu(mo, @"Generated Frame Deadline");
     [gd addItem:item(@"By the Slowest", @"gendeadline:0", nil)];
@@ -2737,7 +3275,7 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [gs addItem:item(@"By Motion Against Contrast", @"genstill:2", nil)];
     [gs addItem:item(@"By Motion Against Contrast, Allows for Dither", @"genstill:3", nil)];
     [mo addItem:item(@"Lock the HUD in Generated Frames", @"hudlock", nil)];
-    [mo addItem:item(@"Mark HUD Area", @"hudmark", @"q", 0)];
+    [mo addItem:keyItem(@"Mark HUD Area", @"hudmark")];
     [mo addItem:item(@"Clear HUD Areas", @"hudclear", nil)];
     [mo addItem:item(@"Show HUD Areas", @"hudshow", nil)];
     [mo addItem:item(@"Better Scene Cut Test", @"cuttest", nil)];
@@ -2764,6 +3302,13 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [au addItem:item(@"Earlier by 5 ms", @"trim-", @";")];
     [au addItem:item(@"Later by 5 ms", @"trim+", @"'")];
     [au addItem:item(@"Reset Delay", @"trim0", nil)];
+    [au addItem:item(@"Follow the Picture's Delay", @"audiofollow", nil)];
+    NSMenu *stall = submenu(au, @"Ride Out Sound Stalls"); // the ms in the tooltips and the overlay
+    [stall addItem:item(@"Off", @"audiocushion:0", nil)];
+    [stall addItem:item(@"Small", @"audiocushion:1", nil)];
+    [stall addItem:item(@"Medium", @"audiocushion:2", nil)];
+    [stall addItem:item(@"Large", @"audiocushion:3", nil)];
+    [stall addItem:item(@"Automatic", @"audiocushion:4", nil)];
 
     // no view menu: the app has one window and no tabs, so its few items live under window
     NSMenu *pm = submenu(bar, @"Presets");
@@ -2777,7 +3322,7 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     NSMenu *ps = submenu(pm, @"Save Current Switches As");
     for (size_t i = 0; i < presets().size(); i++) {
         NSMenuItem *mi = item([NSString stringWithFormat:@"Preset %zu", (i + 1) % 10], [NSString stringWithFormat:@"presetsave:%zu", i + 1], nil);
-        mi.toolTip = [NSString stringWithFormat:@"keeps the switches a preset sets, as they are now, under key %zu (also: shift + %zu). levels, colour, audio, the side bars, match display refresh, gpu awake and the hud areas are not part of it", (i + 1) % 10, (i + 1) % 10];
+        mi.toolTip = [NSString stringWithFormat:@"keeps the switches a preset sets, as they are now, under key %zu (also: shift + %zu). levels, colour, audio, the side bars, match display refresh, gpu awake, the hud areas, keep capture on time, log where frames wait and the overlay are not part of it", (i + 1) % 10, (i + 1) % 10];
         [ps addItem:mi];
     }
     for (size_t i = 0; i < presets().size(); i++) { // only the saved ones show, see validateMenuItem
@@ -2812,7 +3357,8 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [wm addItem:item(@"Actual Size", @"actual", @"0")];
     [wm addItem:item(@"Full Screen Keeps the Window's Resolution", @"keepres", nil)];
     NSMenu *ws = submenu(wm, @"Window Size");
-    [ws addItem:item(@"Next Size", @"winsize+", @"w", 0)];
+    [ws addItem:keyItem(@"Next Size", @"winsize+")];
+    [ws addItem:keyItem(@"Previous Size", @"winsize-")];
     for (int z : {720, 900, 1080, 1440, 2160}) [ws addItem:item([NSString stringWithFormat:@"%dp", z], [NSString stringWithFormat:@"winsize:%d", z], nil)];
     [wm addItem:item(@"Show Status Overlay", @"overlay:menu", @"i")];
     NSMenu *cv = submenu(wm, @"Compare");
@@ -2936,6 +3482,7 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [m addItem:item(@"Choose Source…", @"picker", @"o", NSEventModifierFlagCommand | NSEventModifierFlagShift)];
     [m addItem:item(@"Open Replay Folder…", @"replay", @"o")];
     [m addItem:item(@"Restart Source", @"restart", @"r")];
+    [m addItem:item(@"Keep Capture on Time Under Load", @"rtcapture", nil)];
     [m addItem:NSMenuItem.separatorItem];
     [m addItem:item(@"Save Snapshot", @"snapshot", @"s")];
     for (auto &h : hints) { // a vendor driver whose software is not installed
@@ -2963,8 +3510,8 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     else if ([c isEqual:@"colour"]) on = gSet.colour == arg.intValue;
     else if ([c isEqual:@"deband"]) { on = gSet.deband; enabled = !pass; }
     else if ([c isEqual:@"denoise"]) { on = gSet.denoise; enabled = !pass && noise::available(); }
-    else if ([c isEqual:@"srpad"]) { on = gSet.srPad; enabled = !pass && superres::available(); }
-    else if ([c isEqual:@"srgen"]) { on = gSet.srWithGen; enabled = !pass && superres::available(); }
+    else if ([c isEqual:@"srpad"]) { on = gSet.srPad; enabled = !pass && superres::available() && gSet.upscale == 2; } // read by the apple sr scaler only
+    else if ([c isEqual:@"srgen"]) { on = gSet.srWithGen; enabled = !pass && superres::available() && gSet.upscale == 2; }
     else if ([c isEqual:@"upscale"]) {
         on = gSet.upscale == arg.intValue;
         enabled = !pass && (arg.intValue != 2 || superres::available());
@@ -2987,8 +3534,9 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     else if ([c isEqual:@"sharp+"] || [c isEqual:@"sharp-"]) enabled = !pass;
     else if ([c isEqual:@"passthrough"]) on = pass;
     else if ([c isEqual:@"framegen"]) { on = gSet.frameGen; enabled = framegen::available() && !pass; }
-    else if ([c isEqual:@"schedule"]) on = gSet.early == (arg.intValue != 0);
-    else if ([c isEqual:@"gensmall"]) { on = arg ? gSet.genSmall == arg.intValue : gSet.genSmall != 0; enabled = framegen::available() && !pass && !framegen::model(); } // apple's sizes, the second generator has its own
+    else if ([c isEqual:@"schedule"]) { on = gSet.early == (arg.intValue != 0); enabled = framegen::available() && !pass && gSet.frameGen && !rateRuns(); } // only the pair schedules read it
+    else if ([c isEqual:@"gensmall"]) { on = arg ? gSet.genSmall == arg.intValue : gSet.genSmall != 0; enabled = framegen::available() && !pass && (!framegen::model() || (framegen::model() == 4 && (!arg || arg.intValue < 2))); } // apple's sizes, the second generator has its own. metalfx: full and 1280x720
+    else if ([c isEqual:@"genfit"]) { on = gSet.genFit; enabled = framegen::available() && !pass && !framegen::model(); } // apple's only
     else if ([c isEqual:@"gendetail"] || [c isEqual:@"gentrust"]) { // 1280x720 only, the one size measured, of a 1080p source
         int w, h, fw, fh, up;
         renderer::lastSize(w, h, fw, fh, up);
@@ -2996,12 +3544,19 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
         on = trust ? gSet.genTrust : gSet.genDetail;
         enabled = framegen::available() && !pass && !framegen::model() && gSet.genSmall == 1 && detail::usable() && src && (!trust || gSet.genDetail);
     }
-    else if ([c isEqual:@"gendeadline"]) { on = gSet.genDeadline == arg.intValue; enabled = framegen::available() && !pass; }
-    else if ([c isEqual:@"genlatenext"]) { on = gSet.genLateNext; enabled = framegen::available() && !pass; }
+    else if ([c isEqual:@"gendeadline"]) { on = gSet.genDeadline == arg.intValue; enabled = framegen::available() && !pass && gSet.frameGen && !rateRuns() && (gSet.early || renderer::deepNow()); } // the budget of the early and in-turns paths
+    else if ([c isEqual:@"genlatenext"]) { on = gSet.genLateNext; enabled = framegen::available() && !pass && gSet.frameGen && !rateRuns(); } // the pair schedules' (no room on this screen: the overlay says idle)
     else if ([c isEqual:@"nethalf"]) { on = gSet.netHalf; enabled = !pass && nets::halfApplies(gSet.enhance); }
     else if ([c isEqual:@"gpuawake"]) on = gSet.gpuAwake;
+    else if ([c isEqual:@"presentstats"]) on = waits::on();
+    else if ([c isEqual:@"rtcapture"]) {
+        on = gSet.rtCapture;
+        bool dl = _sourceId.rfind("decklink:", 0) == 0; // the sdk's thread only: avfoundation's queue cannot be held (rtcap.h)
+        enabled = dl || gSet.rtCapture; // on and nothing for it to act on (another entry, a build without the sdk): it can still be turned off
+        mi.title = dl ? @"Keep Capture on Time Under Load" : @"Keep Capture on Time Under Load (Blackmagic Driver Only)";
+    }
     else if ([c isEqual:@"genmodel"]) {
-        on = gSet.genModel == arg.intValue; enabled = framegen::available() && !pass;
+        on = gSet.genModel == arg.intValue; enabled = framegen::available() && !pass && (arg.intValue != 4 || mfxgen::available());
         static NSString *const kTitle[] = {@"Apple's Interpolator", @"Second Generator, 480 Lines", @"Second Generator, 720 Lines"};
         if (arg.intValue > 0 && arg.intValue < 3 && mi.title.length) mi.title = !flyhigh::complete() ? [kTitle[arg.intValue] stringByAppendingString:@" (Download…)"] : *flyhigh::note() ? [NSString stringWithFormat:@"%@ (%s)", kTitle[arg.intValue], flyhigh::note()] : kTitle[arg.intValue];
     }
@@ -3010,14 +3565,20 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
         int r = v.firstObject.intValue;
         double n = r == 3 ? (gSet.rateNum > 0 ? gSet.rateNum.load() : 60) : fmin(8, fmax(2, round(gSet.rateNum)));
         on = gSet.rate == r && (v.count < 2 || fabs(n - v[1].doubleValue) < 0.01);
-        enabled = !r || (framegen::available() && !pass && gSet.frameGen); // off: always, a way out. the others need frame generation on (rateRuns)
+        enabled = !r || (framegen::available() && !pass && gSet.frameGen && renderer::rateSourceOk()); // off: always, a way out. the others as rateRuns
     }
     else if ([c isEqual:@"rateblend"]) { on = gSet.rateBlend; enabled = rateRuns(); }
+    else if ([c isEqual:@"genmulti"]) { // greyed where it cannot act at all; on and idle (full size, refused): says why
+        on = gSet.genMulti; enabled = rateRuns() && !gSet.rateBlend && !framegen::model();
+        NSString *why = on && enabled && multiWhy().length ? [NSString stringWithFormat:@" (%@)", multiWhy()] : @"";
+        mi.title = [@"Apple's Generator Makes Every In-Between Frame" stringByAppendingString:why];
+    }
     else if ([c isEqual:@"ratesnap"]) { on = snapKey(gSet.rateSnap) == arg.floatValue; enabled = rateRuns(); }
     else if ([c isEqual:@"ratecushion"]) { on = gSet.rateCushion == arg.intValue; enabled = rateRuns(); }
-    else if ([c isEqual:@"rateevenlate"]) { on = gSet.rateEvenLate; enabled = rateRuns(); }
+    else if ([c isEqual:@"rateevenlate"]) { on = gSet.rateEvenLate; enabled = rateRuns() && gSet.rateCushion > 0 && gSet.rate >= 1 && gSet.rate <= 3; } // acts only there (renderer.mm rateTick: p.level)
     else if ([c isEqual:@"ratecatchup"]) { on = gSet.rateCatchUp; enabled = rateRuns() && (gSet.rate == 2 || (gSet.rate == 3 && gSet.rateCushion)) && !(gSet.rateEvenLate && gSet.rateCushion); }
     else if ([c isEqual:@"rateyield"]) { on = gSet.rateYield; enabled = yieldActs(); }
+    else if ([c isEqual:@"ratephase"]) { on = gSet.ratePhase; enabled = rateRuns() && gSet.rate != 2 && !display::variable() && !display::mayVary(); } // the other idle states: the overlay says why
     else if ([c isEqual:@"rateenhancemade"]) { on = gSet.rateEnhanceMade; enabled = rateRuns(); }
     else if ([c isEqual:@"genshift"]) { on = gSet.genShift; enabled = framegen::available() && !pass && gSet.genModel == 3; }
     else if ([c isEqual:@"gendoubt"]) { on = gSet.genDoubt; enabled = framegen::available() && !pass && gSet.genModel == 3; }
@@ -3025,6 +3586,7 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     else if ([c isEqual:@"genfallback"]) { on = gSet.genFallback; enabled = framegen::available() && !pass && gSet.genModel == 3 && rateRuns(); }
     else if ([c isEqual:@"gensides"]) { on = gSet.genSides; enabled = framegen::available() && !pass && gSet.genModel == 3; }
     else if ([c isEqual:@"genoutline"]) { on = gSet.genOutline; enabled = framegen::available() && !pass && gSet.genModel == 3; }
+    else if ([c isEqual:@"genhuderase"]) { on = gSet.genHudErase; enabled = framegen::available() && !pass && gSet.genModel == 3; }
     else if ([c isEqual:@"gencutguard"]) { on = gSet.genCutGuard; enabled = framegen::available() && !pass && gSet.genModel == 3 && rateRuns(); }
     else if ([c isEqual:@"gensharp"]) { on = gSet.genSharp; enabled = framegen::available() && !pass && gSet.genModel == 3; }
     else if ([c isEqual:@"hudlock"]) { on = gSet.hudLock; enabled = !pass; }
@@ -3042,8 +3604,8 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     else if ([c isEqual:@"sideblur"]) { on = fabsf(gSet.sideBlur - arg.floatValue) < 0.2f; enabled = !pass && gSet.sideFill >= 2; }
     else if ([c isEqual:@"letterboxcrop"]) { on = gSet.letterboxCrop; enabled = !pass; }
     else if ([c isEqual:@"sidestretch"]) { on = gSet.sideStretch == arg.intValue; enabled = !pass; }
-    else if ([c isEqual:@"enhancereal"]) { on = gSet.enhanceReal; enabled = !pass; }
-    else if ([c isEqual:@"enhancehold"]) { on = gSet.enhanceHold; enabled = !pass; }
+    else if ([c isEqual:@"enhancereal"]) { on = gSet.enhanceReal; enabled = !pass && gSet.enhance; } // both keep what a net added: nothing without one
+    else if ([c isEqual:@"enhancehold"]) { on = gSet.enhanceHold; enabled = !pass && gSet.enhance; }
     else if ([c isEqual:@"look"]) { on = gSet.look == arg.intValue; enabled = !pass; }
     else if ([c isEqual:@"supersample"]) { on = gSet.superSample; enabled = !pass; }
     else if ([c isEqual:@"genstill"]) { on = gSet.genStill == arg.intValue; enabled = framegen::available() && !pass; }
@@ -3058,6 +3620,8 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     else if ([c isEqual:@"volume+"]) enabled = gSet.audio && (gSet.audioVol < 1 || gSet.audioMute);
     else if ([c isEqual:@"volume-"]) enabled = gSet.audio && gSet.audioVol > 0;
     else if ([c isEqual:@"audiomute"]) { on = gSet.audioMute; enabled = gSet.audio; }
+    else if ([c isEqual:@"audiofollow"]) { on = gSet.audioFollow; enabled = gSet.audio; }
+    else if ([c isEqual:@"audiocushion"]) { on = gSet.audioCushion == arg.intValue; enabled = gSet.audio; }
     else if ([c isEqual:@"trim0"]) {
         mi.title = fabs(gSet.audioTrim) > 0.0005 ? [NSString stringWithFormat:@"Reset Delay (now %+.0f ms)", gSet.audioTrim * 1000] : @"Reset Delay";
         enabled = fabs(gSet.audioTrim) > 0.0005;
@@ -3303,14 +3867,15 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
         add([@"order " stringByAppendingString:[[self orderParts:s] componentsJoinedByString:@" -> "]]);
         double vg = renderer::rateInfo().on && s.cNewN ? s.cNewSum / s.cNewN : s.toGlassN ? s.toGlassSum / s.toGlassN : 0;
         double delay = vg > 0 ? vg + (s.lagN ? s.lagSum / s.lagN : 0) : 0, gpu = s.gpuN ? s.gpuSum / s.gpuN : 0, budget = _fps > 0 ? 1000 / _fps : 0;
-        add([NSString stringWithFormat:@"%d fps in, %d new, cadence %@, delay %.0f ms, gpu %.1f of %.1f ms a frame, rolled %d, late %d", s.in, s.real, [self cadence:s], delay, gpu, budget, s.rolled, s.late]);
-        if (gSet.frameGen) { NSString *why = [self genWhy:s]; add(why ? [@"not generating: " stringByAppendingString:why] : [NSString stringWithFormat:@"generating %d /s", s.gen]); }
+        add([NSString stringWithFormat:@"%d fps in, %d new, cadence %@, delay %@, gpu %.1f of %.1f ms a frame, rolled %d, late %d", s.in, s.real, [self cadence:s], delay > 0 ? [NSString stringWithFormat:@"%.0f ms", delay] : @"- (nothing new reached the screen)", gpu, budget, s.rolled, s.late]);
+        if (gSet.frameGen) { NSString *why = [self genWhy:s]; add(why ? [@"not generating: " stringByAppendingString:why] : [NSString stringWithFormat:@"generating %d /s%@", s.gen, s.genBack ? [NSString stringWithFormat:@", %d handed back", s.genBack] : @""]); }
         NSArray *st = [self stageParts:s];
         if (st.count) add([@"gpu ms per stage " stringByAppendingString:[st componentsJoinedByString:@"  "]]);
     } else add(@"no frames in the last second");
     add([NSString stringWithFormat:@"window %.0f×%.0f px%@, overlay %@", _win.contentView.bounds.size.width * (_win.backingScaleFactor ?: 1), _win.contentView.bounds.size.height * (_win.backingScaleFactor ?: 1),
                                    (_win.styleMask & NSWindowStyleMaskFullScreen) ? @", full screen" : @"", gSet.overlay ? @"on" : @"off"]);
     add([NSString stringWithFormat:@"preset %@", _preset ? [NSString stringWithFormat:@"%d", _preset % 10] : _presetWas ? [NSString stringWithFormat:@"%d, changed by hand", _presetWas % 10] : @"none"]);
+    if (waits::on()) add(gSet.presentStats ? @"log where frames wait: on" : @"log where frames wait: on for this run (--log or -frameLog)");
     if (_source) add([@"sound " stringByAppendingString:[self soundText]]);
     { // audio > output: what is chosen and what plays. the uid never, its hash tells two alike apart
         std::string def, chosen;
@@ -3328,6 +3893,9 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
                       : [NSString stringWithFormat:@"audio output %@ -> not connected, plays on %@", what, ns(def)]);
         if (gSet.audioMute || audioout::percent(gSet.audioVol) < 100)
             add([NSString stringWithFormat:@"volume %d %%%@ (meyra's own, recordings keep the full level)", audioout::percent(gSet.audioVol), gSet.audioMute ? @", muted" : @""]);
+        if (gSet.audioCushion == audioout::kCushionAuto) add(audio::running() && audio::autoDepth() >= 0 ? [NSString stringWithFormat:@"audio rides out stalls: automatic, now %.0f ms of sound delay held as the least (10 to 150 ms and one output call, as the stalls of the last 5 minutes asked)", audio::autoDepth() * 1000] : @"audio rides out stalls: automatic, not running now (10 to 150 ms and one output call, as the stalls of the last 5 minutes asked)");
+        else if (gSet.audioCushion) add([NSString stringWithFormat:@"audio rides out stalls: %@ of sound delay held as the least", soundCushionName()]);
+        if (gSet.audioFollow) add(@"audio follows the picture's delay: a change over 10 ms at once (not past 0.5 s, a jump back only once and past 20 ms)");
     }
     if (_lastMessage.length) { // with its age: a "starting…" from minutes ago is not what is on screen now
         NSString *m = [_lastMessage stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
@@ -3335,7 +3903,7 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
         add(_lastMessageGone ? [NSString stringWithFormat:@"last message (gone for %.0f s, was up %.0f s): %@", now - _lastMessageGone, _lastMessageGone - _lastMessageAt, m]
                              : [NSString stringWithFormat:@"message on screen (for %.0f s): %@", now - _lastMessageAt, m]);
     }
-    if (_status.state == SourceState::Error) add([@"last error: " stringByAppendingString:ns(_status.text)]);
+    if (_status.state == SourceState::Error) add([@"last error: " stringByAppendingString:ns(utf8Valid(_status.text))]);
     if (_hasCap) {
         add([@"capture " stringByAppendingString:[self capText]]);
         const CaptureCounts &a = _capAll;
@@ -3349,11 +3917,14 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     for (auto &l : logPinned()) t += "  " + debugreport::scrubKnown(l, names) + "\n";
     section("capture start (kept)", t.empty() ? "  (no system capture device started this run)" : t);
     t.clear();
-    std::vector<std::string> lines; // only the per-second lines and what the card runs: others carry device ids and paths
-    for (auto &l : logTail(64))
-        for (const char *p : {"t ", "   ", "source: starved", "source: frames back"})
-            if (!l.rfind(p, 0)) { lines.push_back(l); break; }
-    for (size_t i = lines.size() > 20 ? lines.size() - 20 : 0; i < lines.size(); i++) t += "  " + debugreport::scrubKnown(lines[i], names) + "\n";
+    // events kept apart (frame generation's state, the window's, a starved card): a minute of per-second lines would
+    // push them out
+    for (auto &l : logKeptLines()) t += "  " + debugreport::scrubKnown(l, names) + "\n";
+    if (!t.empty()) section("log, kept events", t);
+    t.clear();
+    std::vector<std::string> lines; // only the per-second lines: others carry device ids and paths
+    for (auto &l : logTail(64)) if (debugreport::secondLine(l)) lines.push_back(l);
+    for (size_t i = lines.size() > 30 ? lines.size() - 30 : 0; i < lines.size(); i++) t += "  " + debugreport::scrubKnown(lines[i], names) + "\n";
     section("log, last lines", t);
 }
 
@@ -3471,7 +4042,7 @@ static std::string reportText(AppDelegate *app) {
     else section("running", "  (from the command line: no source running, no window)");
     section("devices", deviceText(false));
     section("changed settings", debugreport::settings());
-    return t;
+    return utf8Valid(t); // foundation takes it whole: a bad byte anywhere would make the copy empty
 }
 
 // --gamemode-test [on|off|-] [KEPT]: the launch step, then the menu's switch, on this bundle. KEPT: a saved signed
@@ -3500,27 +4071,271 @@ static int selfTest() {
     int bad = 0;
     auto check = [&](const char *what, bool ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; };
     auto walk = [](auto next, int from, int n) { std::vector<int> v = {from}; for (int i = 0; i < n; i++) v.push_back(next(v.back())); return v; };
-    check("I: apple's, 480, 720, block matching, apple's", walk([](int g) { return nextGenModel(g, false); }, 0, 4) == std::vector<int>({0, 1, 2, 3, 0}));
-    check("I without the files: apple's, second, block matching, apple's", walk([](int g) { return nextGenModel(g, true); }, 0, 3) == std::vector<int>({0, 1, 3, 0}));
-    check("I without the files from 720: block matching", nextGenModel(2, true) == 3);
+    check("I: apple's, 480, 720, block matching, metalfx, apple's", walk([](int g) { return nextGenModel(g, false, true); }, 0, 5) == std::vector<int>({0, 1, 2, 3, 4, 0}));
+    check("I without the files: apple's, second, block matching, metalfx, apple's", walk([](int g) { return nextGenModel(g, true, true); }, 0, 4) == std::vector<int>({0, 1, 3, 4, 0}));
+    check("I without metalfx: apple's, 480, 720, block matching, apple's", walk([](int g) { return nextGenModel(g, false, false); }, 0, 4) == std::vector<int>({0, 1, 2, 3, 0}));
+    check("I without the files from 720: block matching", nextGenModel(2, true, true) == 3);
+    check("T: full, 864, 768, 720, full; with metalfx full, 720, full, and from 864 to 720", walk([](int s) { return nextGenSmall(s, false); }, 0, 4) == std::vector<int>({0, 3, 2, 1, 0})
+          && walk([](int s) { return nextGenSmall(s, true); }, 0, 2) == std::vector<int>({0, 1, 0}) && nextGenSmall(3, true) == 1);
     check("M: plain, metalfx, apple sr, fsr 1, sgsr 1, hashed, plain", walk([](int u) { return nextUpscale(u, true); }, 0, 6) == std::vector<int>({0, 1, 2, 3, 4, 5, 0}));
     check("M without apple sr: plain, metalfx, fsr 1, sgsr 1, hashed, plain", walk([](int u) { return nextUpscale(u, false); }, 0, 5) == std::vector<int>({0, 1, 3, 4, 5, 0}));
-    check("shift + T: 1080p, apple's, no picture yet: can go on", !detailKeyWhy(false, true, "", true, 0, 1920, 1080) && !detailKeyWhy(false, true, "", true, 0, 0, 0));
-    check("shift + T: 4k, 720p, second generator, old macos, passthrough: says why",
+    check("option + T: 1080p, apple's, no picture yet: can go on", !detailKeyWhy(false, true, "", true, 0, 1920, 1080) && !detailKeyWhy(false, true, "", true, 0, 0, 0));
+    check("option + T: 4k, 720p, second generator, old macos, passthrough: says why",
           !strcmp(detailKeyWhy(false, true, "", true, 0, 3840, 2160), "1080p sources only") && !strcmp(detailKeyWhy(false, true, "", true, 0, 1280, 720), "1080p sources only")
           && !strcmp(detailKeyWhy(false, true, "", true, 1, 1920, 1080), "apple's generator only (I chooses it)") && !strcmp(detailKeyWhy(false, false, "needs macos 26", false, 0, 1920, 1080), "needs macos 26")
           && !strcmp(detailKeyWhy(true, true, "", true, 0, 1920, 1080), "does nothing while plain passthrough is on"));
-    check("shift + T on: idle note for frame generation off, then noise filter, else none",
+    check("option + T on: idle note for frame generation off, then noise filter, else none",
           !strcmp(detailKeyIdle(true, false), ", idle: frame generation off (G)") && !strcmp(detailKeyIdle(true, true), ", idle: noise filter on") && !*detailKeyIdle(false, true));
     bad += debugreport::scrubTest();
+    { // a line cut inside a character (the log's 2048 bytes, the second generator's 200): the cut goes back to a whole
+      // character, and a bad byte that still gets through is replaced, so the report is never nil and never raw
+        bool ok = true;
+        for (const char *tail : {"ö", "—", "\xF0\x9F\x8E\xAE"}) for (size_t keep = 1; keep < strlen(tail); keep++) {
+            std::string full = std::string(20, 'a') + tail;
+            char b[64];
+            int w = snprintf(b, 21 + keep, "%s", full.c_str()); // cut keep bytes into the character
+            if (w >= (int)(21 + keep)) utf8Trim(b);
+            ok &= ns(b) != nil && strlen(b) == 20;
+        }
+        char whole[32];
+        snprintf(whole, sizeof whole, "%s", "abc ö — \xF0\x9F\x8E\xAE");
+        utf8Trim(whole);
+        ok &= !strcmp(whole, "abc ö — \xF0\x9F\x8E\xAE"); // a whole line is left as it is
+        std::string cut = std::string("Kopfhörer von Jonas: frame generation \xC3"), bad8 = std::string("x \xE2\x80 y \xF0\x9F z \xC0\xAF \xED\xA0\x80 \xFF");
+        for (const std::string &s : {cut, bad8}) {
+            std::string a = debugreport::scrub(s), b = debugreport::scrubKnown(s, {"Kopfhörer von Jonas"}), c = debugreport::scrubName(s);
+            ok &= ns(a) != nil && ns(b) != nil && ns(c) != nil && a.size() > 3 && b.size() > 3 && a.find("Jonas") == std::string::npos && b.find("Jonas") == std::string::npos && a != s && b != s;
+        }
+        ok &= utf8Valid(bad8) == "x \xEF\xBF\xBD\xEF\xBF\xBD y \xEF\xBF\xBD\xEF\xBF\xBD z \xEF\xBF\xBD\xEF\xBF\xBD \xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD \xEF\xBF\xBD"
+              && utf8Valid("abc ö — \xF0\x9F\x8E\xAE") == "abc ö — \xF0\x9F\x8E\xAE" && ns(utf8Valid("report\n  " + cut + "\n")).length > 0;
+        check("debug report: a line cut inside a character loses only that character, a bad byte is replaced, scrubbing never hands one back raw, the report text is never empty", ok);
+    }
     bad += audiomatch::selfTest();
     bad += audioout::selfTest();
+    bad += audio::selfTest(); // capture stalls through the real sound buffer, no unit started
+    bad += rtcap::selfTest();  // the pure part; the policy calls themselves are tried in a command-line harness
+    bad += phase::selfTest();
+    bad += framegen::multiTest();
+    check("launch values: 1 yes true on / 0 no false off, a typo or a list (-genEdgeGuard '(1)') keeps the default and does not throw",
+          argOn(@"1", false) && argOn(@"ON", false) && argOn(@"true", false) && !argOn(@"0", true) && !argOn(@"no", true) && !argOn(@"Off", true)
+          && argOn(nil, true) && !argOn(nil, false) && argOn(@"maybe", true) && !argOn(@"maybe", false) && argOn(@[@1], true) && !argOn(@[@1], false)
+          && argOn(@{@"a": @"b"}, true) && argOn(@42, true) && argOn(@1, false) && !argOn(@0, true));
+    if (id m = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain][@"genMulti"]) { settingsLoad(); check("launch argument -genMulti read by the settings load", (bool)gSet.genMulti == [[m description] boolValue]); } // description: a list has no boolValue
     check("short id of a uvc id with its leading zero dropped: avf usb 345f:2131", debugreport::shortId("avf:0x3a9e40c345f2131") == "avf usb 345f:2131");
     check("short id of a full uvc id: avf usb 046d:082d", debugreport::shortId("avf:0x14100000046d082d") == "avf usb 046d:082d");
     check("scrub of a uvc id with its leading zero dropped", debugreport::scrub("id 0x3a9e40c345f2131") == "id usb 345f:2131");
     bad += debugreport::settingsTest();
-    { NSDictionary *ad = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain]; // run with -rateCatchUp / -rateYield: the load takes them
-      if (ad[@"rateCatchUp"] || ad[@"rateYield"]) { settingsLoad(); check("launch arguments -rateCatchUp, -rateYield read by the settings load", (bool)gSet.rateCatchUp == [ad[@"rateCatchUp"] boolValue] && (bool)gSet.rateYield == [ad[@"rateYield"] boolValue]); } }
+    { int g = debugreport::bt709MidGrey(); // a note, not a failure: on another macos the colour menu's words would be off, not the code
+      printf("note colour: bt.709 mid grey 128 shows as %d on srgb%s\n", g, g >= 119 && g <= 123 ? " (tv curve, gamma 2.4, as on macos 27)" : g < 0 ? " (could not measure)" : " (not macos 27's 121: the colour menu's words may not fit this mac)"); }
+    bad += probe::selfTest();
+    { mach_timebase_info_data_t tb; mach_timebase_info(&tb); // sck's display times against the clock the renderer's times are on
+      double worst = 0;
+      for (int i = 0; i < 10000; i++) { double a = nowSec(); double t = probe::ticksToSec(mach_absolute_time(), tb.numer, tb.denom); double b = nowSec(); worst = fmax(worst, fmax(a - t, t - b)); }
+      check("probe: mach ticks converted land on CACurrentMediaTime's clock (10000 tries, under 1 us outside)", worst < 1e-6); }
+    { NSDictionary *ad = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain]; // run with -probe: the load takes it
+      if (ad[@"probe"]) { settingsLoad(); check("launch argument -probe read by the settings load", (bool)gSet.probe == argOn(ad[@"probe"], false)); } } // the load's rule (probe::flagOn): "on" too
+    { NSDictionary *ad = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain]; // run with -rateCatchUp / -rateYield / -ratePhase: the load takes them
+      if (ad[@"rateCatchUp"] || ad[@"rateYield"]) { settingsLoad(); check("launch arguments -rateCatchUp, -rateYield read by the settings load", (bool)gSet.rateCatchUp == [[ad[@"rateCatchUp"] description] boolValue] && (bool)gSet.rateYield == [[ad[@"rateYield"] description] boolValue]); }
+      if (ad[@"ratePhase"]) { settingsLoad(); check("launch argument -ratePhase read by the settings load", (bool)gSet.ratePhase == [[ad[@"ratePhase"] description] boolValue]); }
+      if (ad[@"audioFollow"]) { settingsLoad(); check("launch argument -audioFollow read by the settings load", (bool)gSet.audioFollow == [[ad[@"audioFollow"] description] boolValue]); }
+      if (ad[@"rtCapture"]) { settingsLoad(); check("launch argument -rtCapture read by the settings load", (bool)gSet.rtCapture == [NSUserDefaults.standardUserDefaults boolForKey:@"rtCapture"]); } // as the load reads it: the argument domain comes first
+      if (ad[@"audioCushion"]) { settingsLoad(); int v = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"audioCushion"]; check("launch argument -audioCushion read by the settings load", gSet.audioCushion == MIN(4, MAX(0, v))); } // integerForKey: a whole number only, as the load
+      if ([[ad[@"genModel"] description] intValue] == 4) { settingsLoad(); check("launch argument -genModel 4 kept by the settings load", gSet.genModel == 4); } }
+    bad += mfxgen::selfTest();
+    bad += blocks::selfTest();
+    bad += waits::selfTest();
+    bad += waits::cpuSelfTest();
+    { // the debug report: an event line outlives five minutes of per-second lines, and which lines go where
+        const char *ev = "frame generation unavailable for 2560x1440 (2 ms): made up for the test";
+        logRemember(ev);
+        for (int i = 0; i < 100; i++) { logRemember("source: starved, 20 of 60 frames a second, made up for the test"); logRemember("window state: window visible, made up for the test (screen)"); }
+        for (int i = 0; i < 300 * 9; i++) logRemember(i % 9 ? "   present 60 calls, made up for the test" : "t 1.0 in 60, made up for the test");
+        std::vector<std::string> k = logKeptLines(), tail = logTail(64);
+        bool kept = std::find(k.begin(), k.end(), std::string(ev)) != k.end() && std::find(tail.begin(), tail.end(), std::string(ev)) == tail.end();
+        bool which = debugreport::secondLine("t 12.0 in 60") && debugreport::secondLine("   cpu 300 ms/s") && debugreport::secondLine("extras: hud lock") && debugreport::secondLine("speed: deadline")
+                     && !debugreport::secondLine("frame generation: keeps failing") && !debugreport::secondLine("source: Acme (avf:0x1234)") && !debugreport::secondLine("window state: window visible")
+                     && logKept("frame generation: keeps failing, stopped") >= 0 && logKept("window state: window covered all over (occlusion)") >= 0 && logKept("source: starved, 20 of 60") >= 0
+                     && logKept("t 1.0") < 0 && logKept("source: Acme (avf:0x1234)") < 0;
+        check("debug report: a frame generation line is still there after 100 starved and 100 window lines and five minutes of per-second lines; extras, speed, t and the indented lines are per-second lines, events kept apart", kept && which);
+    }
+    { // the keys: unshifted as 0.7.0, shift + a cycle key one back, option + t bring back detail, the menu's single keys from the same table
+        bool same = true, back = true, rest = true, menu = true;
+        for (NSString *k in keyMap()) same &= [keyCommand(k, k, false, false) isEqual:keyMap()[k]];
+        for (NSString *k in keyBack()) back &= [keyCommand(k.uppercaseString, k, true, false) isEqual:keyBack()[k]]
+                                              && [[keyBack()[k] substringToIndex:keyBack()[k].length - 1] isEqual:[keyMap()[k] stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"+"]]];
+        for (NSString *k in keyMap()) if (!keyBack()[k]) rest &= !keyCommand(k.uppercaseString, k, true, false) || [keyCommand(k.uppercaseString, k, true, false) isEqual:keyMap()[k.uppercaseString]];
+        for (auto &m : kMenuKeys) menu &= m.mods == 0 ? [keyMap()[@(m.key)] isEqual:@(m.cmd)] : m.mods == NSEventModifierFlagShift ? [keyBack()[@(m.key).lowercaseString] isEqual:@(m.cmd)]
+                                                                                             : [keyCommand(@(m.key), @(m.key), false, true) hasPrefix:@(m.cmd)];
+        check("keys: every single key as in 0.7.0 without shift", same && keyMap().count == 31);
+        check("keys: shift + w h r c m n s t i . the same choice one back", back && keyBack().count == 10);
+        check("keys: shift + any other key as in 0.7.0 (a switch's key with shift does nothing)", rest && !keyCommand(@"G", @"g", true, false) && !keyCommand(@"F", @"f", true, false));
+        check("keys: option + t by t's place on any layout (us, german, a layout typing 廿 there) or by its letter (dvorak), nothing else",
+              [keyCommand(@"t", @"t", false, true, 17) isEqual:@"gendetail:key"] && [keyCommand(@"廿", @"廿", false, true, 17) isEqual:@"gendetail:key"]
+              && [keyCommand(@"t", @"t", false, true, 40) isEqual:@"gendetail:key"] && !keyCommand(@"y", @"y", false, true, 16) && !keyCommand(@"T", @"t", true, true, 17));
+        check("keys: option + the latin letter a layout types at t's place is not option + t (colemak g, dvorak y, turkish f o)",
+              !keyCommand(@"g", @"g", false, true, 17) && !keyCommand(@"y", @"y", false, true, 17) && !keyCommand(@"o", @"o", false, true, 17)
+              && [keyCommand(@"т", @"т", false, true, 17) isEqual:@"gendetail:key"]);
+        check("keys: option + t bring back detail, option + shift + t and option + g nothing", [keyCommand(@"t", @"t", false, true) isEqual:@"gendetail:key"] && !keyCommand(@"T", @"t", true, true) && !keyCommand(@"g", @"g", false, true));
+        check("keys: the menu's single keys match the picture's", menu);
+    }
+    { // each cycle one back is the same stops the other way
+        auto inverse = [&](auto next, auto prev, int n) { auto v = walk(next, 0, n); bool ok = v.back() == 0; for (int i = 0; i < n; i++) ok &= prev(v[i + 1]) == v[i]; return ok; };
+        bool ok = true;
+        for (int mi = 0; mi < 4; mi++) { bool miss = mi & 1, mfx = mi & 2; int n = 5 - miss - !mfx; // the stops: without the files one second generator, without metalfx no metalfx
+            ok &= inverse([&](int g) { return nextGenModel(g, miss, mfx); }, [&](int g) { return prevGenModel(g, miss, mfx); }, n); }
+        check("shift + I: the I stops backwards, with and without the files and metalfx", ok);
+        check("shift + T: 720, 768, 864, full; with metalfx full and 720", inverse([](int s) { return nextGenSmall(s, false); }, [](int s) { return prevGenSmall(s, false); }, 4)
+              && inverse([](int s) { return nextGenSmall(s, true); }, [](int s) { return prevGenSmall(s, true); }, 2) && prevGenSmall(3, true) == 0);
+        check("shift + M: the M stops backwards, with and without apple sr", inverse([](int u) { return nextUpscale(u, true); }, [](int u) { return prevUpscale(u, true); }, 6)
+              && inverse([](int u) { return nextUpscale(u, false); }, [](int u) { return prevUpscale(u, false); }, 5));
+        auto slow = [](int i) { return i == 2; };
+        check("shift + N: off, the nets backwards, the slow one skipped both ways", walk([&](int n) { return stepEnhance(n, 3, false, slow); }, 0, 3) == std::vector<int>({0, 1, 3, 0})
+              && walk([&](int n) { return stepEnhance(n, 3, true, slow); }, 0, 3) == std::vector<int>({0, 3, 1, 0}) && stepEnhance(0, 0, true, slow) == 0);
+        check("shift + H: off, every switch, compact, off", walk([](int s) { return stepOverlay(s, true); }, 0, 3) == std::vector<int>({0, 2, 1, 0}));
+        static const int sz[] = {720, 900, 1080, 1440, 2160};
+        auto fits = [](int z) { return z <= 1440; };
+        check("shift + W in a window: 1440, 1080, 900, 720, then the biggest that fits", walk([&](int c) { return stepWindowed(sz, 5, c, true, fits); }, 720, 4) == std::vector<int>({720, 1440, 1080, 900, 720})
+              && walk([&](int c) { return stepWindowed(sz, 5, c, false, fits); }, 720, 4) == std::vector<int>({720, 900, 1080, 1440, 720}) && stepWindowed(sz, 5, 1000, true, [](int) { return false; }) == 720);
+        auto full = [&](bool b) { return [&, b](int x) { return stepFull(sz, 5, x ? x : 1600, 1600, x > 0, b); }; }; // 0: the screen's own, 1600 lines
+        check("shift + W in full screen: the screen's own, 1440 ... 720, the screen's own", walk(full(true), 0, 5) == std::vector<int>({0, 1440, 1080, 900, 720, 0})
+              && walk(full(false), 0, 5) == std::vector<int>({0, 720, 900, 1080, 1440, 0}));
+    }
+    { // the refresh pick as 0.7.0 made it (its results, worked out by the old loop in a harness), and when a variable range takes the source
+        static const std::vector<double> scr[] = {{60}, {60, 100}, {100, 60}, {59.94, 60}, {60, 59.94}, {24, 25, 30, 48, 50, 60}, {60, 120}, {59.94, 60, 119.88, 120},
+            {50, 60, 100, 120, 144}, {60, 75, 144, 165}, {48, 50, 59.94, 60, 72, 90, 96, 100, 120}, {30}, {}, {240, 120, 60}};
+        static const struct { int s; double fps; int mode, want; } t[] = {{1, 59.94, 1, 0}, {1, 59.94, 2, 0}, {1, 60, 1, 0}, {1, 25, 1, 1}, {1, 25, 2, -1}, {3, 59.94, 1, 0}, {3, 60, 1, 1},
+            {3, 59.94, 2, 0}, {5, 24, 1, 3}, {5, 25, 2, 1}, {5, 50, 2, 4}, {7, 59.94, 1, 2}, {7, 60, 1, 3}, {7, 24, 1, 3}, {7, 24, 2, -1}, {8, 60, 1, 3}, {8, 50, 1, 2}, {8, 90, 2, -1},
+            {9, 24, 1, 2}, {10, 23.976, 1, 8}, {10, 47.952, 2, 0}, {12, 60, 1, -1}, {11, 60, 1, -1}, {13, 24, 1, 0}, {1, 0.5, 1, -1}, {0, 90, 1, -1}};
+        bool ok = true;
+        for (auto &c : t) ok &= display::pickRefresh(scr[c.s], c.fps, c.mode) == c.want;
+        check("refresh: the mode picked for 26 screen and source cases as 0.7.0 picked it", ok);
+        check("refresh: a 48-100 hz range takes 59.94 and 60 in full screen, not in a window, not 30 or 120; a fixed screen none",
+              display::fitsVariable(true, 59.94, 0.01, 1 / 48.0) && display::fitsVariable(true, 60, 0.01, 1 / 48.0) && !display::fitsVariable(false, 60, 0.01, 1 / 48.0)
+              && !display::fitsVariable(true, 30, 0.01, 1 / 48.0) && !display::fitsVariable(true, 120, 0.01, 1 / 48.0) && !display::fitsVariable(true, 60, 1 / 60.0, 1 / 60.0));
+    }
+    check("presets: the keys saved, read and reset are the same 53", [NSSet setWithArray:presetKeys()].count == 53 && [[NSSet setWithArray:presetKeys()] isEqualToSet:[NSSet setWithArray:presetNow().allKeys]]
+          && [[NSSet setWithArray:presetKeys()] isEqualToSet:[NSSet setWithArray:presetBase().allKeys]]);
+    { // genFit: the fitted size and the gate, with the interpolator's no-padding check stood in for (32 grid, and 1920x1080)
+      fit::Limit l = {1920, 1920L * 1080};
+      auto ok32 = [](int w, int h) { return (w % 32 == 0 && h % 32 == 0) || (w == 1920 && h == 1080); };
+      int fw, fh;
+      bool ok = fit::pick(2560, 1440, l, ok32, fw, fh) == fit::kFitted && fw == 1920 && fh == 1080;
+      ok &= fit::pick(3840, 2160, l, ok32, fw, fh) == fit::kFitted && fw == 1920 && fh == 1080;
+      ok &= fit::pick(2560, 1600, l, ok32, fw, fh) == fit::kFitted && fw == 1792 && fh == 1120;
+      ok &= fit::pick(3840, 1080, l, ok32, fw, fh) == fit::kFitted && fw == 1920 && fh == 544; // the row above: none below on the grid
+      ok &= fit::pick(3840, 1200, l, ok32, fw, fh) == fit::kFitted && fw == 1920 && fh == 608;
+      // the walk down comes first, the row above only when it finds none: these keep their sizes from the walk
+      ok &= fit::pick(1920, 1440, l, ok32, fw, fh) == fit::kFitted && fw == 1632 && fh == 1216;
+      ok &= fit::pick(2048, 1080, l, ok32, fw, fh) == fit::kFitted && fw == 1888 && fh == 992;
+      ok &= fit::pick(3840, 1440, l, ok32, fw, fh) == fit::kNone && fit::pick(3840, 1620, l, ok32, fw, fh) == fit::kNone && fit::pick(3840, 2400, l, ok32, fw, fh) == fit::kNone;
+      ok &= fit::pick(1920, 1080, l, ok32, fw, fh) == fit::kWithin && fit::pick(1280, 720, l, ok32, fw, fh) == fit::kWithin;
+      ok &= fit::pick(5120, 2880, l, ok32, fw, fh) == fit::kNone && fit::pick(2560, 1440, l, [](int, int) { return false; }, fw, fh) == fit::kNone && !fw;
+      auto any = [](int, int) { return true; };
+      ok &= fit::pick(4096, 2160, l, any, fw, fh) == fit::kNone && fit::pick(3840, 4, l, any, fw, fh) == fit::kNone && fit::pick(4, 3840, l, any, fw, fh) == fit::kNone && !fw;
+      check("fit: 1440p and 4k to 1920x1080, 2560x1600 to 1792x1120, 3840x1080 and 3840x1200 to 1920x544 and 1920x608 (the grid row above), 1080p left alone, 5k and 4096x2160 (over twice), a size never taken and a sliver (3840x4): none", ok);
+      { // every in-between's hint: generate at can bring 1440p to 1536x864, not 4k (more than one shrink) nor 21:9 (no size near
+        // its shape), nor a size under the limit other than 1080p. as multiWhy asks the gate
+          auto anyOk = [](int, int) { return true; };
+          bool h = fit::gate(true, 0, 3, true, 2560, 1440, l, anyOk).sm == 3 && fit::gate(true, 0, 3, true, 1920, 1080, l, anyOk).sm == 3
+                   && !fit::gate(true, 0, 3, true, 3840, 2160, l, anyOk).sm && !fit::gate(true, 0, 3, true, 2560, 1080, l, anyOk).sm && !fit::gate(true, 0, 3, true, 1600, 900, l, anyOk).sm;
+          check("every in-between's hint: generate at reaches 1536x864 from 1080p and 1440p, not from 4k, 21:9 or 1600x900", h);
+      }
+      ok = true;
+      static const int src[][2] = {{1920, 1080}, {2560, 1440}, {3840, 2160}, {1280, 720}, {2560, 1600}, {1918, 1080}, {7680, 4320}};
+      for (auto &z : src) for (int gm = 0; gm <= 4; gm++) for (int gs = 0; gs <= 3; gs++) for (int on = 0; on <= 1; on++) {
+          int old = on && (!gm || (gm == 4 && gs == 1)) && z[0] == 1920 && z[1] == 1080 ? gs : 0; // the gate before fit larger sources
+          fit::Gen a = fit::gate(on, gm, gs, false, z[0], z[1], l, ok32), b = fit::gate(on, gm, gs, true, z[0], z[1], l, ok32);
+          ok &= a.sm == old && a.w == (old ? kGenSmallW[old] : 0) && !a.how; // off: as before
+          if (gm || !on || (z[0] <= 1920 && z[1] <= 1080)) ok &= b.sm == a.sm && b.w == a.w && b.h == a.h && !b.how; // another generator, or a source within the limit: as before
+      }
+      fit::Gen g = fit::gate(true, 0, 3, true, 2560, 1440, l, ok32);
+      ok &= g.how == 1 && g.sm == 3 && g.w == 1536 && g.h == 864;
+      g = fit::gate(true, 0, 0, true, 2560, 1440, l, ok32);
+      ok &= g.how == 1 && !g.sm && g.w == 1920 && g.h == 1080;
+      g = fit::gate(true, 0, 1, true, 3840, 2160, l, ok32);
+      ok &= g.how == 1 && !g.sm && g.w == 1920 && g.h == 1080; // 4k: generate at's sizes are more than one shrink away
+      g = fit::gate(true, 0, 0, true, 7680, 4320, l, ok32);
+      ok &= g.how == -1 && !g.w;
+      g = fit::gate(true, 0, 2, true, 2560, 1440, l, ok32);
+      ok &= g.how == 1 && g.sm == 2 && g.w == 1344 && g.h == 768; // 1.6 % off the shape: as at 1080p
+      g = fit::gate(true, 0, 3, true, 2560, 1080, l, ok32);
+      ok &= g.how == 1 && !g.sm && g.w == 1888 && g.h == 800; // 1536x864 is far off 21:9: the fitted size
+      check("fit gate: off and for metalfx or block matching exactly the old 1080p gate; on: 1440p at 1920x1080 or generate at's size, 4k and 21:9 at the fitted size, 8k none", ok); }
+    { // the built-ins: a key outside presetKeys would be written to the settings and never put back by the next preset.
+      // and no switch a built-in turns on may sit idle by the settings alone (switches that cancel each other). its net
+      // as applyPreset finds it among the shipped ones (loaded here: the self-test starts before the app loads them)
+        if (!nets::count()) nets::load([NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"nets"]);
+        NSSet *known = [NSSet setWithArray:presetKeys()];
+        NSMutableArray<NSString *> *stray = [NSMutableArray new], *idle = [NSMutableArray new], *noNet = [NSMutableArray new];
+        for (size_t n = 0; n < presets().size(); n++) {
+            const Preset &p = presets()[n];
+            for (NSString *k in p.set) if (![known containsObject:k]) [stray addObject:[NSString stringWithFormat:@"%zu %@", (n + 1) % 10, k]];
+            NSMutableDictionary *v = [presetBase() mutableCopy];
+            [v addEntriesFromDictionary:p.set];
+            int found = p.nets ? presetNet(p.nets) : [v[@"enhance"] intValue];
+            if (p.nets && !found) [noNet addObject:[NSString stringWithFormat:@"%zu", (n + 1) % 10]];
+            for (NSString *w in presetGates(v, found > 0 ? nets::scale(found) : 0)) [idle addObject:[NSString stringWithFormat:@"%zu %@", (n + 1) % 10, w]];
+        }
+        check([NSString stringWithFormat:@"presets: the built-ins set only keys a preset saves, reads and resets%@", stray.count ? [@", not: " stringByAppendingString:[stray componentsJoinedByString:@", "]] : @""].UTF8String, !stray.count);
+        check([NSString stringWithFormat:@"presets: every built-in that names nets finds one among the %d shipped%@", nets::count(), noNet.count ? [@", none for key " stringByAppendingString:[noNet componentsJoinedByString:@", "]] : @""].UTF8String, !noNet.count);
+        check([NSString stringWithFormat:@"presets: %zu built-ins, key 0 has one, every name and line set", presets().size()].UTF8String, presets().size() == 10
+              && std::all_of(presets().begin(), presets().end(), [](const Preset &p) { return p.name && *p.name && p.what && *p.what && p.set; }));
+        check([NSString stringWithFormat:@"presets: no switch a built-in turns on that the idle rule knows sits idle by the settings%@", idle.count ? [@", idle: " stringByAppendingString:[idle componentsJoinedByString:@"; "]] : @""].UTF8String, !idle.count);
+        // the rule finds what it is for: times 3 with even out and a net (both idle) with every in-between and detail at
+        // full size added (idle too); a clean set stays clean; supersample is idle with a 2x net, not with a same size one
+        auto has = [](NSArray<NSString *> *a, NSString *k) { for (NSString *w in a) if ([w hasPrefix:k]) return true; return false; };
+        NSMutableDictionary *idleSet = [presetBase() mutableCopy];
+        [idleSet addEntriesFromDictionary:@{@"rate": @4, @"rateNum": @3, @"rateCushion": @1, @"rateEvenLate": @YES, @"enhance": @1, @"genMulti": @YES, @"genDetail": @YES}];
+        NSArray<NSString *> *idleGates = presetGates(idleSet, 2);
+        NSMutableDictionary *cleanSet = [presetBase() mutableCopy];
+        [cleanSet addEntriesFromDictionary:@{@"rate": @3, @"rateNum": @60, @"rateCushion": @1, @"rateEvenLate": @YES, @"genSmall": @1, @"genMulti": @YES, @"rateEnhanceMade": @YES}];
+        check("presets: the idle rule names a net, even out, every in-between and detail that cannot act, and not a set that can", has(idleGates, @"enhance:") && has(idleGates, @"rateEvenLate:")
+              && has(idleGates, @"genMulti:") && has(idleGates, @"genDetail:") && idleGates.count == 5 && presetGates(cleanSet, 2).count == 0 && presetGates(presetBase(), 0).count == 0);
+        NSMutableDictionary *ss = [presetBase() mutableCopy];
+        ss[@"superSample"] = @YES;
+        check("presets: the idle rule names supersample with a 2x net, not with a same size net or none", has(presetGates(ss, 2), @"superSample:") && presetGates(ss, 1).count == 0 && presetGates(ss, 0).count == 0);
+    }
+    { const char *why = ""; bool ok = true;
+      for (const char *c : {":DUS", ":DSU", "N:US", "n:DE", "DE:US", ":"}) ok &= chainParse(c, &why) >= 0 && chainText(chainParse(c, &why)) == c;
+      ok &= chainParse(":EU", &why) < 0 && chainParse("E:E", &why) < 0 && !strcmp(why, "E twice") && chainParse("ND:U", &why) < 0 && chainParse("DUS", &why) < 0 && !strcmp(why, "want PRE:POST");
+      check("-chain: the orders it takes come back as written, the others refused with the reason", ok); }
+    { // settings: what the save writes comes back through the load, out of range comes back in range. through the launch
+      // argument domain, put back after: the saved settings are not written
+        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+        NSDictionary *args = [d volatileDomainForName:NSArgumentDomain] ?: @{};
+        NSArray<NSString *> *ks = [presetKeys() arrayByAddingObjectsFromArray:@[@"levels", @"colour", @"keepRes", @"refresh", @"overlay", @"overlayFull", @"compare", @"audio", @"audioVol",
+                                                                               @"audioTrimMs", @"audioFollow", @"audioCushion", @"rtCapture", @"gpuAwake", @"lateDrawable", @"drawables", @"sideFill", @"hudShow", @"presentStats"]];
+        auto load = [&](NSDictionary *v) { NSMutableDictionary *m = [args mutableCopy]; [m addEntriesFromDictionary:v]; [d setVolatileDomain:m forName:NSArgumentDomain]; settingsLoad(); };
+        @try {
+            load(@{});
+            NSMutableDictionary *flip = [NSMutableDictionary dictionary];
+            bool known = true;
+            for (NSString *k in ks) { id v = settingsValue(k.UTF8String); known &= v != nil; if (v && CFGetTypeID((__bridge CFTypeRef)v) == CFBooleanGetTypeID()) flip[k] = @(![v boolValue]); }
+            load(flip);
+            NSMutableArray *off = [NSMutableArray array];
+            for (NSString *k in flip) if (![settingsValue(k.UTF8String) isEqual:flip[k]]) [off addObject:k];
+            check("settings: the save knows every preset key", known);
+            check([NSString stringWithFormat:@"settings: %lu switches saved the other way come back so through the load%@", (unsigned long)flip.count,
+                                             off.count ? [@", not: " stringByAppendingString:[off componentsJoinedByString:@" "]] : @""].UTF8String, !off.count && flip.count > 40);
+            load(@{@"levels": @-1, @"look": @9, @"compare": @-1, @"refresh": @5, @"sharpen": @3, @"audioVol": @-2, @"upscale": @7});
+            check("settings: out of range values load in range (levels, look, compare, refresh, sharpen, volume, upscale)", gSet.levels == 2 && gSet.look == 1 && gSet.compare == 7
+                  && gSet.refresh == 2 && gSet.sharpen == 1 && gSet.audioVol == 0 && gSet.upscale == 2);
+            // each built-in as applyPreset writes it (the base, then its set; its net found by name is left at 0 here)
+            // comes back through the load as it stands, nothing clamped (applyPreset's "not taken" test, 0.006)
+            NSMutableArray<NSString *> *moved = [NSMutableArray new];
+            for (size_t n = 0; n < presets().size(); n++) {
+                NSMutableDictionary *v = [presetBase() mutableCopy];
+                [v addEntriesFromDictionary:presets()[n].set];
+                load(v);
+                NSDictionary *now = presetNow();
+                for (NSString *k in presetKeys()) if (fabs([now[k] doubleValue] - [v[k] doubleValue]) > 0.006) [moved addObject:[NSString stringWithFormat:@"%zu %@ %@ -> %@", (n + 1) % 10, k, v[k], now[k]]];
+            }
+            check([NSString stringWithFormat:@"presets: every built-in's values load as they stand%@", moved.count ? [@", not: " stringByAppendingString:[moved componentsJoinedByString:@", "]] : @""].UTF8String, !moved.count);
+        } @catch (NSException *e) { check([NSString stringWithFormat:@"settings round trip: %@", e.reason].UTF8String, false); }
+        @try { [d setVolatileDomain:args forName:NSArgumentDomain]; } @catch (NSException *e) {}
+        settingsLoad();
+    }
+    bad += [[AppDelegate new] overlayTest:NULL]; // last: it turns most switches on
     printf("%s\n", bad ? "self-test failed" : "self-test passed");
     return bad ? 1 : 0;
 }
@@ -3530,6 +4345,7 @@ int main(int argc, char **argv) {
         if (argc > 1 && !strncmp(argv[1], "--update-", 9)) return update::selfTest(std::vector<std::string>(argv + 1, argv + argc));
         if (argc > 1 && !strcmp(argv[1], "--gamemode-test")) return gameModeTest(argc > 2 ? argv[2] : "", argc > 3 ? argv[3] : nullptr);
         if (argc > 1 && !strcmp(argv[1], "--self-test")) return selfTest();
+        if (argc > 2 && !strcmp(argv[1], "--overlay-test")) return [[AppDelegate new] overlayTest:argv[2]] ? 1 : 0; // test: the full overlay as pngs in that folder, no window
         if (argc > 1 && !strcmp(argv[1], "--audio-out-test")) { int b = audio::outTest(); printf("%s\n", b ? "audio out test failed" : "audio out test passed"); return b ? 1 : 0; }
         for (int i = 1; i < argc; i++) {
             bool more = i + 1 < argc;
@@ -3575,24 +4391,36 @@ int main(int argc, char **argv) {
                 (int)gSet.audio, gSet.audioTrim * 1000, gSet.refresh.load(), (int)gSet.overlay, gSet.enhance.load(), gSet.enhanceAt.load(), gSet.genSmall.load(), gSet.genStill.load(), (int)gSet.denoise);
         if (!gSet.audioOut.empty() || audioout::percent(gSet.audioVol) < 100) // only when set: the line above stays as it was
             logLine("settings: audio output %s, volume %d %%", gSet.audioOut.empty() ? "automatic" : ("chosen " + debugreport::idHash(gSet.audioOut)).c_str(), audioout::percent(gSet.audioVol));
+        if (gSet.audioFollow) logLine("settings: audiofollow 1"); // only when on: the lines above stay as they were
+        if (gSet.audioCushion) logLine("settings: audiocushion %d (%s)", gSet.audioCushion.load(), gSet.audioCushion == audioout::kCushionAuto ? "automatic" : (std::to_string(lround(audioout::cushion(gSet.audioCushion) * 1000)) + " ms").c_str());
+        if (gSet.rtCapture) logLine("settings: rtcapture 1"); // only when on
         if (gSet.netHalf || gSet.genDeadline || gSet.genLateNext || gSet.gpuAwake)
             logLine("settings: nethalf %d gendeadline %d genlatenext %d gpuawake %d", (int)gSet.netHalf, gSet.genDeadline.load(), (int)gSet.genLateNext, (int)gSet.gpuAwake);
         if (gSet.genDetail || gSet.genTrust) logLine("settings: gendetail %d gentrust %d", (int)gSet.genDetail, (int)gSet.genTrust);
-        if (gSet.genSmallFast || gSet.genFallback || gSet.genSides || gSet.genOutline || gSet.genCutGuard || gSet.genSharp) logLine("settings: gensmallfast %d genfallback %d gensides %d genoutline %d gencutguard %d gensharp %d", (int)gSet.genSmallFast, (int)gSet.genFallback, (int)gSet.genSides, (int)gSet.genOutline, (int)gSet.genCutGuard, (int)gSet.genSharp);
+        { NSDictionary *ad = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain];
+          // presentStats: on for a run that writes a log (--log, -frameLog), unless -presentStats is given. never saved
+          waits::setRun((!gArgs.log.empty() || ad[@"frameLog"]) && !ad[@"presentStats"]);
+          if (waits::on()) logLine("settings: presentstats 1%s", gSet.presentStats ? "" : " (this run: --log or -frameLog)");
+          if (ad[@"injectStall"]) waits::stallsInit([[ad[@"injectStall"] description] UTF8String]); } // test, command line only
+        if (gSet.genMulti) logLine("settings: genmulti 1");
+        if (!gSet.genFit) logLine("settings: genfit 0"); // only when off: on is the default
+        if (framegen::available()) framegen::logLimit(); // the interpolator's size limit, once
+        if (gSet.genSmallFast || gSet.genFallback || gSet.genSides || gSet.genOutline || gSet.genHudErase || gSet.genCutGuard || gSet.genSharp) logLine("settings: gensmallfast %d genfallback %d gensides %d genoutline %d genhuderase %d gencutguard %d gensharp %d", (int)gSet.genSmallFast, (int)gSet.genFallback, (int)gSet.genSides, (int)gSet.genOutline, (int)gSet.genHudErase, (int)gSet.genCutGuard, (int)gSet.genSharp);
         if (gSet.genShift || gSet.genDoubt || gSet.repeatRoll || gSet.grain > 0 || gSet.stabilise || gSet.lateDrawable || gSet.drawables != 3)
             logLine("settings: genshift %d gendoubt %d repeatroll %d grain %.2f stabilise %d latedrawable %d drawables %d", (int)gSet.genShift, (int)gSet.genDoubt,
                     (int)gSet.repeatRoll, gSet.grain.load(), (int)gSet.stabilise, (int)gSet.lateDrawable, gSet.drawables.load());
         if (gSet.sideFill || gSet.letterboxCrop || gSet.sideStretch)
             logLine("settings: sidefill %d sidedim %.2f sideblur %.2f sidesmooth %.0f letterboxcrop %d sidestretch %d", gSet.sideFill.load(), gSet.sideDim.load(), gSet.sideBlur.load(), gSet.sideSmooth.load(), (int)gSet.letterboxCrop.load(), gSet.sideStretch.load());
-        if (gSet.rate || gSet.rateNum > 0 || gSet.rateBlend || gSet.rateEven || fabsf(gSet.rateSnap - 0.1f) > 1e-4f || gSet.rateCushion || gSet.rateEvenLate || gSet.rateEnhanceMade || gSet.rateCatchUp || gSet.rateYield)
-            logLine("settings: rate %d ratenum %.2f rateblend %d ratesnap %.2f rateeven %d ratecushion %d%s%s%s%s", gSet.rate.load(), gSet.rateNum.load(), (int)gSet.rateBlend, gSet.rateSnap.load(), (int)gSet.rateEven, gSet.rateCushion.load(),
-                    gSet.rateEvenLate ? " rateevenlate 1" : "", gSet.rateEnhanceMade ? " rateenhancemade 1" : "", gSet.rateCatchUp ? " ratecatchup 1" : "", gSet.rateYield ? " rateyield 1" : "");
+        if (gSet.rate || gSet.rateNum > 0 || gSet.rateBlend || gSet.rateEven || fabsf(gSet.rateSnap - 0.1f) > 1e-4f || gSet.rateCushion || gSet.rateEvenLate || gSet.rateEnhanceMade || gSet.rateCatchUp || gSet.rateYield || gSet.ratePhase)
+            logLine("settings: rate %d ratenum %.2f rateblend %d ratesnap %.2f rateeven %d ratecushion %d%s%s%s%s%s", gSet.rate.load(), gSet.rateNum.load(), (int)gSet.rateBlend, gSet.rateSnap.load(), (int)gSet.rateEven, gSet.rateCushion.load(),
+                    gSet.rateEvenLate ? " rateevenlate 1" : "", gSet.rateEnhanceMade ? " rateenhancemade 1" : "", gSet.rateCatchUp ? " ratecatchup 1" : "", gSet.rateYield ? " rateyield 1" : "", gSet.ratePhase ? " ratephase 1" : "");
         { NSDictionary *ad = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain]; // the test switches, so a run says what it had
-          for (NSString *k in @[@"rateCap", @"rateDrain", @"rateClock", @"rateTestLate", @"rateTestMax"]) if (ad[k]) logLine("settings: %s %s (test)", k.UTF8String, [ad[k] description].UTF8String);
+          for (NSString *k in @[@"rateCap", @"rateDrain", @"rateClock", @"rateTestLate", @"rateTestMax", @"ratePhaseLead", @"presentOverlap"]) if (ad[k]) logLine("settings: %s %s (test)", k.UTF8String, [ad[k] description].UTF8String);
           for (NSString *k in @[@"replayJitter", @"replayJitterSeed", @"replayJitterShape", @"replayLate", @"rateFastWin"]) { // these read every domain
               id v = [NSUserDefaults.standardUserDefaults objectForKey:k];
               if (v) logLine("settings: %s %s (test)", k.UTF8String, [v description].UTF8String);
           } }
+        if (!gSet.genEdgeGuard) logLine("settings: genedgeguard 0 (command line, this run only)");
         if (gSet.genModel) logLine("settings: frame generator %d%s%s", gSet.genModel.load(), *framegen::modelNote() ? ", " : "", framegen::modelNote());
         if (gArgs.listDevices) { listDevices(); return 0; }
         NSApplication *app = NSApplication.sharedApplication;

@@ -118,7 +118,10 @@ the hud lock (`fsLockUpdate`, `fsNvFixLock` and their helpers in `resources/Shad
 `shaders/PushHudLockUpdate.hlsl` and `shaders/PushHudLockCompose.hlsl` of pushfps
 (https://github.com/DosukaSOL/PushFPS, commit 3be641ca70f8179838cef4a8ff6cc3117664d185). changed for meyra on
 2026-11-22: fragment passes instead of compute passes, the frames are read as two-plane ycbcr, the tolerance is a
-setting, and the compose step is appended to the pass that already repairs generated frames. both files carry:
+setting, and the compose step is appended to the pass that already repairs generated frames. the same still rule
+(how long a pixel stayed the same, its held contrast, the two smoothsteps that make a lock, and the 3×3 lock where a
+still pixel, or a still neighbour, has an edge) is restated a second time, at half size, for keep still things out of the
+search in `src/blocks.mm` (2026-12-11). the two pushfps files carry:
 
 Copyright (C) 2026 DosukaSOL and the PushFPS contributors. Part of PushFPS, a modified version of Veyra.
 
@@ -313,6 +316,24 @@ SPDX-License-Identifier: LGPL-3.0-or-later
   1.2.2's presenter (same project and licence): step back to the earliest schedule that still holds once the output
   has settled later than it needs, and let a made frame give up its refresh rather than push a real one to the next.
   no zerofg code is included; written from a description of the method.
+- **on-screen probe** (`src/probe.h`, `src/probe.mm`, hidden `-probe 1`) follows the output probe of macframegen
+  (https://github.com/KyleCurtisBiz/MacFrameGen, mit; another project than the macframegen credited above): the app
+  captures its own window through screencapturekit at a small size and counts the complete frames the window server
+  delivers, and their spacing. written from a description of the method; the picture test, the gap rules, the frame
+  log join and the code are meyra's own. no macframegen code is included.
+- **log where frames wait** (`presentStats`, `src/waits.h`, `src/waits.mm`, hidden `-injectStall`) and **keep capture
+  on time under load** (`rtCapture`, `src/rtcap.h`, `src/rtcap.mm`) follow methods of protium
+  (https://github.com/0xLeathery/protium, gpl-3.0-or-later; for the second, the code is in its wine fork's server
+  thread, https://github.com/0xLeathery/protium-wine, lgpl-2.1-or-later). log where frames wait: a present's gpu end
+  set against its presented time, a histogram of the refreshes between frames shown, the most presents out at once,
+  the process's runnable time less its cpu time as the time it waited for a core, and diagnostics checked against
+  stalls put in on purpose; known from a study of that project. the commit -> gpu start split, the hole verdicts, the
+  window's state and the code are meyra's own. keep capture on time: putting a thread in the real-time band with a
+  short budget sized to its burst (protium does it for wine's server thread; choosing the capture card's callback
+  thread is meyra's). protium also sets timeshare off and a raised importance first; on macos 27.2, measured in a
+  command-line process and not in the app, that had no effect, so meyra leaves it out. written from a description of the
+  method and the sdk headers; the numbers, the read-back on every call and the rules for giving up are meyra's own. no
+  protium code is included in either.
 - **skip only after a lasting backlog** (`src/renderer.mm`) follows the idea of the frame pacer in moonlight
   (https://github.com/moonlight-stream/moonlight-qt, gpl-3.0): a frame is dropped to catch up only when the queue
   has stayed behind over a window of time, not at the first late frame. no moonlight code is included.
@@ -327,11 +348,26 @@ SPDX-License-Identifier: LGPL-3.0-or-later
   time, which is their number. they were written from a study that read macframegen's source and parts of
   metalgoose's; the planner and the path are meyra's own, no code of either is included. (the stability blend is ported
   metalgoose code, see "metalgoose stability blend" above.)
+- **line up with the screen's refresh** (`src/phase.h`, `src/renderer.mm`) follows an idea of metalgoose
+  (https://github.com/Stallion77RepoOfficial/MetalGoose, gpl-3.0): choose the presenter's delay against the screen's
+  refresh, so the moments the screen takes a frame stay clear of the steps between scheduled frames. known from a
+  published description of it only; meyra's rule (a frame due just before a refresh waits until just after it,
+  only where a frame spans a whole two or more refreshes) and its numbers are its own, no metalgoose code is included.
 - **real frames, blend in-betweens** (the output rate's snap and time blend): showing the real frame when a slot lands
   near one is the idea of lossless scaling's `real_timestamp_tolerance` (closed source, known from a forum post) and of
   openduckframe's `reuseSources` (https://github.com/Jun-Rex/OpenDuckFrame, mit; the study spot-checked its
   `SPRateSchedule.hpp`); the in-betweens as a cross-fade of the two real frames by time is how mpv's interpolation and
   most players blend. the thresholds and the code are meyra's own.
+- **apple's generator makes every in-between frame** (`genMulti`, `src/framegen.mm`): asking apple's interpolator for
+  1/4, 1/2 and 3/4 of a gap in one call, with the session made for two in-betweens, follows what three projects
+  describe: metalgoose (https://github.com/Stallion77RepoOfficial/MetalGoose, gpl-3.0: one call for all three against
+  three calls), the other project named macframegen (https://github.com/KyleCurtisBiz/MacFrameGen, mit; the one
+  credited for the on-screen probe, not the PabloVSouza one credited for the block generator: three frames a pair in
+  its research tool) and omerdikyol's fork of it
+  (https://github.com/omerdikyol/MacFrameGen, mit: a 120 fps mode, three frames a pair at 720p). known from a study of
+  them; no code of any is included. handing each frame on as it comes out, the snapping of slots to the quarters, the
+  drop rule and the first-calls check are meyra's own, and so are the measurements (the quarters cost about two
+  middles, all three about three).
 - **newer block generator switches** (`src/blocks.mm`: find small fast things, go soft where the match is bad, take one
   side, steady, keep the followed character whole, show a real frame across a cut, made frames as sharp as real ones)
   build on the methods above, and three of them follow further zerofg methods (see above): go soft where the match is
@@ -342,6 +378,13 @@ SPDX-License-Identifier: LGPL-3.0-or-later
   credited, by its own means (a cost z-buffer over the pair, smoothed). the sharper resampling is the keys cubic at
   a = -0.75, a textbook kernel. find small fast things, keep the followed character whole and the detail step are
   meyra's own. the thresholds and the code are meyra's own; no code of another project is included.
+- **keep still things out of the search** (`src/blocks.mm`, genHudErase) follows a method described for veyra nrvideo
+  2.2.5 (https://github.com/Likely7/Veyra-NRVideo, gpl-3.0-only) and pushfps (https://github.com/DosukaSOL/PushFPS,
+  gpl-3.0): still pixels are taken out of both frames before the generator looks at them, filled in from around, and
+  the real ones are put back after. that method is known from their release notes and readme only; neither project's
+  code was read for it. the still rule is the exception: it is hud lock's, a port of pushfps's shaders (see "pushfps
+  live hud lock"), restated in `src/blocks.mm`. the closing of hollow pieces, the grow, the gate on pixels that
+  change, the push-pull fill and the rest of the code are meyra's own.
 - **bring back detail from the real frames** (`src/detail.mm`) follows the method of playglide
   (https://github.com/eliosxie/PlayGlide, gpl-3.0): apple's interpolator works on a small copy and its middle frame
   is enlarged; media engine motion vectors between the two small frames (16×16 blocks, multi-pass search, as playglide
@@ -353,6 +396,13 @@ SPDX-License-Identifier: LGPL-3.0-or-later
   size frames match along them, the form of the still test (the tile's refined vector, how much worse no motion
   fits the tile, then each pixel's difference), the order and structure of the shaders, and the numbers, tuned on
   meyra's test clips.
+- **metalfx with motion vectors** (`src/mfxgen.mm`, generator 4) follows the method of metalgoose
+  (https://github.com/Stallion77RepoOfficial/MetalGoose, gpl-3.0): apple's metalfx frame interpolator, fed with motion
+  vectors the media engine measures between the two real frames (multi-pass search), enlarged to one per pixel, and a
+  flat depth, its history warmed up before the first frame. written from a description of the method in a study,
+  the sdk headers and measurements here; no metalgoose code is included. the block size, y cb cr through the colour
+  channels as they are, priming a new or broken history with the older frame twice and no motion, the check on a
+  known motion at start, and the test for a frame handed back unchanged are meyra's own.
 - **side bars** (`src/sidefill.mm`, `src/canvas.mm`, `src/letterbox.mm`): the glow follows the ambient modes of players
   and tvs (blurred, dimmed, time-smoothed edge fill), and blurrier and darker further out as the papers on foveated
   video extrapolation describe (avraham and schechner, ieee jstsp 2011; aides et al., iccp 2011). the glow with past

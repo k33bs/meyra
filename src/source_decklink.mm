@@ -11,6 +11,7 @@
 #include "audio.h"
 #include "common.h"
 #include "renderer.h"
+#include "rtcap.h"
 #include <atomic>
 #include <memory>
 
@@ -183,6 +184,7 @@ public:
         *alive_ = false;
         if (in_) {
             in_->StopStreams();
+            rtcap::release(); // the callbacks are over and the sdk's objects still there: its thread gets its own policy back
             if (audioOn_) in_->DisableAudioInput();
             in_->DisableVideoInput();
             in_->SetCallback(nullptr);
@@ -191,6 +193,7 @@ public:
         }
         if (dl_) { dl_->Release(); dl_ = nullptr; }
         if (pool_) { CVPixelBufferPoolRelease(pool_); pool_ = NULL; }
+        rtcap::release(); // again when there was no input (nothing held: nothing done)
     }
 
     HRESULT VideoInputFormatChanged(BMDVideoInputFormatChangedEvents, IDeckLinkDisplayMode *m, BMDDetectedVideoInputFormatFlags f) override {
@@ -236,6 +239,7 @@ public:
     }
 
     HRESULT VideoInputFrameArrived(IDeckLinkVideoInputFrame *fr, IDeckLinkAudioInputPacket *ap) override {
+        rtcap::Scope rt(gSet.rtCapture, dur_.load(), pix_.load() != bmdFormat8BitYUV); // keep capture on time: off, nothing
         double now = nowSec();
         bool nosig = fr && (fr->GetFlags() & bmdFrameHasNoInputSource);
         if (ap && audioOn_) {

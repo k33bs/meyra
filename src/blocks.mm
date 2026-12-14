@@ -4,7 +4,12 @@
 //
 // the method (block matching on the frame in between, coarse to fine, a per-pixel choice among a few vectors, a 3x3
 // vector medoid) follows macframegen; the whole picture's shift as a start for fast pans, and taking the side that
-// fits where the two frames disagree, follow zerofg. see THIRD_PARTY_NOTICES.md. written for meyra, its own numbers
+// fits where the two frames disagree, follow zerofg. taking still pixels out of both frames before the search and
+// putting them back after (genHudErase) follows the method described for veyra nrvideo and pushfps; its still rule is
+// hud lock's (from pushfps). see THIRD_PARTY_NOTICES.md. the still rule (stillUp and lockMap) is ported from PushFPS
+// (github.com/DosukaSOL/PushFPS, shaders/PushHudLockUpdate.hlsl and PushHudLockCompose.hlsl at commit 3be641ca,
+// GPL-3.0-or-later, Copyright (C) 2026 DosukaSOL and the PushFPS contributors; see THIRD_PARTY_NOTICES.md), restated
+// from hud lock's port in resources/Shaders.metal. the rest written for meyra, its own numbers
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "blocks.h"
@@ -580,6 +585,172 @@ kernel void fallCount(device atomic_uint *n [[buffer(0)]], texture2d<float> prev
 }
 )M";
 
+static NSString *const kEraseSrc = @R"M(
+// genHudErase: still pixels out of both frames before the search and the warp, filled from around, put back after
+constant float kStillRise = 0.06f, kStillFade = 0.97f;
+struct SU { float tol; int fresh, haveLast; };
+// the still state per level 1 pixel: r how long it stayed the same (0..1), g its contrast, held and fading. last: cur's
+// level 1 luma for the next pair (a pair that was skipped still counts as change)
+kernel void stillUp(texture2d<float, access::write> dst [[texture(0)]], texture2d<float, access::write> lastOut [[texture(1)]],
+                    texture2d<float, access::read> st [[texture(2)]], texture2d<float, access::read> pY [[texture(3)]],
+                    texture2d<float, access::read> cY [[texture(4)]], texture2d<float, access::read> pC [[texture(5)]],
+                    texture2d<float, access::read> cC [[texture(6)]], texture2d<float, access::read> last [[texture(7)]],
+                    constant SU &p [[buffer(7)]], uint2 gid [[thread_position_in_grid]]) {
+    int2 hi = int2(cY.get_width(), cY.get_height()) - 1;
+    float y = cY.read(gid).r;
+    float2 dc = fabs(cC.read(gid).rg - pC.read(gid).rg);
+    float ch = max(fabs(y - pY.read(gid).r) * (255.0f / 219.0f), max(dc.x * 2.11f, dc.y * 1.79f)); // about the largest rgb change
+    if (p.haveLast) ch = max(ch, fabs(pY.read(gid).r - last.read(gid).r) * (255.0f / 219.0f));
+    float con = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 o = int2(gid) + int2(k == 0 ? 1 : k == 1 ? -1 : 0, k == 2 ? 1 : k == 3 ? -1 : 0);
+        con = max(con, fabs(y - cY.read(uint2(clamp(o, int2(0), hi))).r) * (255.0f / 219.0f));
+    }
+    float2 v = p.fresh ? float2(0) : st.read(gid).rg;
+    bool same = ch < p.tol;
+    v.x = same ? v.x + (1 - v.x) * kStillRise : 0;
+    v.y = same ? max(con, v.y * kStillFade) : con;
+    dst.write(float4(v, 0, 0), gid);
+    lastOut.write(float4(y), gid);
+}
+static float stillOf(float2 v) { return smoothstep(0.80f, 0.95f, v.x); }
+static float edgeOf(float2 v) { return smoothstep(0.04f, 0.10f, v.y); }
+// locked as hud lock has it: still, and it or a still neighbour has an edge
+kernel void lockMap(texture2d<float, access::write> dst [[texture(0)]], texture2d<float, access::read> st [[texture(1)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+    int2 hi = int2(st.get_width(), st.get_height()) - 1;
+    float s = stillOf(st.read(gid).rg), e = 0;
+    if (s > 0)
+        for (int k = 0; k < 9; k++) {
+            float2 v = st.read(uint2(clamp(int2(gid) + int2(k % 3 - 1, k / 3 - 1), int2(0), hi))).rg;
+            e = max(e, edgeOf(v) * stillOf(v));
+        }
+    dst.write(float4(s * e), gid);
+}
+// the largest lock in each 8x8 block
+kernel void lockPool(texture2d<float, access::write> dst [[texture(0)]], texture2d<float, access::read> l [[texture(1)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+    uint2 lo = gid * 8, hi = min(lo + 8, uint2(l.get_width(), l.get_height()));
+    float m = 0;
+    for (uint y = lo.y; y < hi.y; y++) for (uint x = lo.x; x < hi.x; x++) m = max(m, l.read(uint2(x, y)).r);
+    dst.write(float4(m), gid);
+}
+// what to take out before the grow: locked, still pixels near a lock (closes hollow pieces: the flat inside of a box),
+// the marked areas
+struct MK { float4 rect[8]; int n; float aLo, aHi; int grow; };
+kernel void maskPre(texture2d<float, access::write> dst [[texture(0)]], texture2d<float, access::read> l [[texture(1)]],
+                    texture2d<float, access::read> st [[texture(2)]], texture2d<float, access::read> pool [[texture(3)]],
+                    constant MK &p [[buffer(7)]], uint2 gid [[thread_position_in_grid]]) {
+    int2 ph = int2(pool.get_width(), pool.get_height()) - 1, c = int2(gid / 8);
+    float near = 0;
+    for (int k = 0; k < 9; k++) near = max(near, pool.read(uint2(clamp(c + int2(k % 3 - 1, k / 3 - 1), int2(0), ph))).r);
+    float m = max(l.read(gid).r, near > 0.5f ? stillOf(st.read(gid).rg) : 0.0f);
+    float2 q = float2(gid) + 0.5f;
+    for (int i = 0; i < p.n; i++) if (all(q >= p.rect[i].xy) && all(q < p.rect[i].zw)) m = 1;
+    dst.write(float4(m), gid);
+}
+// grown by p.grow px each way (dst), and that only where the two frames agree (gated): a thing that moves is never
+// taken out. full size pixels gate themselves (fillY, putBack), level 1 and the fill's chroma take gated
+// n: how many level 1 pixels are taken out (gated over a half), counted once a simdgroup, for the overlay
+kernel void maskOut(texture2d<float, access::write> dst [[texture(0)]], texture2d<float, access::write> gated [[texture(1)]],
+                    texture2d<float, access::read> pre [[texture(2)]],
+                    texture2d<float, access::read> pY [[texture(3)]], texture2d<float, access::read> cY [[texture(4)]],
+                    device atomic_uint *n [[buffer(0)]], constant MK &p [[buffer(7)]], uint2 gid [[thread_position_in_grid]]) {
+    int2 hi = int2(pre.get_width(), pre.get_height()) - 1;
+    float m = 0;
+    for (int y = -p.grow; y <= p.grow; y++)
+        for (int x = -p.grow; x <= p.grow; x++) m = max(m, pre.read(uint2(clamp(int2(gid) + int2(x, y), int2(0), hi))).r);
+    float g = m * (1 - smoothstep(p.aLo, p.aHi, fabs(pY.read(gid).r - cY.read(gid).r)));
+    dst.write(float4(m), gid);
+    gated.write(float4(g), gid);
+    uint out = simd_sum(g > 0.5f ? 1u : 0u);
+    if (simd_is_first()) atomic_fetch_add_explicit(n, out, memory_order_relaxed);
+}
+constant float kAgreeLo = 2.0f / 255, kAgreeHi = 6.0f / 255;
+// the paste-back's gate starts where the fill's ends: every pixel the fill touched (under 6 levels apart) goes back
+// whole. sharing the fill's gate left (1 - k) of a made frame warped from k of the fill in a hud that flickers by 3 to
+// 4 levels (up to 72 levels off). past 10 apart a pixel moves and the made frame keeps it
+constant float kPutLo = 6.0f / 255, kPutHi = 10.0f / 255;
+// the fill, push-pull: weighted means up a pyramid (weight 1 - m), then down again, a level taking the coarser one
+// where it has no weight of its own
+kernel void pull0(texture2d<float, access::write> dA [[texture(0)]], texture2d<float, access::write> dB [[texture(1)]],
+                  texture2d<float, access::read> yA [[texture(2)]], texture2d<float, access::read> yB [[texture(3)]],
+                  texture2d<float, access::read> cA [[texture(4)]], texture2d<float, access::read> cB [[texture(5)]],
+                  texture2d<float, access::read> m [[texture(6)]], uint2 gid [[thread_position_in_grid]]) {
+    float k = 1 - m.read(gid).r;
+    dA.write(float4(yA.read(gid).r, cA.read(gid).rg, 1) * k, gid);
+    dB.write(float4(yB.read(gid).r, cB.read(gid).rg, 1) * k, gid);
+}
+kernel void pullUp(texture2d<float, access::write> dA [[texture(0)]], texture2d<float, access::write> dB [[texture(1)]],
+                   texture2d<float> sA [[texture(2)]], texture2d<float> sB [[texture(3)]], uint2 gid [[thread_position_in_grid]]) {
+    dA.write(sA.sample(tween, float2(gid * 2 + 1)), gid);
+    dB.write(sB.sample(tween, float2(gid * 2 + 1)), gid);
+}
+static float4 pushOne(float4 a, texture2d<float> up, uint2 gid, int top) {
+    float3 own = a.w > 0 ? a.xyz / a.w : float3(0.5f);
+    float3 u = top ? float3(0.5f) : up.sample(tween, (float2(gid) + 0.5f) * 0.5f).xyz;
+    float c = top ? (a.w > 0 ? 1.0f : 0.0f) : saturate(2 * a.w);
+    return float4(mix(u, own, c), 1);
+}
+kernel void pushDown(texture2d<float, access::write> dA [[texture(0)]], texture2d<float, access::write> dB [[texture(1)]],
+                     texture2d<float, access::read> pA [[texture(2)]], texture2d<float, access::read> pB [[texture(3)]],
+                     texture2d<float> uA [[texture(4)]], texture2d<float> uB [[texture(5)]],
+                     constant int &top [[buffer(7)]], uint2 gid [[thread_position_in_grid]]) {
+    dA.write(pushOne(pA.read(gid), uA, gid, top), gid);
+    dB.write(pushOne(pB.read(gid), uB, gid, top), gid);
+}
+// level 1: the frame's own values where nothing is taken out, the coarser fill by m. into the search's level 1 and the
+// erased chroma
+kernel void push0(texture2d<float, access::write> oyA [[texture(0)]], texture2d<float, access::write> ocA [[texture(1)]],
+                  texture2d<float, access::write> oyB [[texture(2)]], texture2d<float, access::write> ocB [[texture(3)]],
+                  texture2d<float, access::read> yA [[texture(4)]], texture2d<float, access::read> cA [[texture(5)]],
+                  texture2d<float, access::read> yB [[texture(6)]], texture2d<float, access::read> cB [[texture(7)]],
+                  texture2d<float, access::read> m [[texture(8)]], texture2d<float> uA [[texture(9)]], texture2d<float> uB [[texture(10)]],
+                  uint2 gid [[thread_position_in_grid]]) {
+    float k = m.read(gid).r;
+    float2 q = (float2(gid) + 0.5f) * 0.5f;
+    float3 a = float3(yA.read(gid).r, cA.read(gid).rg), b = float3(yB.read(gid).r, cB.read(gid).rg);
+    if (k > 0) { a = mix(a, uA.sample(tween, q).xyz, k); b = mix(b, uB.sample(tween, q).xyz, k); }
+    oyA.write(float4(a.x), gid); ocA.write(float4(a.yz, 0, 0), gid);
+    oyB.write(float4(b.x), gid); ocB.write(float4(b.yz, 0, 0), gid);
+}
+// full size luma for the warp: the level 1 fill by the mask, read between pixels, where the two frames agree here
+kernel void fillY(texture2d<float, access::write> dA [[texture(0)]], texture2d<float, access::write> dB [[texture(1)]],
+                  texture2d<float, access::read> yA [[texture(2)]], texture2d<float, access::read> yB [[texture(3)]],
+                  texture2d<float> fA [[texture(4)]], texture2d<float> fB [[texture(5)]], texture2d<float> m [[texture(6)]],
+                  uint2 gid [[thread_position_in_grid]]) {
+    float2 q = (float2(gid) + 0.5f) * 0.5f;
+    float k = m.sample(tween, q).r, a = yA.read(gid).r, b = yB.read(gid).r;
+    if (k > 0) k *= 1 - smoothstep(kAgreeLo, kAgreeHi, fabs(a - b));
+    dA.write(float4(k > 0 ? mix(a, fA.sample(tween, q).r, k) : a), gid);
+    dB.write(float4(k > 0 ? mix(b, fB.sample(tween, q).r, k) : b), gid);
+}
+// after the made frame: what was taken out goes back, the two real frames mixed by t. the made frame comes from scratch
+// planes (made / madeC) and every pixel is written out: dst is never read, so no read-write texture is needed (rg8 has
+// no read-write form on any tier)
+kernel void putBack(texture2d<float, access::write> outY [[texture(0)]], texture2d<float, access::write> outC [[texture(1)]],
+                    texture2d<float, access::read> pY [[texture(2)]], texture2d<float, access::read> cY [[texture(3)]],
+                    texture2d<float, access::read> pC [[texture(4)]], texture2d<float, access::read> cC [[texture(5)]],
+                    texture2d<float> m [[texture(6)]],
+                    texture2d<float, access::read> made [[texture(8)]], texture2d<float, access::read> madeC [[texture(9)]],
+                    constant float &t [[buffer(7)]], uint2 gid [[thread_position_in_grid]]) {
+    float2 cq = float2(gid) + 0.5f;
+    float sp = 0, sc = 0; // the 2x2 means: level 1's luma, which the fill's chroma was gated by
+    for (int i = 0; i < 4; i++) {
+        uint2 at = gid * 2 + uint2(i % 2, i / 2);
+        float y = made.read(at).r, a = pY.read(at).r, b = cY.read(at).r;
+        sp += a; sc += b;
+        float w = m.sample(tween, cq + float2(float(i % 2) - 0.5f, float(i / 2) - 0.5f) * 0.5f).r;
+        if (w > 0) w *= 1 - smoothstep(kPutLo, kPutHi, fabs(a - b));
+        outY.write(float4(w > 0 ? mix(y, mix(a, b, t), w) : y), at);
+    }
+    float k = m.read(gid).r;
+    if (k > 0) k *= 1 - smoothstep(kPutLo, kPutHi, fabs(sp - sc) * 0.25f);
+    float2 c = madeC.read(gid).rg;
+    outC.write(float4(k > 0 ? mix(c, mix(pC.read(gid).rg, cC.read(gid).rg, t), k) : c, 0, 0), gid);
+}
+)M";
+
 // the numbers were picked on 60 fps game footage, the middle of n and n+2 against the real n+1 (2026-11-25)
 static const int kTopMax = 160;          // the top level is the first one at most this wide (1080p: 120, a pixel there is 16)
 static const int kRangeTop = 10;         // top level: zero +-10 px there, so +-160 px a frame at 1080p without genShift
@@ -594,7 +765,7 @@ static const float kZeroSearch = 0.0015f; // search: zero's cost less this (a st
 static const float kCellShare = 0.85f, kZeroShare = 0.5f;
 // kStill: zero takes the place when its cost is under 0.02 and at most 0.002 over the holder's, and the 4x4 around has
 // a mean deviation over 0.01 (texture). kBand: from a pick cost of 0.03, at most 2 px off where it lands, 3 passes.
-// both from the made-up followed characters (blocktest -follow), see edges-report.md, round 2
+// both from the made-up followed characters (blocktest -follow)
 static const float kStillTie = 0.02f, kStillGap = 0.002f, kStillTex = 0.01f;
 static const float kBandOver = 0.03f, kBandTol = 2;
 static const int kBandSteps = 4, kBandPasses = 3;
@@ -626,9 +797,17 @@ static const float kApartLo = 0.1f, kApartHi = 0.25f;
 // 1 and more went past the real frames (1.06+) and lost psnr. the clips: hf 0.87-0.91 -> 0.98-1.03, psnr -0.15 db
 static const float kDetailGain = 0.75f, kDetailCrisp = 0.45f;
 // kSides: a side gives way from 0.005 of match cost worse than what holds its spot, fully at 0.02; smoothed once over
-// 5x5 points 2 chroma px apart, vectors within about 4 px counting. see edges-report.md, "sides"
+// 5x5 points 2 chroma px apart, vectors within about 4 px counting
 static const float kOwnLo = 0.005f, kOwnHi = 0.02f, kOwnSig = 4;
 static const int kOwnStep = 2;
+
+// genHudErase: the still rule is hud lock's (a change under 0.02 of the rgb range counts as the same; the shader has its
+// rise 0.06, fade 0.97 and the smoothsteps), its mask grown by kEraseGrow level 1 px (4 full px: the edge of a hud
+// never counts as still, the scenery bleeds into its chroma) and gated where the frames differ by 2 to 6 levels. picked
+// on test clips with a fixed hud panned up to 48 px a pair: scenery within 32 px of the hud +1.2 to
+// +1.4 db, the hud exact, also one that flickers by up to the still rule's 0.02 (about 4 levels) a frame; a closing of 3x3 blocks of 8 (in maskPre) puts back the flat inside of a box the lock misses
+static const float kEraseTol = 0.02f, kEraseAgreeLo = 2.0f / 255, kEraseAgreeHi = 6.0f / 255;
+static const int kEraseGrow = 2;
 
 struct Lv { int32_t rBlend, rNear, rZero; float step, toFull, lam, zeroBonus; int32_t rRaw, rWide; float wideOver, edge; };
 struct GP { int32_t range; float scale; };
@@ -667,6 +846,21 @@ static struct {
     bool sides = false;                    // gS.side is this pair's (solved with kSides)
     // measure: its two kernels (kept over stop(), as the others), the buffers read back, what was read
     id<MTLComputePipelineState> probe, fallCount;
+    // genHudErase: its library and kernels (first use), the still state (two in turns) and cur's level 1 luma (the same),
+    // the lock, its 8x8 blocks, the mask before and after the grow, the fill's two pyramids, the erased planes
+    id<MTLLibrary> eLib;
+    id<MTLComputePipelineState> stillUp, lockMap, lockPool, maskPre, maskOut, pull0, pullUp, pushDown, push0, fillY, putBack;
+    id<MTLTexture> est[2], elast[2], elock, epool, epre, emask, eY[2], eC[2];
+    std::vector<id<MTLTexture>> epp, eff, eppB, effB;
+    id<MTLTexture> espare; // level 1 scratch for the second frame
+    id<MTLTexture> eOutY, eOutC; // the made frame before putBack (full size luma, chroma)
+    int eAt = 0;           // which of est / elast is the newer
+    bool eFresh = true;    // start the state over (first use, after the switch was off)
+    bool eHaveLast = false;
+    bool erased = false;   // the held pair (or the last generate) was erased: frames take eY / eC and put back
+    id<MTLBuffer> eN;      // the count maskOut makes, shared
+    CVPixelBufferRef ePrev = NULL, eCur = NULL; // the last pair stepped, compared only (not held), with their surfaces'
+    uint64_t eSeed[2] = {0, 0};                 // ids and write counts: the same pair again does not step (a new or rewritten buffer does)
     id<MTLBuffer> probeOut, fallN;         // a float4 per cell; a count per frame
     Figures fig = {};
     bool figOk = false;
@@ -676,12 +870,16 @@ static struct {
 static const int kFallMax = 16;
 static std::atomic<bool> gMeasure{false};
 
+static std::atomic<float> gErased{-1}; // erasedShare()
+static std::atomic<bool> gEraseFailed{false}; // genHudErase could not be set up: off until the next start (stop() clears it). read on main
 static std::atomic<bool> gRefused{false};
 static os_unfair_lock gWhyLock = OS_UNFAIR_LOCK_INIT;
 static std::string gWhy;
 
 double lastGpuMs() { return gS.gpuMs; }
 float lastUnfit() { return gS.whole ? -gS.unfitShare : gS.unfitShare; }
+float erasedShare() { return gErased; }
+bool eraseFailed() { return gEraseFailed; }
 void measure(bool on) { gMeasure = on; }
 bool measuring() { return gMeasure; }
 bool lastFigures(Figures &f) { bool ok = gMeasure && gS.figOk; if (ok) f = gS.fig; return ok; }
@@ -702,7 +900,7 @@ static void letGo() {
     gS.heldKeep.clear();
     for (CVPixelBufferRef &pb : gS.held) { if (pb) CFRelease(pb); pb = NULL; }
     gS.heldY[0] = gS.heldY[1] = gS.heldC[0] = gS.heldC[1] = nil;
-    gS.solved = gS.vecOwn = gS.sides = false;
+    gS.solved = gS.vecOwn = gS.sides = gS.erased = false;
 }
 
 void release() { letGo(); gS.whole = false; }
@@ -714,6 +912,10 @@ void stop() {
     gS.cost = gS.owner = gS.unfitN = nil;
     gS.probeOut = gS.fallN = nil; gS.figOk = false; gS.fallFrames = 0;
     gS.whole = false;
+    gS.est[0] = gS.est[1] = gS.elast[0] = gS.elast[1] = gS.elock = gS.epool = gS.epre = gS.emask = nil;
+    gS.eY[0] = gS.eY[1] = gS.eC[0] = gS.eC[1] = nil; gS.epp.clear(); gS.eff.clear(); gS.eppB.clear(); gS.effB.clear(); gS.espare = gS.eOutY = gS.eOutC = nil;
+    gS.eFresh = true; gS.eHaveLast = false; gS.eN = nil; gS.ePrev = gS.eCur = NULL; gErased = -1;
+    gEraseFailed = false; // the next start sets it up again (its vectors are cleared above, so nothing piles up)
     if (gS.cache) CVMetalTextureCacheFlush(gS.cache, 0);
     gS.up = false;
 }
@@ -748,14 +950,21 @@ static bool fits(CVPixelBufferRef pb) {
 }
 
 // the motion for a pair: pyramids, the picture's shift, the search level by level, the fill, the pick into gS.vec
-static void encodeSolve(id<MTLComputeCommandEncoder> e, id<MTLTexture> prevY, id<MTLTexture> curY, bool shift, int how) {
+static void encodeErase(id<MTLComputeCommandEncoder> e, id<MTLTexture> prevY, id<MTLTexture> curY, id<MTLTexture> prevC, id<MTLTexture> curC, bool again);
+static void encodeSolve(id<MTLComputeCommandEncoder> e, id<MTLTexture> prevY, id<MTLTexture> curY, bool shift, int how,
+                        id<MTLTexture> prevC = nil, id<MTLTexture> curC = nil, bool again = false) {
     bool small = how & kSmall, sides = how & kSides;
     int levels = (int)gS.pa.size(), top = levels - 1;
-    for (int i = 0; i < levels; i++)
+    bool er = (how & kErase) && prevC && curC;
+    if (!er) { gS.eFresh = true; gS.eHaveLast = false; gS.ePrev = gS.eCur = NULL; }
+    gS.erased = er;
+    for (int i = 0; i < levels; i++) {
         for (auto [to, from] : {std::pair{gS.pa[i], i ? gS.pa[i - 1] : prevY}, std::pair{gS.pb[i], i ? gS.pb[i - 1] : curY}}) {
             [e setTexture:to atIndex:0]; [e setTexture:from atIndex:1];
             run(e, gS.halve, to.width, to.height);
         }
+        if (i == 0 && er) encodeErase(e, prevY, curY, prevC, curC, again); // level 1 and the full planes erased, the rest from them
+    }
     if (shift) {
         GP gp = {kShiftRange, (float)(2 << top)};
         [e setComputePipelineState:gS.shiftCost];
@@ -821,8 +1030,22 @@ static void encodeSolve(id<MTLComputeCommandEncoder> e, id<MTLTexture> prevY, id
 }
 
 // one frame at t from gS.vec and the pair's planes
+static void encodeFrame0(id<MTLComputeCommandEncoder> e, id<MTLTexture> const pair[4], id<MTLTexture> outY, id<MTLTexture> outC,
+                         float t, int how, bool doubt);
+// erased: the warp reads the erased planes, and what was taken out goes back after
 static void encodeFrame(id<MTLComputeCommandEncoder> e, id<MTLTexture> const pair[4], id<MTLTexture> outY, id<MTLTexture> outC,
                         float t, int how, bool doubt) {
+    if (!gS.erased) { encodeFrame0(e, pair, outY, outC, t, how, doubt); return; }
+    id<MTLTexture> ep[4] = {gS.eY[0], gS.eC[0], gS.eY[1], gS.eC[1]};
+    encodeFrame0(e, ep, gS.eOutY, gS.eOutC, t, how, doubt);
+    [e setTexture:outY atIndex:0]; [e setTexture:outC atIndex:1];
+    [e setTexture:pair[0] atIndex:2]; [e setTexture:pair[2] atIndex:3]; [e setTexture:pair[1] atIndex:4]; [e setTexture:pair[3] atIndex:5];
+    [e setTexture:gS.emask atIndex:6]; [e setTexture:gS.eOutY atIndex:8]; [e setTexture:gS.eOutC atIndex:9];
+    [e setBytes:&t length:sizeof t atIndex:7];
+    run(e, gS.putBack, outC.width, outC.height);
+}
+static void encodeFrame0(id<MTLComputeCommandEncoder> e, id<MTLTexture> const pair[4], id<MTLTexture> outY, id<MTLTexture> outC,
+                         float t, int how, bool doubt) {
     MP mp = {{(float)gS.w, (float)gS.h}, kSideSig, kSideFloor, t, doubt, (how & kRelook) != 0, (how & kTimeBlend) != 0,
              (how & kFallback) != 0, kApartLo, kApartHi, (how & kSides) != 0 && gS.sides, (how & kNear) != 0, (how & kCrisp) != 0,
              (how & kDetail) != 0, (how & kMean) != 0};
@@ -866,9 +1089,12 @@ static void readProbe() {
     gS.fig = {x[n / 2], y[n / 2], (float)(len / n), (float)(err / n), (float)(bad / n)};
     gS.figOk = true;
 }
-// the fallback's weight at t for frame i of a frames() round, counted into gS.fallN[i]. the mixer's own numbers
+// the fallback's weight at t for frame i of a frames() round, counted into gS.fallN[i]. the mixer's own numbers: with
+// still things out it warped the erased planes, so those are read here too
 static MTLSize fallGrid() { return MTLSizeMake((gS.vec.width + 3) / 4, (gS.vec.height + 3) / 4, 1); }
-static void encodeFall(id<MTLComputeCommandEncoder> e, id<MTLTexture> const pair[4], float t, int how, int i) {
+static void encodeFall(id<MTLComputeCommandEncoder> e, id<MTLTexture> const held[4], float t, int how, int i) {
+    id<MTLTexture> pair[4] = {held[0], held[1], held[2], held[3]};
+    if (gS.erased) { pair[0] = gS.eY[0]; pair[1] = gS.eC[0]; pair[2] = gS.eY[1]; pair[3] = gS.eC[1]; }
     MP mp = {{(float)gS.w, (float)gS.h}, kSideSig, kSideFloor, t, 0, (how & kRelook) != 0, 0, 1, kApartLo, kApartHi, 0, 0,
              (how & kCrisp) != 0, 0, (how & kMean) != 0};
     [e setBuffer:gS.fallN offset:i * sizeof(uint32_t) atIndex:0];
@@ -888,9 +1114,121 @@ static bool finish(id<MTLCommandBuffer> cb) {
     return ok;
 }
 
+static id<MTLTexture> image(int w, int h, MTLPixelFormat f, MTLStorageMode m);
+// genHudErase: its kernels (the main source with its own after it, so the main library stays as it was) and memory,
+// on first use
+static bool eraseReady() {
+    std::atomic<bool> &failed = gEraseFailed;
+    if (failed) return false;
+    if (!gS.eLib) {
+        NSError *err = nil;
+        id<MTLLibrary> lib = [gS.dev newLibraryWithSource:[kKernels stringByAppendingString:kEraseSrc] options:nil error:&err];
+        auto ps = [&](NSString *n) -> id<MTLComputePipelineState> { id<MTLFunction> f = [lib newFunctionWithName:n]; return f ? [gS.dev newComputePipelineStateWithFunction:f error:nil] : nil; };
+        id<MTLComputePipelineState> k[11] = {ps(@"stillUp"), ps(@"lockMap"), ps(@"lockPool"), ps(@"maskPre"), ps(@"maskOut"), ps(@"pull0"), ps(@"pullUp"), ps(@"pushDown"), ps(@"push0"), ps(@"fillY"), ps(@"putBack")};
+        for (auto p : k) if (!p) { failed = true; logLine("block generator: erase kernels: %s", err ? err.localizedDescription.UTF8String : "a kernel could not be set up"); return false; }
+        gS.stillUp = k[0]; gS.lockMap = k[1]; gS.lockPool = k[2]; gS.maskPre = k[3]; gS.maskOut = k[4]; gS.pull0 = k[5]; gS.pullUp = k[6];
+        gS.pushDown = k[7]; gS.push0 = k[8]; gS.fillY = k[9]; gS.putBack = k[10];
+        gS.eLib = lib;
+    }
+    if (gS.emask) return true;
+    int w = (int)gS.pa[0].width, h = (int)gS.pa[0].height;
+    bool ok = true;
+    for (int i = 0; i < 2; i++) {
+        ok = ok && (gS.est[i] = image(w, h, MTLPixelFormatRG16Float, MTLStorageModePrivate)) && (gS.elast[i] = image(w, h, MTLPixelFormatR16Float, MTLStorageModePrivate))
+                && (gS.eY[i] = image(gS.w, gS.h, MTLPixelFormatR8Unorm, MTLStorageModePrivate)) && (gS.eC[i] = image(w, h, MTLPixelFormatRG8Unorm, MTLStorageModePrivate));
+    }
+    ok = ok && (gS.elock = image(w, h, MTLPixelFormatR16Float, MTLStorageModePrivate)) && (gS.epre = image(w, h, MTLPixelFormatR16Float, MTLStorageModePrivate))
+            && (gS.epool = image((w + 7) / 8, (h + 7) / 8, MTLPixelFormatR16Float, MTLStorageModePrivate));
+    for (int lw = w, lh = h, lv = 0;; lw = (lw + 1) / 2, lh = (lh + 1) / 2, lv++) {
+        for (auto v : {&gS.epp, &gS.eppB}) { v->push_back(image(lw, lh, MTLPixelFormatRGBA16Float, MTLStorageModePrivate)); ok = ok && v->back(); }
+        // the fill's own level 0 is never made or read (pushDown stops at 1, push0 reads 1): a place, no texture
+        for (auto v : {&gS.eff, &gS.effB}) { v->push_back(lv ? image(lw, lh, MTLPixelFormatRGBA16Float, MTLStorageModePrivate) : nil); ok = ok && (!lv || v->back()); }
+        if (lw <= 4 && lh <= 4) break;
+    }
+    ok = ok && (gS.espare = image(w, h, MTLPixelFormatR16Float, MTLStorageModePrivate))
+            && (gS.eOutY = image(gS.w, gS.h, MTLPixelFormatR8Unorm, MTLStorageModePrivate)) && (gS.eOutC = image(gS.w / 2, gS.h / 2, MTLPixelFormatRG8Unorm, MTLStorageModePrivate));
+    ok = ok && (gS.eN = [gS.dev newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared]);
+    if (ok) ok = (gS.emask = image(w, h, MTLPixelFormatR16Float, MTLStorageModePrivate)) != nil;
+    gS.eFresh = true; gS.eHaveLast = false;
+    if (!ok) { gS.emask = nil; failed = true; logLine("block generator: no memory for the erase"); }
+    return ok;
+}
+
+// the erase, after level 1 of both is made: the still state one step (not for the same pair again), the mask, the fill
+// of both frames, level 1 swapped for the filled one, the full size luma for the warp. again: the pair was stepped already
+static void encodeErase(id<MTLComputeCommandEncoder> e, id<MTLTexture> prevY, id<MTLTexture> curY, id<MTLTexture> prevC, id<MTLTexture> curC, bool again) {
+    int w = (int)gS.pa[0].width, h = (int)gS.pa[0].height, nw = gS.eAt ^ 1;
+    if (!again || gS.eFresh) {
+        struct { float tol; int32_t fresh, haveLast; } su = {kEraseTol, gS.eFresh, gS.eHaveLast};
+        [e setTexture:gS.est[nw] atIndex:0]; [e setTexture:gS.elast[nw] atIndex:1]; [e setTexture:gS.est[gS.eAt] atIndex:2];
+        [e setTexture:gS.pa[0] atIndex:3]; [e setTexture:gS.pb[0] atIndex:4]; [e setTexture:prevC atIndex:5]; [e setTexture:curC atIndex:6];
+        [e setTexture:gS.elast[gS.eAt] atIndex:7];
+        [e setBytes:&su length:sizeof su atIndex:7];
+        run(e, gS.stillUp, w, h);
+        gS.eAt = nw; gS.eFresh = false; gS.eHaveLast = true;
+    }
+    [e setTexture:gS.elock atIndex:0]; [e setTexture:gS.est[gS.eAt] atIndex:1];
+    run(e, gS.lockMap, w, h);
+    [e setTexture:gS.epool atIndex:0]; [e setTexture:gS.elock atIndex:1];
+    run(e, gS.lockPool, gS.epool.width, gS.epool.height);
+    struct { float rect[8][4]; int32_t n; float aLo, aHi; int32_t grow; } mk = {};
+    mk.n = std::min(gSet.hudN.load(), kHudMax);
+    for (int i = 0; i < mk.n; i++) {
+        float x = gSet.hudRect[4 * i], y = gSet.hudRect[4 * i + 1];
+        mk.rect[i][0] = x * w; mk.rect[i][1] = y * h; mk.rect[i][2] = (x + gSet.hudRect[4 * i + 2]) * w; mk.rect[i][3] = (y + gSet.hudRect[4 * i + 3]) * h;
+    }
+    mk.aLo = kEraseAgreeLo; mk.aHi = kEraseAgreeHi; mk.grow = kEraseGrow;
+    [e setTexture:gS.epre atIndex:0]; [e setTexture:gS.elock atIndex:1]; [e setTexture:gS.est[gS.eAt] atIndex:2]; [e setTexture:gS.epool atIndex:3];
+    [e setBytes:&mk length:sizeof mk atIndex:7];
+    run(e, gS.maskPre, w, h);
+    [e setTexture:gS.emask atIndex:0]; [e setTexture:gS.elock atIndex:1]; [e setTexture:gS.epre atIndex:2]; [e setTexture:gS.pa[0] atIndex:3]; [e setTexture:gS.pb[0] atIndex:4];
+    *(uint32_t *)gS.eN.contents = 0;
+    [e setBuffer:gS.eN offset:0 atIndex:0];
+    run(e, gS.maskOut, w, h); // elock is the gated mask from here on
+    int L = (int)gS.epp.size();
+    [e setTexture:gS.epp[0] atIndex:0]; [e setTexture:gS.eppB[0] atIndex:1]; [e setTexture:gS.pa[0] atIndex:2]; [e setTexture:gS.pb[0] atIndex:3];
+    [e setTexture:prevC atIndex:4]; [e setTexture:curC atIndex:5]; [e setTexture:gS.elock atIndex:6];
+    run(e, gS.pull0, w, h);
+    for (int i = 1; i < L; i++) {
+        [e setTexture:gS.epp[i] atIndex:0]; [e setTexture:gS.eppB[i] atIndex:1]; [e setTexture:gS.epp[i - 1] atIndex:2]; [e setTexture:gS.eppB[i - 1] atIndex:3];
+        run(e, gS.pullUp, gS.epp[i].width, gS.epp[i].height);
+    }
+    for (int i = L - 1; i >= 1; i--) {
+        int32_t top = i == L - 1;
+        [e setTexture:gS.eff[i] atIndex:0]; [e setTexture:gS.effB[i] atIndex:1]; [e setTexture:gS.epp[i] atIndex:2]; [e setTexture:gS.eppB[i] atIndex:3];
+        [e setTexture:top ? gS.epp[i] : gS.eff[i + 1] atIndex:4]; [e setTexture:top ? gS.eppB[i] : gS.effB[i + 1] atIndex:5];
+        [e setBytes:&top length:sizeof top atIndex:7];
+        run(e, gS.pushDown, gS.eff[i].width, gS.eff[i].height);
+    }
+    // the erased level 1 into epre and espare (free by now), which then take level 1's places; the old ones are the spares
+    [e setTexture:gS.epre atIndex:0]; [e setTexture:gS.eC[0] atIndex:1]; [e setTexture:gS.espare atIndex:2]; [e setTexture:gS.eC[1] atIndex:3];
+    [e setTexture:gS.pa[0] atIndex:4]; [e setTexture:prevC atIndex:5]; [e setTexture:gS.pb[0] atIndex:6]; [e setTexture:curC atIndex:7];
+    [e setTexture:gS.elock atIndex:8]; [e setTexture:L > 1 ? gS.eff[1] : gS.epp[0] atIndex:9]; [e setTexture:L > 1 ? gS.effB[1] : gS.eppB[0] atIndex:10];
+    run(e, gS.push0, w, h);
+    std::swap(gS.pa[0], gS.epre); std::swap(gS.pb[0], gS.espare);
+    [e setTexture:gS.eY[0] atIndex:0]; [e setTexture:gS.eY[1] atIndex:1]; [e setTexture:prevY atIndex:2]; [e setTexture:curY atIndex:3];
+    [e setTexture:gS.pa[0] atIndex:4]; [e setTexture:gS.pb[0] atIndex:5]; [e setTexture:gS.emask atIndex:6];
+    run(e, gS.fillY, gS.w, gS.h);
+}
+
+// after the wait: the share taken out (for the overlay) and which pair was stepped
+static uint64_t seedOf(CVPixelBufferRef pb) {
+    IOSurfaceRef s = CVPixelBufferGetIOSurface(pb);
+    return s ? (uint64_t)IOSurfaceGetID(s) << 32 | IOSurfaceGetSeed(s) : 0;
+}
+static bool samePair(CVPixelBufferRef prev, CVPixelBufferRef cur) {
+    return prev == gS.ePrev && cur == gS.eCur && seedOf(prev) == gS.eSeed[0] && seedOf(cur) == gS.eSeed[1] && gS.eSeed[0];
+}
+static void erasedDone(bool ok, CVPixelBufferRef prev, CVPixelBufferRef cur) {
+    if (!gS.erased) { gErased = -1; return; }
+    if (!ok) { gS.ePrev = gS.eCur = NULL; return; }
+    gErased = *(const uint32_t *)gS.eN.contents / float(gS.pa[0].width * gS.pa[0].height);
+    gS.ePrev = prev; gS.eCur = cur; gS.eSeed[0] = seedOf(prev); gS.eSeed[1] = seedOf(cur);
+}
+
 bool generate(CVPixelBufferRef prev, CVPixelBufferRef cur, CVPixelBufferRef dst, bool, bool, int how) {
     if (!gS.up || !fits(prev) || !fits(cur) || !fits(dst)) return false;
-    how = ready(how);
+    how = ready(how | (gSet.genHudErase ? kErase : 0));
     bool shift = gSet.genShift, doubt = gSet.genDoubt;
     std::vector<CVMetalTextureRef> keep;
     id<MTLTexture> pair[4] = {plane(prev, 0, false, keep), plane(prev, 1, false, keep), plane(cur, 0, false, keep), plane(cur, 1, false, keep)};
@@ -899,11 +1237,13 @@ bool generate(CVPixelBufferRef prev, CVPixelBufferRef cur, CVPixelBufferRef dst,
     if (ok) {
         id<MTLCommandBuffer> cb = [gS.queue commandBuffer];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-        encodeSolve(e, pair[0], pair[2], shift, how);
+        bool again = samePair(prev, cur);
+        encodeSolve(e, pair[0], pair[2], shift, how, pair[1], pair[3], again);
         gS.sides = how & kSides; // until letGo() below
         encodeFrame(e, pair, outY, outC, 0.5f, how & (kFallback | kSides | kNear | kCrisp | kDetail | kMean), doubt);
         [e endEncoding];
         ok = finish(cb);
+        erasedDone(ok, prev, cur);
     }
     for (CVMetalTextureRef t : keep) CFRelease(t);
     CVMetalTextureCacheFlush(gS.cache, 0); // the cache would otherwise hold on to every frame's planes
@@ -924,16 +1264,17 @@ bool solve(CVPixelBufferRef prev, CVPixelBufferRef cur, bool, bool, bool motion,
     }
     if (!gS.heldY[0] || !gS.heldC[0] || !gS.heldY[1] || !gS.heldC[1]) { letGo(); return false; }
     if (!motion) return gS.solved = true; // a time blend reads no vectors: holding the pair is all it needs (vecOwn stays false)
-    how = ready(how);
+    how = ready(how | (gSet.genHudErase ? kErase : 0));
     id<MTLCommandBuffer> cb = [gS.queue commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     *(uint32_t *)gS.unfitN.contents = 0;
-    encodeSolve(e, gS.heldY[0], gS.heldY[1], gSet.genShift, how);
+    encodeSolve(e, gS.heldY[0], gS.heldY[1], gSet.genShift, how, gS.heldC[0], gS.heldC[1], samePair(prev, cur));
     bool probe = gMeasure && measureUp(); // the frame log only
     if (probe) encodeProbe(e);
     [e endEncoding];
     gS.solved = gS.vecOwn = finish(cb);
     if (probe && gS.solved) readProbe();
+    erasedDone(gS.solved, prev, cur);
     if (gS.solved && (how & kWhole)) {
         gS.unfitShare = *(uint32_t *)gS.unfitN.contents / float(gS.vec.width * gS.vec.height);
         gS.whole = gS.whole ? gS.unfitShare >= kWholeOut : gS.unfitShare > kWholeIn;
@@ -979,6 +1320,7 @@ bool frames(const float *t, CVPixelBufferRef const *dst, int n, int how) {
 }
 
 bool frame(float t, CVPixelBufferRef dst, int how) { return frames(&t, &dst, 1, how); }
+
 
 // the device, its kernels and the texture cache, once. nothing is kept unless all of it is there
 static const char *setup() {
@@ -1042,6 +1384,7 @@ static id<MTLTexture> image(int w, int h, MTLPixelFormat f, MTLStorageMode m = M
 
 // the parts of the newer switches in how, made the first time they are asked for at this size. how comes back
 // without the bits whose part could not be made (logged once): those frames are made as if the switch were off
+static bool eraseReady();
 static int ready(int how) {
     auto ps = [](__strong id<MTLComputePipelineState> &p, NSString *n) {
         if (p) return true;
@@ -1060,6 +1403,7 @@ static int ready(int how) {
     if ((how & (kCrisp | kDetail | kMean)) && !(ps(gS.mixerX, @"mixerX") && tex(gS.made, gS.w, gS.h, MTLPixelFormatR16Float) && tex(gS.lost, w, h, MTLPixelFormatRG16Float)))
         lost |= kCrisp | kDetail | kMean;
     if ((how & kDetail) && !ps(gS.detail, @"detail")) lost |= kDetail;
+    if ((how & kErase) && !eraseReady()) lost |= kErase;
     static bool told = false;
     if (lost && !told) { told = true; logLine("block generator: a newer switch's kernel or memory could not be set up (how %d), made without it", lost); }
     return how & ~lost;
@@ -1110,9 +1454,202 @@ bool start(int w, int h) {
         if (d) CFRelease(d);
         if (!ran) return refuse("the first frame did not come out");
         // switches already on: their kernels and memory now too, not on the first real pair
-        ready((gSet.genSides ? kSides : 0) | (gSet.genOutline ? kBand : 0) | (gSet.genCutGuard ? kWhole : 0) | (gSet.genFallback ? kMean : 0) | (gSet.genSharp ? kCrisp | kDetail : 0));
+        ready((gSet.genSides ? kSides : 0) | (gSet.genOutline ? kBand : 0) | (gSet.genCutGuard ? kWhole : 0) | (gSet.genFallback ? kMean : 0) | (gSet.genSharp ? kCrisp | kDetail : 0) | (gSet.genHudErase ? kErase : 0));
     }
     return true;
+}
+
+
+// --self-test: kErase on made-up frames at 640x360. a textured ground panning 6 px a frame, and on it: a still checked
+// box (a hud), a still striped oval (a character the camera follows), and a box whose brightness flips every frame up
+// to frame 61 and then stands still: only just still, nothing takes it out until it is marked as a hud area
+static CVPixelBufferRef testFrame(int i, int w, int h, int wob = 0) { // wob: the hud's luma up by that every other frame
+    CVPixelBufferRef pb = blank(w, h);
+    if (!pb) return NULL;
+    CVPixelBufferLockBaseAddress(pb, 0);
+    uint8_t *y = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0), *c = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t ry = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), rc = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    for (int r = 0; r < h; r++)
+        for (int x = 0; x < w; x++) {
+            int gx = x + 6 * i; // the ground, panned
+            unsigned n = (unsigned)(gx * 73856093u) ^ (unsigned)(r * 19349663u);
+            float v = 120 + 45 * sinf(gx * 0.21f + r * 0.13f) + 25 * sinf(gx * 0.05f - r * 0.17f) + (float)(n % 17) - 8;
+            float dx = (x - 320) / 40.0f, dy = (r - 200) / 70.0f;
+            if (x >= 20 && x < 140 && r >= 20 && r < 80) v = (((x / 4 + r / 4) & 1) ? 200 : 40) + (i & 1) * wob; // the hud
+            else if (dx * dx + dy * dy <= 1) v = (x / 3) & 1 ? 170 : 60;                                // the character
+            else if (x >= 500 && x < 560 && r >= 280 && r < 330) v = (((x / 5 + r / 5) & 1) ? 150 : 80) + ((i & 1) && i < 62) * 40; // flips
+            y[r * ry + x] = (uint8_t)fminf(235, fmaxf(16, v));
+        }
+    for (int r = 0; r < h / 2; r++) for (int x = 0; x < w; x++) c[r * rc + x] = 128;
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return pb;
+}
+static std::vector<uint8_t> lumaOf(CVPixelBufferRef pb) {
+    int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb);
+    std::vector<uint8_t> v((size_t)w * h);
+    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    const uint8_t *y = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    size_t ry = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    for (int r = 0; r < h; r++) memcpy(&v[(size_t)r * w], y + r * ry, w);
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    return v;
+}
+static std::vector<uint8_t> planesOf(CVPixelBufferRef pb) { // both planes, for byte compares
+    std::vector<uint8_t> v = lumaOf(pb);
+    int w = (int)CVPixelBufferGetWidth(pb), h = (int)CVPixelBufferGetHeight(pb);
+    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    const uint8_t *c = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t rc = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    for (int r = 0; r < h / 2; r++) v.insert(v.end(), c + r * rc, c + r * rc + w);
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    return v;
+}
+// the gated mask of the last solve (level 1), read back
+static bool maskOf(std::vector<float> &m) {
+    if (!gS.elock) return false;
+    int w = (int)gS.elock.width, h = (int)gS.elock.height;
+    id<MTLBuffer> b = [gS.dev newBufferWithLength:(size_t)w * h * 2 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [gS.queue commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl copyFromTexture:gS.elock sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+               toBuffer:b destinationOffset:0 destinationBytesPerRow:(size_t)w * 2 destinationBytesPerImage:(size_t)w * h * 2];
+    [bl endEncoding];
+    [cb commit]; [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) return false;
+    const _Float16 *s = (const _Float16 *)b.contents;
+    m.resize((size_t)w * h);
+    for (size_t i = 0; i < m.size(); i++) m[i] = (float)s[i];
+    return true;
+}
+
+int selfTest() {
+    int bad = 0;
+    auto check = [&](const char *what, bool ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; };
+    const int W = 640, H = 360, L = W / 2;
+    bool was = gSet.genHudErase, shift = gSet.genShift, doubt = gSet.genDoubt;
+    int hn = gSet.hudN;
+    float hr[4] = {gSet.hudRect[0], gSet.hudRect[1], gSet.hudRect[2], gSet.hudRect[3]};
+    gSet.genHudErase = false; gSet.genShift = false; gSet.genDoubt = false; gSet.hudN = 0;
+    retry();
+    if (!start(W, H)) {
+        printf("skip block generator, still things out: %s\n", note());
+        gSet.genHudErase = was; gSet.genShift = shift; gSet.genDoubt = doubt; gSet.hudN = hn; retry();
+        return 0;
+    }
+    std::vector<CVPixelBufferRef> f;
+    for (int i = 0; i < 72; i++) f.push_back(testFrame(i, W, H));
+    CVPixelBufferRef dst = blank(W, H), dst2 = blank(W, H);
+    bool made = dst && dst2;
+    for (auto p : f) made = made && p;
+    if (!made) { check("block generator, still things out: test frames made", false); }
+    else {
+        auto bytes = [&](int i) { generate(f[i], f[i + 1], dst, false, false); return planesOf(dst); };
+        std::vector<uint8_t> offBefore = bytes(60);
+        std::vector<uint8_t> offRest = lumaOf(dst);
+        gSet.genHudErase = true;
+        generate(f[0], f[1], dst, false, false);
+        check("block generator, still things out: on a fresh start nothing is taken out yet (the overlay says so)", erasedShare() == 0);
+        for (int i = 1; i < 60; i++) generate(f[i], f[i + 1], dst, false, false);
+        std::vector<float> m;
+        bool got = maskOf(m);
+        check("block generator, still things out: after 60 pairs the hud and the still character are taken out (the middle of each)",
+              erasedShare() > 0.02f && got && m[100 * L + 160] > 0.99f && m[25 * L + 40] > 0.99f);
+        std::vector<uint8_t> a = lumaOf(f[59]), b = lumaOf(f[60]), out = (generate(f[60], f[61], dst, false, false), lumaOf(dst));
+        got = got && maskOf(m);
+        a = lumaOf(f[60]); b = lumaOf(f[61]);
+        // a level 1 pixel whose 2x2 changed by more than the gate's 6 levels is never taken out
+        bool never = got;
+        float flip = 0;
+        for (int r = 0; got && r < H / 2; r++)
+            for (int x = 0; x < L; x++) {
+                float d = fabsf((a[(2 * r) * W + 2 * x] + a[(2 * r) * W + 2 * x + 1] + a[(2 * r + 1) * W + 2 * x] + a[(2 * r + 1) * W + 2 * x + 1]
+                                 - b[(2 * r) * W + 2 * x] - b[(2 * r) * W + 2 * x + 1] - b[(2 * r + 1) * W + 2 * x] - b[(2 * r + 1) * W + 2 * x + 1]) / 4.0f);
+                if (d > 6.5f && m[r * L + x] > 1e-3f) never = false;
+                if (x >= 250 && x < 280 && r >= 140 && r < 165) flip = fmaxf(flip, m[r * L + x]);
+            }
+        check("block generator, still things out: a pixel that changes is never taken out (the flipping box, the moving ground)", never && flip == 0);
+        int worst = 0, worstOff = 0;
+        for (int r = 0; r < H; r++)
+            for (int x = 0; x < W; x++) {
+                float dx = (x - 320) / 36.0f, dy = (r - 200) / 66.0f; // the oval, 4 px in from its outline
+                bool in = dx * dx + dy * dy <= 1 || (x >= 24 && x < 136 && r >= 24 && r < 76);
+                if (in) { worst = std::max(worst, abs(out[r * W + x] - b[r * W + x])); worstOff = std::max(worstOff, abs(offRest[r * W + x] - b[r * W + x])); }
+            }
+        char t[220];
+        snprintf(t, sizeof t, "block generator, still things out: the still character and the hud come out as they are (worst %d levels, %d with it off)", worst, worstOff);
+        check(t, got && worst <= 1);
+        generate(f[62], f[63], dst, false, false); // the flipping box has stood still for this one pair
+        float just = 0;
+        got = maskOf(m);
+        for (int r = 142; r < 163; r++) for (int x = 252; x < 278; x++) just = fmaxf(just, m[r * L + x]);
+        check("block generator, still things out: a box that has only just stopped is not taken out by itself", got && just < 0.5f);
+        gSet.hudRect[0] = 500.0f / W; gSet.hudRect[1] = 280.0f / H; gSet.hudRect[2] = 60.0f / W; gSet.hudRect[3] = 50.0f / H; gSet.hudN = 1;
+        generate(f[63], f[64], dst, false, false);
+        float low = 1;
+        got = maskOf(m);
+        for (int r = 142; got && r < 163; r++) for (int x = 252; x < 278; x++) low = fminf(low, m[r * L + x]);
+        check("block generator, still things out: a marked hud area joins the mask at once", got && low > 0.99f);
+        gSet.hudN = 0;
+        generate(f[64], f[65], dst, false, false);
+        std::vector<uint8_t> g = planesOf(dst);
+        bool sv = solve(f[64], f[65], false, false, true, 0) && frame(0.5f, dst2, 0);
+        check("block generator, still things out: generate() is solve() and frame(0.5), byte for byte", sv && g == planesOf(dst2));
+        float ts[2] = {1 / 3.0f, 0.75f};
+        CVPixelBufferRef two[2] = {dst, dst2};
+        bool fr = frames(ts, two, 2, 0);
+        std::vector<uint8_t> o1 = lumaOf(dst), o2 = lumaOf(dst2), still = lumaOf(f[65]);
+        int w2 = 0;
+        for (int r = 24; r < 76; r++) for (int x = 24; x < 136; x++) w2 = std::max({w2, abs(o1[r * W + x] - still[r * W + x]), abs(o2[r * W + x] - still[r * W + x])});
+        check("block generator, still things out: at t 1/3 and 3/4 (an output rate) the hud comes out as it is", fr && w2 <= 1);
+        { // the frame log's fall share reads the planes the mixer warped: with the still hud and character filled in, less
+          // of the picture falls back than with them in (where the pan's vectors miss them)
+            measure(true);
+            float half = 0.5f;
+            CVPixelBufferRef one[1] = {dst};
+            bool m1 = frames(&half, one, 1, 0);
+            float fOn = lastFall(0);
+            gSet.genHudErase = false;
+            bool m2 = solve(f[64], f[65], false, false, true, 0) && frames(&half, one, 1, 0);
+            float fOff = lastFall(0);
+            measure(false);
+            char tf[200];
+            snprintf(tf, sizeof tf, "block generator, still things out: the frame log's fall share reads the erased planes (%.1f %% with it on, %.1f %% off)", fOn * 100, fOff * 100);
+            check(tf, m1 && m2 && fOn >= 0 && fOff > 2 * fOn && fOff > fOn + 0.002f);
+        }
+        gSet.genHudErase = false;
+        check("block generator, still things out: off again, the same bytes as before it was on", bytes(60) == offBefore && erasedShare() < 0);
+        // a hud that flickers by 3 or 4 levels (a glow, grain over it, a noisy capture): still to the still rule, so taken
+        // out, and put back whole as the mean of the two frames (the paste-back's gate starts where the fill's ends)
+        for (int wob : {3, 4}) {
+            stop();
+            if (!start(W, H)) { check("block generator, still things out: a fresh start for the flickering hud", false); break; }
+            gSet.genHudErase = true;
+            std::vector<CVPixelBufferRef> fw;
+            bool all = true;
+            for (int i = 0; i < 72; i++) { fw.push_back(testFrame(i, W, H, wob)); all = all && fw.back(); }
+            int worst = 0;
+            float share = 0;
+            for (int i = 0; all && i < 70; i++) {
+                generate(fw[i], fw[i + 1], dst, false, false);
+                if (i < 60) continue; // the still state settles first
+                share = erasedShare();
+                std::vector<uint8_t> o = lumaOf(dst), p = lumaOf(fw[i]), q = lumaOf(fw[i + 1]);
+                for (int r = 24; r < 76; r++) for (int x = 24; x < 136; x++) worst = std::max(worst, abs(2 * o[r * W + x] - p[r * W + x] - q[r * W + x]));
+            }
+            snprintf(t, sizeof t, "block generator, still things out: a hud flickering by %d levels is taken out and comes back as the two frames' mean (worst %.1f levels)", wob, worst / 2.0);
+            check(t, all && share > 0.02f && worst <= 2);
+            for (auto p : fw) if (p) CFRelease(p);
+            gSet.genHudErase = false;
+        }
+    }
+    for (auto p : f) if (p) CFRelease(p);
+    if (dst) CFRelease(dst);
+    if (dst2) CFRelease(dst2);
+    stop();
+    gSet.genHudErase = was; gSet.genShift = shift; gSet.genDoubt = doubt;
+    for (int k = 0; k < 4; k++) gSet.hudRect[k] = hr[k];
+    gSet.hudN = hn;
+    return bad;
 }
 
 }

@@ -1,5 +1,139 @@
 # changelog
 
+## v0.8.0
+
+released: 2026-12-14
+
+a fourth frame generator, made frames for 1440p and 4k sources with apple's, a switch that rides out sound stalls on
+a busy mac, and a log of where frames wait. fit larger sources is on by default; every other new switch is
+experimental and off unless you turn it on. the built-in presets are the same as in v0.7.0.
+
+- fixed: an output whose own delay is more than the picture's (bluetooth, airplay, a tv that reports its delay) and that
+  hands out large buffers (about 384 frames and more) never started the sound. it now starts within about a second and
+  keeps playing, also when the buffers grow while it plays; an output picked after one that stayed silent aims at its
+  own floor at once, not the old one's. checked in a test harness, not yet heard on such a device.
+- fixed: when the window came back after it was hidden or covered, the first picture's age (seconds, on a still game)
+  counted as the picture's delay and the sound aimed at it: music could jump back and play late, or go quiet. that
+  picture is left out now, as is a frame held back over half a second through a pause, and the aim stops at 1.2 s.
+- fixed: the debug report could come out empty when a long line was cut inside a character, and the clipboard was
+  then emptied while it said copied. lines are cut on a whole character now, and it says copied only when it was. an
+  owner's name in front of a device name the report lists ("jane’s airpods pro"; up to four words where a name starts,
+  two inside a sentence in front of an apple or beats name), with a look-alike apostrophe, a latin name before 的, の or
+  의, or in a network-style name ("janes-macbook-pro.local") is taken out now too. not: a lower-case owner of two
+  words, an owner's first word inside a sentence when it is one that starts sentences ("in", "this"), a network name
+  whose owner part is a product word ("airpods-iphone" stays whole), a latin s-name with a full stop right after it
+  ("seen mary-anns-ipad.").
+- motion > generate at > fit larger sources, **on by default**: apple's interpolator has a size limit (macos 27 tells
+  it, an m4 max says 1920×1080; macos 26 has no query and the same is assumed). a 1440p or 4k source started it and then
+  failed every call: no made frames, "not working for this picture". now it gets a copy shrunk to fit and the made frame
+  is enlarged back; real frames are not touched. on a fast 1080p clip enlarged to 1440p and 4k the made frame came
+  within 0.1 db of what the 1080p source itself gets. the cost per real frame: the convert and the shrink together
+  about 0.8 ms at 1440p (the app's own log, one run) and about 2.9 ms at 4k (convert 1.5 + shrink 1.4, in a test
+  program); apple's call at 1920×1080, 10.9 ms on average in the app at 1440p (12-17 ms in a test program). a source
+  over twice the fitted size either way, or with no size the interpolator takes near its shape (4096×2160, 3840×1440,
+  3840×1620, 3840×2400, 5k and up), fails as before and says why; 3840×1080 gets 1920×544. looked at once on a screen at 1440p, from a replayed clip on one mac; not yet from a card, not at 4k. off:
+  as before. the built-in presets turn it back on.
+- motion > frame generator > metalfx with motion vectors (experimental, macos 26; I steps to it where the gpu has it):
+  apple's metalfx interpolator led by motion the media engine measures. 32.6 db against apple's 31.2 at full size on
+  nine clips, about equal on a second, larger set with real footage, 4 to 8 db worse on fades; about 6 to 8 ms a frame
+  at 1080p against apple's 11, the middle only, up to 2560×1440. at the side edges of a fast pan an edge guard takes the
+  motion from further in. method from metalgoose.
+- frame generator > keep still things out of the search (experimental, block matching): the hud, a minimap or a logo
+  that stands still is taken out before the motion is searched, so the scenery behind it no longer sticks or smears.
+  1.2 to 1.4 db closer next to the hud on test clips, about 0.8 ms more a pair. looked at on one 30 fps game, one
+  setup.
+- output rate > apple's generator makes every in-between frame (experimental, generate at 1536×864 or smaller): the
+  quarters of a gap, not only the middle, for times 3 / 4, every refresh at 100 / 144 hz and even out. a few ms more
+  delay. gains simulated; on a screen at 100 hz with a 30 fps game it still looked choppy on pans.
+- output rate > line up with the screen's refresh (experimental): where a frame spans two or more refreshes (60 fps on
+  120 hz, fixed 30 on 60), fewer bursts of uneven steps (300-330 a minute to 34-61 on recorded material replayed at
+  120 hz) for about 2 ms more delay. simulated only, not yet on a screen.
+- audio > follow the picture's delay (experimental): a change of the picture's delay over 10 ms is taken at once, with
+  one or two short dips instead of four (68 ms: in step after about 1.5 s, not 5). measured offline, not yet heard.
+- audio > ride out sound stalls (experimental): small, medium, large (60, 100, 150 ms) or automatic (about 13 ms on a
+  calm mac, up to 150 while it stalls). sound delay held in reserve so a busy mac does not break the sound up; it costs
+  that delay where the sound would play sooner (bluetooth). replayed on recorded material from a loaded mac: 60 to 99.8
+  % fewer seconds with a dropout, by step. heard on one setup: automatic on this release's code for 19 minutes,
+  about 17 on bluetooth earphones and under 2 on the mac's own speakers, with output switches, nothing wrong heard (one
+  dropout in the log, the reserve 59 ms on average, 99 at most); medium on bluetooth earphones on a build before the
+  last sound fixes, with few stalls; the fixed steps not yet on this release's code. small, medium and large hold one
+  output call more than their figure (2.7 ms at the usual 128 frames), as automatic does, so each rides out its full
+  figure at any call size and none fades with no stall. automatic's pause is at least 10 ms and its
+  reserve never under its least of 10 ms: a lateness that lasts, or holds of one size that keep coming, cost a few
+  pauses while it grows, not a fade at each. with standard capture (usb cards) a stall the reserve rode out is not
+  followed by re-seeks, from the 32nd chunk after the source starts (about a third of a second, up to about 0.7 s on a
+  device that sends large chunks); a hand-over that becomes later for good is followed, also when it jitters. these
+  checked in a test harness, not yet heard.
+- source > keep capture on time under load (experimental, a blackmagic device's "(blackmagic driver)" entry only): the
+  driver's hand-over thread runs in the real-time band, as meyra's drawing thread does, and is given back if the system
+  keeps taking it away. at most 0.02 ms late instead of up to 37 ms (p99 0.01 against 2-3 ms) in a test program under
+  heavy load; not yet tried with a card under load.
+- meyra > log where frames wait: for a log. two more lines a second (where each frame waited on its way to the glass,
+  holes and what each is put down to: late call, late gpu, held after the gpu, missed its refresh; meyra's threads and
+  the load) and a line when the window's state changes. about 30 ns a frame and half a ms a second, measured outside the
+  app. of 32 stalls put in on purpose on one screen (100 hz, a window), 31 were put down to the right place; one late
+  call read as held after the gpu. capture and sound stalls show as a late call. the window lines are not yet checked on
+  a screen. at an output rate's times n and source rate a hole is judged by the presents' own spacing, and a still
+  picture shown again only to keep it up, or a repeat the early schedule does not show again, is no hole: 0 on 24
+  steady cadences tried offline, a lost present still one. the cpu line gives the whole thread's cpu for capture and
+  the sound feed (one figure when one thread does both, as on a blackmagic card) and says a pause of half a second
+  or more apart from the calls' spacing.
+- changed: the full overlay fits the window: its columns are evened out by whole groups, the label columns are as
+  wide as the longest label (none ran into its value), an output rate's numbers and note go on lines of their own,
+  and when it is taller than the picture its text gets smaller, down to 8 points; below that the compact overlay (at
+  its full size) says the switches need a taller window. laid out offline at five
+  window sizes with most switches on, a running picture's rows and the longest values of the rows that have long ones:
+  the full overlay fits from a 1600×900 window up (in points: a 1920×1080 window on a 2x screen is 960×540 and
+  gets the compact one); a 720p window can get the compact overlay with the note. not yet looked at on a
+  screen.
+- changed: shift + T steps generate at back; bring back detail moved to option + T (⌥T). shift steps one back on every
+  key that steps through choices: W H R C M N S T I `.`. I has a fifth stop, metalfx, where the gpu has it. window >
+  window size > previous size. saving a preset is still shift + a number key of the number row, now written ⇧1 … ⇧0.
+- changed: picture > colour reads "bt.709 (the video standard)" and "srgb (the computer standard)". the picture is the
+  same; the old words were backwards: on macos 27 bt.709 is shown as a reference tv shows it, the darker of the two.
+  macos 14 may show it lighter, not checked; the debug report says how this mac shows it. snapshots in srgb or the
+  screen's own are tagged srgb now, so they open as the window looked; bt.709 ones are unchanged.
+- changed: menu items that cannot act are greyed, and the overlay says why: frame schedule and show late generated
+  frames with frame generation off or an output rate running; generated frame deadline also on the tick schedule (the
+  default); even out outside its modes; enhance real frames only and steady enhance without an enhance net; super
+  resolution's pad edges and run with frame generation unless it is the upscaler; the output rate where the source's
+  picture format is not one it takes.
+- changed: a run with `--log` or `-frameLog` turns log where frames wait on by itself: the two lines a second, and
+  `commit`, `gpustart`, `gpuend` in the frame log after any of `catch`, `yield`, `held`, `made`. a script that reads
+  the frame log by column position sees them; `-presentStats NO` leaves them out, to compare with an older log. the
+  log also says once at launch what size apple's interpolator takes.
+- changed: the overlay's delay reads `-` in a second where nothing new reached the screen; the display line says when
+  match display refresh keeps a variable refresh screen fixed (only automatic leaves it variable in full screen); the
+  full overlay's fit larger row reads "idle: the source fits as it is" on a 1080p source.
+- changed: debug report: a "log, kept events" part keeps the last 8 of each kind of event line, the last lines are the
+  last 30 instead of 20, and the machine part has the interpolator's size and fit larger sources.
+- eight new setting keys: `genFit` (on unless set to 0), `genHudErase`, `genMulti`, `ratePhase`, `audioFollow`,
+  `audioCushion` (0 to 3, 4 automatic), `rtCapture`, `presentStats`; and `genModel` 4. your own preset saved with
+  v0.7.0 or before sets the three new motion ones off and fit larger sources on.
+- hidden, for tests: `-probe 1` counts what the window server showed of meyra's window (macos shows its recording
+  mark meanwhile), `-injectStall`, `-genEdgeGuard 0`, `-ratePhaseLead MS`, `-presentOverlap NO`. `make release` runs
+  `--self-test` and the signature check first.
+- manual: bring back detail costs about 0.7 ms more a frame, not half a ms. a 30 fps game with apple's on a 60 hz
+  screen: times 3 or times 2 (the real frame and the exact middle) was steadier and about 30 ms quicker than fixed 60
+  with even out, on one game. variable refresh in full screen wants match display refresh on automatic, and with an
+  output rate the one variable refresh screen tried did not follow: a fixed 60 hz mode was smoother.
+- licence: the notices credit metalgoose (metalfx with motion vectors, line up's idea, every in-between), macframegen
+  by kylecurtisbiz and omerdikyol's fork (every in-between, the probe), veyra nrvideo and pushfps (keep still things
+  out), protium (log where frames wait, keep capture on time). methods only: none of these features includes code of
+  any, with one exception: keep still things out takes its still rule from hud lock, which is a port of pushfps's
+  shaders (gpl-3.0 or later, see the notices), restated in src/blocks.mm.
+- going back to v0.7.0: if you picked metalfx with motion vectors, or saved a preset with it, pick another generator
+  first: v0.7.0 reads that choice as the second generator at 480 lines (with its files installed it runs, else apple's
+  runs and the overlay offers the download). everything else is safe: v0.7.0 ignores the new keys and keeps them for
+  when you come back, and a 1440p or 4k source makes no frames there again. meyra > revert to previous version puts
+  back the version the in-app update replaced; after a fresh download take Meyra-v0.7.0.zip from the releases page.
+- known limits: on some fixed 120 hz screens, in a window with frame generation, frames land unevenly; line up acts
+  only with an output rate and is simulated only. on a heavily loaded mac the picture can still stall; ride out sound
+  stalls helps the sound only. 4k60 from a usb card that compresses on the way: open, no log of it yet. metalfx with
+  motion vectors can tear on a whip, and a soft smear stays at the side edges of fast pans. the limits of the earlier
+  releases still hold. to help: run with `--log ~/meyra.log` (log where frames wait comes on by itself),
+  play the case for a minute, attach the file and help > copy debug report.
+
 ## v0.7.0
 
 released: 2026-12-01

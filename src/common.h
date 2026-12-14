@@ -15,6 +15,15 @@ void logLine(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 std::vector<std::string> logTail(int n);  // the last n log lines (up to 64 are kept), oldest first, for the debug report
 void logPin(const char *fmt, ...) __attribute__((format(printf, 1, 2))); // a log line also kept apart (the last 40), so start-up facts stay in the report
 std::vector<std::string> logPinned();     // those, oldest first
+// the debug report: event lines kept apart from the per-second ones (frame generation's state, the window's, a
+// starved capture), so a minute of per-second lines does not push them out of the last 64. logKept: which those are
+int logKept(const std::string &line);    // which kind of event line it is, -1 none
+std::vector<std::string> logKeptLines();  // the last 8 of each kind, oldest first
+void logRemember(const char *line);       // into the rings as logLine does, without printing (--self-test)
+// text cut to a fixed size can end inside a character, and foundation then refuses the whole string (the debug
+// report came out empty). utf8Trim: a partial character at the end goes. utf8Valid: every bad byte becomes U+FFFD
+void utf8Trim(char *s);
+std::string utf8Valid(const std::string &s);
 void makeRealtime(double periodSec);     // time constraint policy for the calling thread
 std::string fourcc(uint32_t v);
 void tag709(CVPixelBufferRef pb);       // mark a buffer as bt.709, which every source here is
@@ -44,6 +53,8 @@ struct Settings {
     std::atomic<bool> passthrough{false};// everything off without touching the other settings
     std::atomic<bool> audio{true};
     std::atomic<double> audioTrim{0};    // seconds, positive = later
+    std::atomic<bool> audioFollow{false}; // audio > follow the picture's delay: a new delay taken at once (audioout::follow). off: halfway each second
+    std::atomic<int> audioCushion{0};    // audio > ride out sound stalls: 0 off, 1 to 3 the steps of audioout::kCushion, sound delay held on purpose, 4 automatic
     std::atomic<float> audioVol{1};      // the app's own volume for the speakers, a knob place 0..1 in 5 % steps, the gain is its cube. 1: samples untouched
     std::atomic<bool> audioMute{false};  // the app's own mute, for the speakers. never saved: every start is unmuted
     std::string audioOut;                // main thread only: the output device's uid, "" = automatic (follows the system's default)
@@ -51,9 +62,10 @@ struct Settings {
     std::atomic<bool> overlay{false};
     std::atomic<float> genFloor{12};     // early schedule: the least time a generated frame is waited for, ms. lower = sooner on screen with a quick generator, more late frames
     std::atomic<bool> freeze{false};     // the newest real frame stays up, everything done to it still follows the switches. not saved
+    std::atomic<bool> probe{false};      // -probe 1 (hidden, tests): film our own window and count what the window server showed (probe.h). command line only, never saved
     std::atomic<int> compare{0};         // 0 off. the original against the result: 1 left | right, 2 above / below, 3 diagonal, 4 side by side, 5 one above the other. every stage: 6 strips of the picture, 7 the same strip of each
     std::atomic<bool> overlayFull{false}; // the overlay lists every switch, not only what runs
-    std::atomic<int> colour{0};          // how the picture's colours are handed to macos: 0 bt.709 (exact), 1 srgb (more contrast), 2 the screen's own (unmanaged, most saturated)
+    std::atomic<int> colour{0};          // how the picture's colours are handed to macos: 0 bt.709 (gamma 2.4 on macos 27), 1 srgb (lighter shadows), 2 the screen's own (unmanaged, most saturated)
     std::atomic<bool> keepRes{false};    // full screen keeps the window's resolution and stretches it, instead of rendering at the screen's
     std::atomic<bool> vsync{true};       // presents wait for the display. off: a few ms sooner, can tear
     std::atomic<bool> srPad{true};       // apple super resolution: mirrored padding around the tiles against ringing at the picture's edges
@@ -61,12 +73,13 @@ struct Settings {
     // 1080p: apple's interpolator gets frames shrunk to a size it is quicker at, the generated frame is enlarged again. softer the smaller.
     // 0 off, 1 1280x720 (its fast size, ~4 ms instead of ~11; what "on" was while this was a switch, so a saved yes still means it), 2 1344x768, 3 1536x864
     std::atomic<int> genSmall{0};
-    std::atomic<bool> genDetail{false};  // genSmall 1: the generated frame is enlarged with the fine detail of the two real frames moved in along media engine vectors (detail.h). about 0.5 ms more than 720 alone, the slow few ~0.8
+    std::atomic<bool> genFit{true};      // a source larger than apple's interpolator takes (1440p, 4k): it gets a copy shrunk to fit and the made frame is enlarged back. fit.h. on by default: without it such a source makes no frames at all
+    std::atomic<bool> genDetail{false};  // genSmall 1: the generated frame is enlarged with the fine detail of the two real frames moved in along media engine vectors (detail.h). about 0.7 ms more than 720 alone, the slow few ~1
     std::atomic<bool> genTrust{false};   // genDetail: a second vector field the other way, a side whose vector does not come back gives no detail. measured no better
     std::atomic<int> genDeadline{0};     // early schedule, how long a generated frame is waited for: 0 by the slowest recent one (decaying peak + 2.5 ms, never under genFloor), 1 by the usual (95th percentile of the last 120 + a margin, no floor)
     std::atomic<bool> genLateNext{false};// a generated frame that is not ready when due is still shown when it comes, while a refresh of the screen lies between it and its real frame. else dropped
     std::atomic<bool> gpuAwake{false};   // a tiny job keeps the gpu from clocking down between frames while a net or the second generator is in use. costs power
-    std::atomic<int> genModel{0};        // who makes the generated frames: 0 apple's interpolator, 1 the second generator (flyhigh.h) working at 480 lines, 2 at 720. 1 and 2 need the user's files. 3 block matching (blocks.h), no files
+    std::atomic<int> genModel{0};        // who makes the generated frames: 0 apple's interpolator, 1 the second generator (flyhigh.h) working at 480 lines, 2 at 720. 1 and 2 need the user's files. 3 block matching (blocks.h), no files. 4 apple's metalfx interpolator with media engine vectors (mfxgen.h), macos 26
     std::atomic<int> genStill{0};        // how generated frames take the real frame's pixel where nothing moved: 0 hard limit (as always), 1 soft with dither allowed for, 2 metalgoose's rule, 3 the same with dither allowed for, 4 none (tests only, not in the menu)
     std::atomic<bool> srWithGen{true};   // run apple super resolution next to frame generation too, one after the other: ~9 ms more delay
     std::atomic<bool> denoise{false};    // apple's temporal noise filter on real frames, first in the chain. ~10 ms per frame on the video encoder block
@@ -76,6 +89,7 @@ struct Settings {
     std::atomic<bool> cutTest{false};     // grid + histogram scene cut test with flash rejection, instead of the single mean difference
     std::atomic<bool> repeatTol{false};   // a repeated frame may differ by a few levels (noisy usb cards), instead of exact
     std::atomic<bool> ptsTime{false};     // presents timed from the capture timestamps with a tracked offset, instead of arrival time
+    std::atomic<bool> rtCapture{false};   // source > keep capture on time under load: blackmagic's callback thread in the real-time band (rtcap.h)
     std::atomic<bool> enhanceReal{false}; // the net runs on real frames only, generated ones reuse its stored change where still
     std::atomic<bool> enhanceHold{false}; // what the net adds is held steady over time where the picture is still
     std::atomic<int> look{0};            // tone curve and colour factor before the last pass: 0 off, 1 mild, 2 middle, 3 strong
@@ -92,9 +106,11 @@ struct Settings {
     std::atomic<bool> genSmallFast{false}; // block generator: the search keeps small fast things its coarse levels lose (blocks::kSmall). not genSmall, that is the size made at
     std::atomic<bool> genFallback{false}; // block generator, any rate: where the two warped sides still disagree, the time blend (blocks::kFallback)
     std::atomic<bool> genOutline{false};  // block generator: the followed character over moving scenery keeps its outline (blocks::kStill | kBand | kBorder)
+    std::atomic<bool> genHudErase{false}; // block generator: what stood still a second (a hud) is taken out of both frames before the search and put back after (blocks::kErase, read in blocks)
     std::atomic<bool> genSharp{false};    // block generator: made frames as sharp as real ones (blocks::kCrisp | kDetail), 0.16 ms more a frame
     std::atomic<bool> genCutGuard{false}; // block generator, output rate: across a cut or a camera whip a real frame, not a torn made one (blocks::kWhole | kNear)
     std::atomic<bool> genSides{false};    // block generator: which side to believe where something covers or uncovers, once a pair and smoothed (blocks::kSides)
+    std::atomic<bool> genEdgeGuard{true}; // metalfx generator: blocks where a pan brings picture in at the left or right edge take the motion from further in (mfxgen). -genEdgeGuard 0 (hidden, command line only, never saved)
     std::atomic<bool> repeatRoll{false};  // a late frame is only skipped when frames have been queuing for half a second, not at the first one
     std::atomic<float> grain{0};          // fine grain added in the last pass, stronger in the dark and mid tones: 0 off .. 1
     std::atomic<bool> stabilise{false};   // the frame before, moved along the picture's motion and limited to what is around now, is mixed in: steadier edges
@@ -105,6 +121,7 @@ struct Settings {
                                           // 4 times rateNum, even phases in every gap, 5 times rateNum with the count following the gap, 6 source rate, nothing in between
     std::atomic<double> rateNum{0};       // the fps for 3, the times for 4 and 5. 0: 60 resp. 2
     std::atomic<bool> rateBlend{false};   // in-betweens are a plain cross-fade by time (block generator's blend, whatever genModel says)
+    std::atomic<bool> genMulti{false};    // any rate, apple's generator at 1536x864 or smaller: it makes the quarters (1/4, 1/2, 3/4) in one call, each slot the nearest (framegen::multiActs)
     std::atomic<float> rateSnap{0.1f};    // a slot this close to a real picture (share of the gap) shows the picture. 0 off
     std::atomic<bool> rateEven{false};    // pictures timed by an even content clock, not by the tick they showed up on (24 / 25 fps in a 60 hz signal)
     std::atomic<int> rateCushion{0};      // ticks of delay held on purpose (0 to 3): a game frame that much late (a dropped frame) is still in time, no hold
@@ -114,6 +131,8 @@ struct Settings {
                                           // rate 3 with a cushion, not with rateEvenLate): slots.h Params::catchUp
     std::atomic<bool> rateYield{false};    // a made frame that would push the next game frame a refresh on gives its place up
                                           // (rate 0 on the early schedule near 60 fps, rates 4 and 5)
+    std::atomic<bool> ratePhase{false};    // experimental: a hand-over just before a refresh waits until just after it, where a slot
+                                          // spans 2 or more refreshes (phase.h). simulated only
     std::atomic<bool> rateEnhanceMade{false}; // the enhance net after the generator keeps running while made frames go up, on made and real
                                           // frames alike, while the gpu keeps up (renderer.mm netMadeTick). off: the net steps aside, as before
     // side bars (sidefill.h): what the window leaves free around the picture. 0 = black, as before
@@ -124,6 +143,8 @@ struct Settings {
     std::atomic<bool> letterboxCrop{false}; // black bands above and below a wide picture inside the source: the band fills the window
     std::atomic<int> sideStretch{0};      // the picture wider into the side bars, middle true: 0 off, 1 2 3 a third, two thirds, all of them
     std::atomic<float> stretchCentre{0.3f}; // the middle that keeps the fit's scale, in half widths, 0 .. 0.6. hidden: 0 is the plain cubic
+    // diagnostics (waits.h), off = as before
+    std::atomic<bool> presentStats{false}; // log where frames wait: a present and a cpu line a second, window events, frame log columns. on for a run with --log or -frameLog (waits::setRun)
 };
 static const int kHudMax = 8;
 void hudRectsParse(const char *s);       // the setting's text into gSet, what does not read as a rectangle is left out
@@ -131,7 +152,10 @@ std::string hudRectsText();
 extern Settings gSet;
 
 void settingsLoad();
+// a yes / no launch value: 1 yes true on, 0 no false off (any case); absent or anything else (a typo, a list): dflt
+bool argOn(id v, bool dflt);
 void settingsSave(const char *key);      // persist one setting after the user changed it
+id settingsValue(const char *key);       // what settingsSave writes: NSNumber / NSString, NSNull to remove, nil unknown
 
 // effective values, passthrough wins
 inline bool effDeband() { return gSet.deband && !gSet.passthrough; }

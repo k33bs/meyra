@@ -5,13 +5,14 @@
 # builds Meyra.app with the command line tools.
 #   make            build $(OUT)/Meyra.app
 #   make run        build and open it
-#   make release    build, zip for a github release, print the sha-256 and write release notes with it
+#   make check      build, run the self-test and check the signature
+#   make release    check, zip for a github release, print the sha-256 and write release notes with it
 #   make clean      remove $(OUT)
 # VERSION is the only place the version lives; it is stamped into Info.plist. OUT, BUNDLE_ID and SIGN can be
 # overridden, e.g. make SIGN="Developer ID Application: ..." for a distributable build, or make OUT=/tmp/x for a
 # second build next to one that is running.
 
-VERSION   = 0.7.0
+VERSION   = 0.8.0
 BUILD     = 1
 BUNDLE_ID = io.github.k33bs.meyra
 MIN_MACOS = 14.0
@@ -65,8 +66,13 @@ $(APP): $(BIN) resources/Info.plist resources/Shaders.metal resources/Meyra.enti
 run: $(APP)
 	open $(APP)
 
+# the self-test runs headless (no window, nothing saved) and fails the make on a failed case
+check: $(APP)
+	$(BIN) --self-test
+	codesign --verify --strict $(APP)
+
 # makes the files for a github release. it does not tag, create the release or upload anything
-release: $(APP)
+release: check
 	@rm -f $(ZIP)
 	ditto -c -k --keepParent --norsrc --noextattr --noqtn $(APP) $(ZIP)
 	@sha=$$(shasum -a 256 $(ZIP) | cut -d' ' -f1); \
@@ -76,4 +82,4 @@ release: $(APP)
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all run release clean
+.PHONY: all run check release clean

@@ -131,7 +131,7 @@ a preset sets many picture and motion settings at once. there are ten, on the nu
 > [!WARNING]
 > presets 8, 9 and 0 use a net that was trained on gta vi and on nothing else. on other games it may well do worse.
 
-<kbd>shift</kbd> + a number key saves your settings, as they are now, on that key. the built-in presets turn the
+<kbd>shift</kbd> + a number key of the number row (<kbd>⇧</kbd><kbd>1</kbd> … <kbd>⇧</kbd><kbd>0</kbd>) saves your settings, as they are now, on that key. the built-in presets turn the
 output rate off and put the newer motion switches back to their defaults; the side bars stay as you set them. more:
 [presets](MANUAL.md#presets) in the manual.
 
@@ -140,7 +140,8 @@ output rate off and put the newer motion switches back to their defaults; the si
 ## every setting in a few words
 
 one table for each menu. "key" is the key to press while the picture is the active window. a setting without a
-key is only in the menu.
+key is only in the menu. a key that steps through choices (<kbd>W</kbd> <kbd>H</kbd> <kbd>R</kbd> <kbd>C</kbd> <kbd>M</kbd>
+<kbd>N</kbd> <kbd>S</kbd> <kbd>T</kbd> <kbd>I</kbd> <kbd>.</kbd>) steps one back with <kbd>shift</kbd>.
 
 two words that come up often: the hud is what a game draws on top of the picture (map, score, text). the net is
 a small neural net: a trained filter for the picture, which the setting "enhance" runs.
@@ -159,7 +160,8 @@ a small neural net: a trained filter for the picture, which the setting "enhance
 | take the screen buffer late | | experimental. meant to remove one small wait. more work for the mac |
 | two screen buffers instead of three | | experimental. one frame less waits before the screen. the picture can stop for a moment |
 | game mode in full screen | | tells macos that meyra is a game. off is macos' own per-app switch, the app itself is not changed |
-| keep the gpu awake | | keeps the graphics chip fast. uses more power |
+| keep the gpu awake | | keeps the graphics chip fast for the net, the generators on the gpu and bring back detail. uses more power |
+| log where frames wait | | for a log: says where each frame waited on its way to the screen, how the window stands and how busy the mac is. off by itself, on for a run started with `--log` or `-frameLog` |
 | check for updates | | asks now if there is a newer meyra |
 | check for updates at launch | | asks every time meyra starts |
 | revert to previous version | | goes back to the meyra you had before |
@@ -178,6 +180,7 @@ more in the manual: [the screen and the last few ms](MANUAL.md#the-screen-and-th
 | choose source | <kbd>⇧</kbd><kbd>⌘</kbd><kbd>O</kbd> | card, format and sound in one window |
 | open replay folder | <kbd>⌘</kbd><kbd>O</kbd> | plays a folder of recorded test frames |
 | restart source | <kbd>⌘</kbd><kbd>R</kbd> | stops the card and starts it again |
+| keep capture on time under load | | experimental, off. a blackmagic device's "(blackmagic driver)" entry only: on a busy mac it tries to take the card's pictures and sound in on time instead of letting them wait their turn. not yet tried with a card |
 | save snapshot | <kbd>⌘</kbd><kbd>S</kbd> | saves one frame as a picture file |
 
 more in the manual: [capture devices and vendor drivers](MANUAL.md#capture-devices-and-vendor-drivers), [too few frames from the card](MANUAL.md#too-few-frames-from-the-card).
@@ -187,7 +190,7 @@ more in the manual: [capture devices and vendor drivers](MANUAL.md#capture-devic
 | setting | key | what it does |
 |---|---|---|
 | levels | <kbd>R</kbd> | fixes blacks that look grey or shadows that are too dark |
-| colour | <kbd>C</kbd> | exact colours, more contrast, or the strongest colours |
+| colour | <kbd>C</kbd> | the video standard, the computer standard, or the strongest colours |
 | noise filter | <kbd>D</kbd> | removes flicker in grainy games. adds delay |
 | stabilise | | experimental. meant to make edges steadier. small effect |
 | enhance real frames only | <kbd>O</kbd> | experimental. the net runs on real frames only |
@@ -220,24 +223,29 @@ more in the manual: [picture basics](MANUAL.md#picture-basics), [upscaling](MANU
 | frame schedule | <kbd>E</kbd> | early: a little less delay. on the tick: steadier motion |
 | output rate | | experimental. how many frames a second go to the screen: every signal tick, every screen refresh, fixed 30 / 50 / 60, times 2 / 3 / 4, times 2 following the gap, source rate (real frames only). best with block matching |
 | output rate: blend in-betweens instead of generating | | experimental. the frames in between are a soft cross-fade, nothing can tear |
+| output rate: apple's generator makes every in-between frame | | experimental. apple's makes 1/4, 1/2 and 3/4 of a gap, not only the middle; each slot shows the nearest, up to an eighth of a gap off. use it at generate at 1536×864 (at 1280×720 the made frames are softer, on some scenes no better than the real ones; 1536×864 is softer than full size too; for a 60 fps game 1344×768, at 1536×864 the quarters are hit and miss there) and only where slots fall off the middle: times 3 and 4, every refresh at 100 or 144 hz, even out the game's late frames. a few ms more delay, held on every pair while more than a few in a hundred get quarters (about 5-6 ms at 1536×864, 2-3 at 1280×720; a 30 fps game with even out: no change) |
 | output rate: real frames | | experimental. fewest, some, more, all: how many game frames are shown as they are when the screen's rate does not fit the game's |
 | output rate: ride out dropped frames | | experimental. one, two or three ticks (+17, +33, +50 ms delay, all the time) so a late game frame does not stutter |
-| output rate: even out the game's late frames | | experimental. needs ride out. smoother turns in most 30 fps games, more delay, nearly every frame is made. wrong for some games |
+| output rate: even out the game's late frames | | experimental. needs ride out, and every signal tick, every screen refresh or a fixed rate. with a generator that makes only the middle (apple's, unless it makes every in-between, the second one, metalfx) most slots show a real frame: use apple's making every in-between at 1536×864 or smaller, block matching or blend. smoother turns in most 30 fps games, more delay, nearly every frame is made. wrong for some games |
 | output rate: catch up after a hiccup | | experimental. every screen refresh, or a fixed rate with ride out: after a hiccup of meyra's own the delay comes back down instead of staying a refresh higher. not with even out. gains simulated only, not yet checked on a screen |
 | output rate: made frames give way | | experimental. times 2 / 3 / 4 and times 2 following the gap, or output rate off on the early schedule (not in turns) with a game at 55 fps and up: a made frame that would push a game frame a refresh later is left out. fewer made frames, less delay. gains simulated only, not yet checked on a screen |
+| output rate: line up with the screen's refresh | | experimental. where a frame spans two or more refreshes (60 fps on a 120 hz screen, fixed 30 on 60): a frame due just before a refresh waits until just after it, so it goes up a whole refresh later (8 ms at 120 hz). fewer uneven steps, about 2 ms more delay on average, 2 to 7 ms with even out. idle elsewhere and in full screen on a variable refresh screen. gains simulated only, not yet checked on a screen |
 | output rate: enhance the made frames too | | experimental. the enhance net keeps running while made frames go up. heavy |
 | frame generator | <kbd>I</kbd> | experimental. picks what makes the generated frames |
 | frame generator: download | <kbd>return</kbd> | gets the second generator's files, when it is chosen |
+| frame generator: metalfx with motion vectors | <kbd>I</kbd> | experimental. macos 26: apple's metalfx interpolator on the gpu, led by motion the media engine measures. as close to the real frames as apple's or closer, except on fades (32.6 against 31.2 db on nine test clips, about equal on real footage, 4 to 8 db worse on a fade), about 8 ms a frame against apple's 11, a cut or a very fast turn usually shows the real frame. tears on whips; at the left and right edge of fast pans the motion is taken from further in, a soft smear and some torn pieces stay. up to 2560×1440 |
 | find the whole picture's shift first | | experimental. block matching only: for when the whole picture moves fast |
 | take one side where the frames disagree | | experimental. block matching only: fewer double images |
 | find small fast things | | experimental. block matching only: a fast character or ball is followed instead of smeared |
 | go soft where the match is bad | | experimental. block matching with an output rate: soft instead of torn edges |
 | take one side, steady | | experimental. block matching only: calmer edges where something covers what is behind it |
 | keep the followed character whole | | experimental. block matching only: the character the camera follows keeps its outline |
+| keep still things out of the search | | experimental. block matching only: the scenery passing behind a hud no longer sticks to it or smears |
 | show a real frame across a cut | | experimental. block matching with an output rate: no torn made frame at a cut or a camera whip |
 | made frames as sharp as real ones | | experimental. block matching only: the made frames lose less detail |
-| generate at | <kbd>T</kbd> | a smaller size is faster and softer |
-| generate at: bring back detail from the real frames | <kbd>shift</kbd> + <kbd>T</kbd> | experimental. apple's generator at 1280×720 on a 1080p source, macos 26: the made frames get the real frames' fine detail back, about half of what 720 loses against full size, for about half a ms more a frame. still areas can shimmer a little more. the key also sets 1280×720 |
+| generate at | <kbd>T</kbd> | a smaller size is faster and softer. <kbd>shift</kbd> + <kbd>T</kbd> goes the other way |
+| generate at: fit larger sources | | on. a source larger than apple's generator takes (1440p, 4k; macos 27 tells the limit, an m4 max says 1920×1080; macos 26 has no query and the same is assumed) gets made frames from a copy shrunk to fit, enlarged back. off: such a source makes none |
+| generate at: bring back detail from the real frames | <kbd>⌥</kbd> + <kbd>T</kbd> | experimental. apple's generator at 1280×720 on a 1080p source, macos 26: the made frames get the real frames' fine detail back, about half of what 720 loses against full size, for about 0.7 ms more a frame. still areas can shimmer a little more. the key also sets 1280×720 |
 | generate at: trust only vectors that come back | | experimental. with the one above: a stricter test of the motion, measured no gain |
 | generated frame deadline | | how long meyra waits for a generated frame |
 | show late generated frames a refresh later | | shows a late generated frame instead of leaving it out |
@@ -250,7 +258,7 @@ more in the manual: [picture basics](MANUAL.md#picture-basics), [upscaling](MANU
 | tolerant repeat detection (tolerant repeats) | <kbd>P</kbd> | experimental. for capture cards with a noisy signal |
 | time frames by capture clock (capture clock) | <kbd>J</kbd> | experimental. uses the capture card's clock for timing |
 | skip only after a lasting backlog | | experimental. waits longer before it skips a frame |
-| match display refresh | | lets meyra change how often the screen redraws, to fit the game |
+| match display refresh | | lets meyra change how often the screen redraws, to fit the game. a variable refresh screen in full screen stays variable for sure only on automatic; source rate sets a fixed mode where the screen offers one, off leaves the mode alone |
 
 more in the manual: [frame generation](MANUAL.md#frame-generation), [output rate](MANUAL.md#output-rate), [huds and still things](MANUAL.md#huds-and-still-things), [cuts, repeats and timing](MANUAL.md#cuts-repeats-and-timing).
 
@@ -258,13 +266,15 @@ more in the manual: [frame generation](MANUAL.md#frame-generation), [output rate
 
 | setting | key | what it does |
 |---|---|---|
-| play audio | <kbd>A</kbd> | plays the console's sound |
+| play audio | <kbd>A</kbd> | plays the console's sound, held back to the picture's measured delay, whatever frame generation, the output rate or a preset adds |
 | output | | where the sound plays: automatic (the mac's default) or a device you pick. while it is unplugged the default plays |
 | volume up / down | <kbd>↑</kbd> <kbd>↓</kbd> | meyra's own volume, 5 % a press, not the mac's. also the number pad's <kbd>+</kbd> <kbd>−</kbd>, ⌘↑ ⌘↓ in the menu. a bar shows for 1.5 s. recordings keep the full level |
 | mute | <kbd>\\</kbd> | meyra's sound off and on (⌘\\ in the menu). every start is unmuted. where that key types another of meyra's keys (danish, japanese), only the menu mutes |
 | earlier by 5 ms | <kbd>;</kbd> | plays the sound a little earlier |
 | later by 5 ms | <kbd>'</kbd> | plays the sound a little later |
 | reset delay | | undoes earlier and later |
+| follow the picture's delay | | experimental, off. a change of the picture's delay is taken at once instead of over a few seconds |
+| ride out sound stalls | | experimental, off. small, medium, large: 60, 100 or 150 ms held in reserve (that much sound delay and one output call, about 3 ms), so a busy mac does not break the sound up. automatic: as much as the stalls of the last minutes asked for, 10 to 150 ms and the call |
 
 more in the manual: [sound](MANUAL.md#sound).
 
@@ -273,7 +283,7 @@ more in the manual: [sound](MANUAL.md#sound).
 | setting | key | what it does |
 |---|---|---|
 | the ten presets | <kbd>1</kbd> … <kbd>9</kbd>, <kbd>0</kbd> | many settings at once. see [presets](#presets) |
-| save current switches as | <kbd>shift</kbd> + number | saves the settings as they are now on that key |
+| save current switches as | <kbd>⇧</kbd><kbd>1</kbd> … <kbd>⇧</kbd><kbd>0</kbd> | saves the settings as they are now on that number key (the number row) |
 | remove my preset | | brings back the built-in preset on that key |
 | restore built-in presets | | brings back all ten built-in presets |
 
@@ -299,8 +309,8 @@ more in the manual: [recording](MANUAL.md#recording).
 | enter full screen | <kbd>F</kbd> | fills the screen. <kbd>esc</kbd> leaves |
 | actual size | <kbd>⌘</kbd><kbd>0</kbd> | makes the window as large as the console's picture |
 | full screen keeps the window's resolution | <kbd>X</kbd> | less work for the mac in full screen |
-| window size | <kbd>W</kbd> | goes to the next window size |
-| show status overlay | <kbd>H</kbd> | shows the numbers and every setting |
+| window size | <kbd>W</kbd> | goes to the next window size, <kbd>shift</kbd> + <kbd>W</kbd> to the one before |
+| show status overlay | <kbd>H</kbd> | shows the numbers, then every setting, then nothing. <kbd>shift</kbd> + <kbd>H</kbd> the other way |
 | freeze picture | <kbd>space</kbd> | holds the picture still, to compare settings |
 | compare | <kbd>/</kbd> | before and after in one picture. <kbd>shift</kbd> + <kbd>/</kbd> goes back |
 | minimize, zoom, bring all to front | | the usual mac window items |
@@ -365,13 +375,21 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
 - **check the cadence first** (<kbd>H</kbd> until the full overlay): `30 in 60 (every frame comes twice)` is the
   healthy case for a 30 fps game. anything else points at the game or the card (sections above and below).
 - **a 100 or 144 hz screen**: motion > match display refresh > automatic (the default) lets meyra switch it to a rate
-  the game fits. a variable refresh screen: set it to "variable" in system settings and go full screen (<kbd>F</kbd>).
+  the game fits. a variable refresh screen: set it to "variable" in system settings, keep match display refresh on
+  automatic and go full screen (<kbd>F</kbd>).
 - **slightly uneven with frame generation**: motion > frame schedule > on the tick (<kbd>E</kbd>), steadier than early.
 - **the game dips under 30 or runs unlocked**: motion > output rate (experimental) > every signal tick, with motion >
   frame generator > block matching (<kbd>I</kbd>). needs a screen at the signal's rate or variable refresh in full
   screen; fixed 50 or 60 the same, at a multiple. see [output rate](MANUAL.md#output-rate).
 - **30 fps on a screen kept at 100 or 144 hz**: output rate > every screen refresh with block matching. most of what you
-  see is made then. with apple's generator it looks uneven there: it makes only the middle frame.
+  see is made then. with apple's generator it looks uneven there: it makes only the middle frame. output rate > apple's
+  generator makes every in-between frame (experimental) has it make the quarters too, at generate at 1536×864 (at
+  1280×720 the made frames are softer, on some scenes no better than the real ones): most slots get a made frame,
+  still uneven (each up to an eighth of a gap, 4 ms, off its time): on a screen it looked choppy on camera pans.
+  better: the screen at 60 hz and output rate > times 3 or times 2 (see next).
+- **30 fps game, apple's generator, a 60 hz screen**: output rate > times 3 (or times 2): the real frame and the exact
+  middle, steps even, no even out or every in-between needed. on one 30 fps game it was steadier and about 30 ms quicker than fixed 60 with even
+  out, whose frames land somewhere else in the gap every run.
 - **a hitch every time the game drops a frame**: with an output rate on, output rate > ride out dropped frames > one
   tick (+17 ms), two (+33 ms) or three (+50 ms). costs that delay all the time.
 - **the delay stays a refresh higher after a hitch** (the overlay's delay up 17 ms and staying): output rate > catch up
@@ -380,9 +398,15 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
 - **more delay when the game drops a frame, with times 2 / 3 / 4 or times 2 following the gap, or at 55-60 fps on the
   early schedule**: output rate > made frames give way (experimental). fewer made frames. simulated only, not yet
   checked on a screen.
+- **uneven motion at 60 fps on a 120 hz screen, or at a fixed 30 on a 60 hz one, in bursts every few seconds**: output
+  rate > line up with the screen's refresh (experimental). about 2 ms more delay on average. simulated only, not yet
+  checked on a screen. does nothing at one frame a refresh, at 60 on 100 hz, or in full screen on a variable refresh
+  screen.
 - **a rattle on near detail while turning, 30 fps game**: output rate > even out the game's late frames (experimental),
   with ride out and every signal tick, every screen refresh or a fixed rate. more delay, nearly every frame is made,
-  wrong for some games.
+  wrong for some games. with apple's generator most of its slots show a real frame instead (it makes only the middle):
+  output rate > apple's generator makes every in-between frame (experimental, at generate at 1536×864) makes most of
+  them, each up to an eighth of a gap off; block matching makes each on its time.
 - **the card's timing wobbles**: motion > time frames by capture clock (<kbd>J</kbd>, experimental). only acts on the
   early schedule with frame generation on.
 - **the picture stops for a moment now and then**: turn meyra > two screen buffers instead of three back off.
@@ -401,17 +425,18 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
      still pictures only. picture > enhance > half precision makes some nets a little faster.
   2. supersample (<kbd>U</kbd>), more gpu work. preset <kbd>0</kbd> turns it on.
   3. output rate > enhance the made frames too, if on. heavy.
-  4. the second generator: back to apple's interpolator (<kbd>I</kbd>), which works on the neural engine, not the gpu.
+  4. the second generator or metalfx: back to apple's interpolator (<kbd>I</kbd>), which works on the neural engine, not
+     the gpu.
   5. noise filter (<kbd>D</kbd>), about 10 ms a frame. apple super resolution under upscaling (<kbd>M</kbd>), about
      9 ms: edge-aware (fsr 1) costs nothing worth measuring.
   6. meyra > take the screen buffer late, if on: it costs gpu time.
   7. window > full screen keeps the window's resolution (<kbd>X</kbd>), or a smaller window (<kbd>W</kbd>). softer.
 - **apple's generator too slow**: motion > generate at (<kbd>T</kbd>) a smaller size, 11 ms down to about 4 a frame,
-  softer made frames. 1080p sources only. at 1280×720, generate at > bring back detail from the real frames
-  (<kbd>shift</kbd> + <kbd>T</kbd>) wins back about half of what 720 loses against full size, for about half a ms more
-  (experimental, macos 26).
+  softer made frames. 1080p sources, and 1440p ones with fit larger sources. at 1280×720, generate at > bring back
+  detail from the real frames (<kbd>⌥</kbd> + <kbd>T</kbd>) wins back about half of what 720 loses against full
+  size, for about 0.7 ms more (experimental, macos 26).
 - **meyra > keep the gpu awake** makes the net and the second generator about one and a half times quicker on an idle
-  gpu, and keeps it awake for bring back detail too (not measured there). uses power. leave it off when another app
+  gpu, and keeps it awake for block matching, metalfx and bring back detail too (not measured there). uses power. leave it off when another app
   has the gpu busy.
 - the numbers in these docs come from an m4 max. a smaller mac wants lighter settings: start at <kbd>1</kbd>.
 
@@ -423,6 +448,8 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
   a few levels off: motion > tolerant repeat detection (<kbd>P</kbd>, experimental).
 - **the game runs at 40, dips, or sends no clean repeats**: an output rate fills the gaps whatever comes (see stutter
   above).
+- **no made frames at 1440p or 4k with apple's generator** ("not working for this picture"): the picture is larger
+  than it takes. motion > generate at > fit larger sources (on by default) hands it a copy that fits.
 - **"too much changes from frame to frame"**: a cut or a very fast move. normal, the real frame stays up.
 - **"the card sends only n of 60 frames a second"**: see the card section above.
 
@@ -432,7 +459,7 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
 - **with frame generation**: frame schedule > early (<kbd>E</kbd>), a few ms. with apple's interpolator also generated
   frame deadline > by the usual and generate at (<kbd>T</kbd>) 1280×720, down to about 23 ms. presets <kbd>5</kbd>
   and <kbd>7</kbd> do the early part.
-- **a variable refresh screen**: full screen (<kbd>F</kbd>). measured 25 → 5 ms without frame generation, 85 → 36 with.
+- **a variable refresh screen**: full screen (<kbd>F</kbd>), match display refresh on automatic. measured 25 → 5 ms without frame generation, 85 → 36 with. with an output rate, the one variable refresh screen tried did not follow it: a fixed 60 hz mode was smoother.
 - **what adds delay**: noise filter (about 10 ms), apple super resolution with frame generation (9 ms), ride out
   (17 ms a tick, all the time), even out late frames (about a tick and a half more), every screen refresh (about a
   refresh), the compressed layout (a little).
@@ -462,7 +489,8 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
 - **smear on fast pans**: apple's interpolator blurs there. the second generator at 480 lines (preset <kbd>6</kbd>)
   holds up best. a made frame across a scene cut: motion > better scene cut test (<kbd>K</kbd>).
 - **block matching tears edges or doubles things** (all experimental, under motion > frame generator): take one side,
-  steady; keep the followed character whole; find small fast things for a ball or a fast character. with an output
+  steady; keep the followed character whole; keep still things out of the search where the scenery smears along the
+  edge of a hud; find small fast things for a ball or a fast character. with an output
   rate also go soft where the match is bad and show a real frame across a cut, or output rate > blend in-betweens
   instead of generating, which cannot tear.
 - **still bad for this game**: frame generation off (<kbd>G</kbd>) or preset <kbd>3</kbd>.
@@ -472,16 +500,26 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
 - **blacks look grey or shadows crushed**: picture > levels (<kbd>R</kbd>): video range (16–235) when blacks are grey,
   full range (0–255) when shadows are crushed. the overlay shows the darkest value: 16 on a black picture means video
   range.
-- **flat, or too loud**: picture > colour (<kbd>C</kbd>): bt.709 is exact and a little flat, srgb has more contrast,
-  the screen's own is the most saturated.
+- **too dark, too light or too loud**: picture > colour (<kbd>C</kbd>): bt.709 is the video standard, on macos 27
+  shown like a tv in a dim room (deep shadows). srgb is the computer standard and shows lighter shadows than bt.709 on
+  macos 27. the screen's own is the most saturated.
 - **black stays dark grey with the compressed layout** (darkest about 30): the card packs it wrong, levels cannot undo
   that. uncompressed or a lower format can.
 - **odd brightness or colour**: picture > look (<kbd>.</kbd>) off, it is an experiment.
 
 ### sound
 
-- **out of step with the lips**: <kbd>;</kbd> earlier, <kbd>'</kbd> later, 5 ms a press (audio > earlier by 5 ms /
-  later by 5 ms, reset delay). bluetooth headphones cannot be brought in step.
+- **out of step with the lips**: meyra measures the picture's delay and holds the sound to it, also when frame
+  generation or the output rate change it (it settles within a few seconds; audio > follow the picture's delay makes
+  that quicker). what is left is your screen's own delay: <kbd>;</kbd> earlier, <kbd>'</kbd> later, 5 ms a press (audio
+  > earlier by 5 ms / later by 5 ms, reset delay), kept across modes. bluetooth headphones cannot be brought in step.
+- **the sound breaks up while the mac is busy** (compiles, exports): the sound comes in with each frame, and a busy mac
+  hands it over late. audio > ride out sound stalls holds 60, 100 or 150 ms more in reserve. it costs that much sound
+  delay and about 3 ms more where the sound is already behind the picture (bluetooth), little or nothing where it waits for the picture.
+  automatic holds only what the stalls of the last minutes asked for: about 13 ms on a calm mac, up to 150 while it
+  stalls. a stall larger than it has seen is heard once as a short pause; nothing is played twice.
+  with a blackmagic card, source > keep capture on time under load (experimental) tries the other end: the hand-over
+  itself is woken on time. no delay added; it may change nothing if the hold-up is in the card's own software.
 - **a blackmagic card plays about 50 ms behind**: pick its "(blackmagic driver)" entry under source, not "(standard
   capture)". that entry needs blackmagic's desktop video installed.
 - **no sound from a capture card**: source > audio input, pick the card's own sound. a usb card's is often named
@@ -507,15 +545,18 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
 
 ### everything else
 
-- **output rate or its switches are grey**: frame generation is off, or the mac is not on macos 26. the overlay's
-  output rate row says what is missing. catch up after a hiccup and made frames give way are also grey outside the
-  modes they act in (see their rows above), and the overlay's row says why.
-- **times 3 shows only real frames**: the screen is slower than three times the game; the overlay says "the screen
+- **output rate or its switches are grey**: frame generation is off, the mac is not on macos 26, or the source's
+  picture format is not one it takes. the overlay's output rate row says what is missing. even out the game's late
+  frames, catch up after a hiccup, made frames give way, line up with the screen's refresh and apple's generator makes
+  every in-between frame are also grey or idle outside the modes they act in (see their rows above), and the overlay's
+  row says why. while an output rate runs, frame schedule,
+  generated frame deadline and show late generated frames a refresh later are grey: the output rate decides.
+- **times 3 shows only real frames**: the screen is no faster than the game (60 fps on a 60 hz screen); the overlay says "the screen
   takes n /s".
 - **obs, discord or screen sharing shows a frozen window**: keep it visible, macos stops updating covered or minimised
   windows.
 - **meyra does not update itself**: move it to applications first, it cannot from a disk image or downloads.
-- **settings in a state**: a preset key resets picture and motion, `defaults delete io.github.k33bs.meyra` resets all.
+- **settings in a state**: a preset key resets most picture and motion switches (levels and colour stay), `defaults delete io.github.k33bs.meyra` resets all.
 
 ### send a useful report
 

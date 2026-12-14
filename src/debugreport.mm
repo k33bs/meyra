@@ -9,6 +9,8 @@
 #include "debugreport.h"
 #include "common.h"
 #include "detail.h"
+#include "framegen.h"
+#include "fit.h"
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <algorithm>
@@ -109,6 +111,15 @@ NSRegularExpression *rx(NSString *p) {
 // screen ("apple cinema display") is not one, nor a card made "for mac" or "(for ipad)": its own name stays
 #define DEVW_RE "(?:(?<!\\p{Latin})(?i:iPhone|iPad|iPod|iMac|MacBook|AirPods|HomePod)(?!\\p{Latin})|(?<!\\p{Latin})Mac(?!\\p{Latin})|(?:Apple (?:Watch|TV|Vision)|Vision Pro)(?!\\p{Ll}))"
 #define BEATS_RE "(?:Beats|Powerbeats)(?!\\p{Ll})"
+// every apostrophe look-alike a name can carry: ' ’ ʼ ‘ ´ ` ′ ＇ ("jane´s", typed on a german or spanish keyboard)
+#define APOS_RE "['’ʼ‘´`′＇]"
+// a latin-script owner before a chinese, japanese or korean possessive ("jane的airpods", "janeのairpods"), not a
+// device or connection word ("bluetooth的airpods"). one word in running text; a bare name may have two ("jane doeの")
+#define LATINPOSS_RE "(?!(?i:bluetooth|usb|wireless|wired|apple|mac|iphone|ipad)(?:的|の|의))[A-Za-z][\\p{L}\\p{M}\\p{N}._-]{0,30}?(?:的|の|의) ?"
+// where a name starts in a line: line start, after ": ", "-> ", "(", a quote, an emoji, "from ", "on ", "to "
+#define START_MID_RE "(?:(?<=[:(\\[>,;|\"“„«\\p{So}] )|(?<=[(\\[\"“„«‘])|(?<=\\b(?:from|on|to) ))"
+#define START_RE "(?:^|" START_MID_RE ")"
+#define LATINPOSS2_RE "(?:[A-Za-z][\\p{L}\\p{M}\\p{N}._-]* )?" LATINPOSS_RE
 #define NOTFOR_RE "(?<![Ff]or )(?<![Ff]or \\()"
 #define TRIG_RE NOTFOR_RE "(?:" DEVW_RE "|" BEATS_RE ")"
 #define QUAL_RE "(?:Pro|Max|Air|mini|Studio|Plus|Ultra|SE|touch|Watch|TV|Vision|\\d+(?:\\.\\d+)?)(?![\\p{L}\\p{N}])"
@@ -124,26 +135,30 @@ NSRegularExpression *rx(NSString *p) {
 #define NAMEW_RE "[^\\s„“”\"«»()\\[\\]\\p{N}]+"
 #define TAIL_RE NAMEW_RE "(?: (?!" ROLE_RE ")" NAMEW_RE "){0,5}(?: \\d{1,2})?(?=$| ?[”\"»’)\\]]| \\(| " ROLE_RE ")" // "von alex 2" too
 
-// what this mac knows about its owner: home folder, host name, full name
+// what a mac knows about its owner: home folder, host name, full name. made of given ones for the self-test
+std::vector<Rule> machineRulesOf(NSString *home, NSString *host, NSString *full) {
+    std::vector<Rule> r;
+    if (home.length > 1) r.push_back({rx([NSRegularExpression escapedPatternForString:home]), @"~"});
+    r.push_back({rx(@"/Users/[^/\\s]+"), @"~"});
+    if ([host.lowercaseString hasSuffix:@".local"]) host = [host substringToIndex:host.length - 6];
+    if (host.length >= 3) {
+        NSString *e = [NSRegularExpression escapedPatternForString:host];
+        r.push_back({rx([NSString stringWithFormat:@"%@(?:\\.local)?", e]), @"(host)"});
+    }
+    if (full.length >= 3)
+        r.push_back({rx([NSString stringWithFormat:@"(?<![\\p{L}\\p{N}_])%@(?![\\p{L}\\p{N}_](?<![的の의]))", // "jane doe的airpods" too
+                                                   [NSRegularExpression escapedPatternForString:full]]), @"(name)"});
+    return r;
+}
+
+// this mac's own
 const std::vector<Rule> &machineRules() {
     static std::vector<Rule> r;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSString *home = NSHomeDirectory();
-        if (home.length > 1) r.push_back({rx([NSRegularExpression escapedPatternForString:home]), @"~"});
-        r.push_back({rx(@"/Users/[^/\\s]+"), @"~"});
         char hb[256] = {};
         gethostname(hb, sizeof hb - 1); // not NSProcessInfo.hostName: that can wait on the network, on the main thread
-        NSString *host = @(hb);
-        if ([host.lowercaseString hasSuffix:@".local"]) host = [host substringToIndex:host.length - 6];
-        if (host.length >= 3) {
-            NSString *e = [NSRegularExpression escapedPatternForString:host];
-            r.push_back({rx([NSString stringWithFormat:@"%@(?:\\.local)?", e]), @"(host)"});
-        }
-        NSString *full = NSFullUserName();
-        if (full.length >= 3)
-            r.push_back({rx([NSString stringWithFormat:@"(?<![\\p{L}\\p{N}_])%@(?![\\p{L}\\p{N}_])",
-                                                       [NSRegularExpression escapedPatternForString:full]]), @"(name)"});
+        r = machineRulesOf(NSHomeDirectory(), @(hb), NSFullUserName());
     });
     return r;
 }
@@ -155,7 +170,7 @@ const std::vector<Rule> &frontRules() {
     static std::vector<Rule> r;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        r.push_back({rx(@"(?<![\\p{L}\\p{N}])(?:\\p{Lu}[\\p{L}.-]* )?\\p{Lu}[\\p{L}\\p{N}._-]*(?:['’]s|s['’]) (?=\\p{Lu}|\\p{Ll}*[A-Z])"), @""});
+        r.push_back({rx(@"(?<![\\p{L}\\p{N}])(?:\\p{Lu}[\\p{L}.-]* )?\\p{Lu}[\\p{L}\\p{N}._-]*(?:" APOS_RE "s|s" APOS_RE ") (?=\\p{Lu}|\\p{Ll}*[A-Z])"), @""});
         r.push_back({rx(@"(?<![\\p{L}\\p{N}])(?:\\p{Lu}[\\p{L}.-]* )?\\p{Lu}[\\p{L}\\p{N}._-]*s (?=" MODEL_RE ")"), @""});
     });
     return r;
@@ -182,8 +197,20 @@ const std::vector<Rule> &rules() {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         r = frontRules();
-        r.push_back({rx(@"(?<=[\\p{L}\\p{N}\\p{Pf}\\p{Pe}\"'’]) " PREP_RE " [„“\"«]?" OWNER_RE), @""});
-        r.push_back({rx(@"(?<=[\\p{L}\\p{N}]) d['’]" OWNER_RE), @""});
+        // (p{Co}: a known device name held out by scrubKnown's mark, "airpods pro von alex" with "airpods pro" listed)
+        r.push_back({rx(@"(?<=[\\p{L}\\p{N}\\p{Pf}\\p{Pe}\\p{Co}\"'’]) " PREP_RE " [„“\"«]?" OWNER_RE), @""});
+        r.push_back({rx(@"(?<=[\\p{L}\\p{N}\\p{Co}]) d['’]" OWNER_RE), @""});
+        // a mac's or a phone's network name, "janes-macbook-pro.local", "mary-anns-ipad": the device part stays
+        // a latin owner before a cjk possessive in front of an apple name ("jane的iphone相机")
+        r.push_back({rx(@START_MID_RE LATINPOSS2_RE "(?=" MODEL_RE ")"), @""}); // two words where a name starts ("jane smith的")
+        r.push_back({rx(@"(?<![\\p{L}\\p{N}_])" LATINPOSS_RE "(?=" MODEL_RE ")"), @""});
+        // a mac's or a phone's network name, "janes-macbook-pro.local", "mary-anns-ipad": the device part stays. only a
+        // possessive-looking part ("janes-") or a .local name, so "made-for-ipad" and "thunderbolt-3-mac" stay; a product
+        // word ending in s right before the device is not one ("airpods-iphone", "wireless-mac"). not before a full stop:
+        // "cases-iphone." reads as a sentence's end as well as "janes-iphone." (the non-latin owner below has no such s)
+        r.push_back({rx(@"(?<![\\p{L}\\p{N}._-])(?:[\\p{L}\\p{N}]+-)*(?!(?i:airpods|wireless|plus|pros?|homepods?|beats|headphones|speakers)-)[\\p{L}\\p{N}]*[sS]-(?=(?i:macbook|imac|mac|iphone|ipad)(?:-[\\p{L}\\p{N}]+)*(?:\\.local)?(?![\\p{L}\\p{N}.-]))"), @""});
+        r.push_back({rx(@"(?<![\\p{L}\\p{N}._-])(?:[\\p{L}\\p{N}]+-)+(?=(?i:macbook|imac|mac|iphone|ipad)(?:-[\\p{L}\\p{N}]+)*\\.local(?![\\p{L}\\p{N}-]))"), @""});
+        r.push_back({rx(@"(?<![\\p{L}\\p{N}._-])(?:[\\p{L}\\p{N}]+-)*[\\p{L}\\p{N}]*[\\p{L}&&[^\\p{Latin}]][\\p{L}\\p{N}]*-(?=(?i:macbook|imac|mac|iphone|ipad)(?:-[\\p{L}\\p{N}]+)*(?:\\.local)?(?![\\p{L}\\p{N}-]|\\.[\\p{L}\\p{N}]))"), @""}); // a non-latin owner: "алекс-macbook-pro"
         r.insert(r.end(), idRules().begin(), idRules().end());
     });
     return r;
@@ -198,9 +225,9 @@ const std::vector<Rule> &nameRules() {
     dispatch_once(&once, ^{
         r.push_back({rx(@"(?<=[\\p{L}\\p{N}\\p{Pf}\\p{Pe}\"'’]) " PREP_RE " (?:[„“\"«‘] ?)?(?!" MODEL_RE ")" TAIL_RE "(?: ?[”\"»’])?"), @""});
         r.push_back({rx(@"(?<=[\\p{L}\\p{N}]) d['’](?!" MODEL_RE ")" TAIL_RE), @""});
-        r.push_back({rx(@"^(?:[\\p{L}\\p{N}._-]+ )?[\\p{L}\\p{N}._-]+(?:['’][sS]|[sS]['’]) (?=\\p{Lu}|\\p{Ll}*[A-Z])"), @""});
+        r.push_back({rx(@"^(?:[\\p{L}\\p{N}._-]+ )?[\\p{L}\\p{N}._-]+(?:" APOS_RE "[sS]|[sS]" APOS_RE ") (?=\\p{Lu}|\\p{Ll}*[A-Z])"), @""});
         r.push_back({rx(@"^(?:[\\p{L}\\p{N}._-]+ )?[\\p{L}\\p{N}._-]+s (?=" MODEL_RE ")"), @""});
-        r.push_back({rx(@"^[^A-Za-z0-9]{1,40}?(?:的|の|의) ?(?=[A-Za-z0-9])"), @""});
+        r.push_back({rx(@"^(?:[^A-Za-z0-9]{1,40}?(?:的|の|의) ?|" LATINPOSS2_RE ")(?=[A-Za-z0-9])"), @""});
         r.push_back({rx(@"  +"), @" "});
     });
     return r;
@@ -212,9 +239,11 @@ void apply(NSMutableString *m, const std::vector<Rule> &rs) {
 }
 }
 
+// a line foundation cannot read (cut inside a character, a stray byte) is read with its bad bytes replaced; never
+// handed back raw, unscrubbed
 std::string scrub(const std::string &s) {
-    NSMutableString *m = [ns(s) mutableCopy];
-    if (!m) return s;
+    NSMutableString *m = [ns(utf8Valid(s)) mutableCopy];
+    if (!m) return "";
     apply(m, machineRules());
     apply(m, rules());
     return str(m);
@@ -240,21 +269,21 @@ static NSString *nameOnly(NSMutableString *m) {
 }
 
 std::string scrubName(const std::string &s) {
-    NSMutableString *m = [ns(s) mutableCopy];
-    if (!m) return s;
+    NSMutableString *m = [ns(utf8Valid(s)) mutableCopy];
+    if (!m) return "";
     apply(m, machineRules());
     return str(nameOnly(m));
 }
 
 // each known name is held out of the running-text rules by a private-use mark while they run, then put back as its
 // scrubName: so "câmera do studio display" is not cut by the rule for "iphone do alex"
-std::string scrubKnown(const std::string &s, std::vector<std::string> names) {
-    NSMutableString *m = [ns(s) mutableCopy];
-    if (!m) return scrub(s);
+static std::string scrubKnownWith(const std::string &s, std::vector<std::string> names, const std::vector<Rule> &mach) {
+    NSMutableString *m = [ns(utf8Valid(s)) mutableCopy];
+    if (!m) return "";
     std::sort(names.begin(), names.end(), [](const std::string &a, const std::string &b) { return a.size() > b.size(); }); // "iphone von alex kamera" before "iphone von alex"
     NSMutableArray<NSString *> *marks = [NSMutableArray new], *clean = [NSMutableArray new];
     for (auto &n : names) {
-        NSString *raw = ns(n);
+        NSString *raw = ns(utf8Valid(n));
         if (n.size() < 3 || !raw || marks.count >= 0x1000 || ![m containsString:raw]) continue;
         unichar u = 0xE000 + marks.count;
         NSString *mark = [NSString stringWithCharacters:&u length:1];
@@ -262,11 +291,49 @@ std::string scrubKnown(const std::string &s, std::vector<std::string> names) {
         [marks addObject:mark];
         [clean addObject:ns(scrubName(n)) ?: @""];
     }
-    apply(m, machineRules());
+    // this mac's own first: the owner rules below take a possessive word, and "jane doe’s" cut to "jane" would no
+    // longer be the full name
+    apply(m, mach);
+    // an owner right in front of a known name that is only part of a longer one ("jane’s airpods pro" in a line, "airpods
+    // pro" listed: the mark hides the device word the front rules look for). in front of an apple or beats name: a
+    // possessive word anywhere ("cannot open jane’s airpods" keeps "cannot open"), with one more capitalised word only
+    // where a name starts (line start, after ": ", "-> ", "(", a quote: "mary ann’s"), and "janes " without an apostrophe
+    // only there. in front of another listed name only where a name starts: "elgato’s cam link 4k" in a sentence is a
+    // product. a cjk possessive with a short owner, cjk or latin, not a sentence ("无法打开设备的", "デバイスの")
+    if (marks.count) {
+        static NSRegularExpression *dev = rx(@"^(?:" MODEL_RE "|" BEATS_RE ")");
+        NSMutableString *all = [NSMutableString new], *apple = [NSMutableString new], *other = [NSMutableString new];
+        for (NSUInteger i = 0; i < marks.count; i++) {
+            [all appendString:marks[i]];
+            [[dev firstMatchInString:clean[i] options:0 range:NSMakeRange(0, clean[i].length)] ? apple : other appendString:marks[i]];
+        }
+        NSString *start = @START_RE;
+        // a word in front of an owner there that starts a sentence, not a name ("cannot open jane’s airpods"). where a
+        // name starts, 0.8.0's short list: a longer one took a name's own first word ("in ho’s airpods pro" kept "in").
+        // inside a sentence also common title-case verbs ("cannot record jane’s" keeps "record"). a full stop only
+        // after a title or an initial ("dr.", "st.", "j."): a sentence's end ("not now. jane’s") is no part of a name
+        NSString *preStart = @"(?!(?:Cannot|Can" APOS_RE "t|Could|Unable|Failed|Open|Opening|Access|Use|Using|Connect|Connecting|The|A|An|Your|No|Not|With|For|From|To|On|Turn|Is|Was) )(?:(?:Dr|Mr|Mrs|Ms|Mx|St|Jr|Sr|\\p{Lu})\\.|[\\p{Lu}\\p{Lo}][\\p{L}\\p{M}-]*) ";
+        NSString *pre = @"(?!(?:Cannot|Can" APOS_RE "t|Could|Unable|Failed|Open|Opening|Access|Use|Using|Connect|Connecting|The|A|An|Your|No|Not|With|For|From|To|On|Turn|Is|Was|Record|Recording|Start|Starting|Stop|Play|Playing|Find|Reach|Load|Read|Write|Select|Enable|Disable|Pair|Remove|Add|Reset|Configure|Initialize|Activate|Mount|Save|Run|Launch|Switch|Set|Disconnect|Capture|Stream|Show|Get|Allow|Pause|Resume|Lost|Busy|In|Device|This|That) )(?:(?:Dr|Mr|Mrs|Ms|Mx|St|Jr|Sr|\\p{Lu})\\.|[\\p{Lu}\\p{Lo}][\\p{L}\\p{M}-]*) ";
+        NSString *part = @"(?:" PART_RE "|los|las) "; // "de", "van der", "de los" inside a name
+        NSString *word = @"\\p{L}(?:[\\p{L}\\p{M}\\p{N}._-]|" APOS_RE "(?=\\p{L}{2}))*"; // o’brien too
+        NSString *poss = @"(?:" APOS_RE "[sS]?|[sS]" APOS_RE ") ";
+        std::vector<Rule> own;
+        auto add = [&](NSString *chars, NSString *pat) { if (chars.length) own.push_back({rx([NSString stringWithFormat:@"%@(?=[%@])", pat, chars]), @""}); };
+        // "apple’s" is no owner: the guard sits right before the owner's word, after the words in front of it
+        add(apple, [NSString stringWithFormat:@"%@(?:%@|%@){0,3}(?!Apple" APOS_RE ")%@%@", start, part, preStart, word, poss]);
+        add(apple, [NSString stringWithFormat:@"(?<![\\p{L}\\p{N}_" APOS_RE "])(?:%@){0,1}(?!Apple" APOS_RE ")%@%@", pre, word, poss]);
+        add(apple, [NSString stringWithFormat:@"%@(?!(?:Access|Settings|Devices|Headphones|Speakers|Accessories|Options|Status|Glass|Is|Has|Was|Does|This|Its|His|Hers) )[\\p{Lu}\\p{Lo}][\\p{L}\\p{M}\\p{N}._-]*s ", start]);
+        add(other, [NSString stringWithFormat:@"%@(?:%@|%@){0,3}%@%@", start, part, preStart, word, poss]);
+        add(all, @START_MID_RE LATINPOSS2_RE);                // first: two words where a name starts ("jane smith的")
+        add(all, @"(?:^|(?<=[\\s\\p{P}]))(?:(?![^\\s\\p{P}]*?(?:无法|無法|不能|无|設備|设备|裝置|装置|您|你|デバイス|この|その|あの|ません|기기|장치|당신|없))(?:[^\\s\\p{P}\\p{Co}A-Za-z0-9]|・){1,16}?(?:的|の|의) ?|" LATINPOSS_RE ")");
+        (apply)(m, own); // in parentheses: not std::apply by argument lookup
+    }
     apply(m, rules());
     for (NSUInteger i = 0; i < marks.count; i++) [m replaceOccurrencesOfString:marks[i] withString:clean[i] options:0 range:NSMakeRange(0, m.length)];
     return str(m);
 }
+
+std::string scrubKnown(const std::string &s, std::vector<std::string> names) { return scrubKnownWith(s, names, machineRules()); }
 
 // --self-test: the rules alone (not this mac's own name) on names as macos makes them in a few languages
 int scrubTest() {
@@ -359,6 +426,120 @@ int scrubTest() {
         bad += !ok;
         printf("%s scrubKnown \"%s\" -> \"%s\"%s\n", ok ? "ok  " : "FAIL", c.in, got.c_str(), ok ? "" : (" (want \"" + std::string(c.want) + "\")").c_str());
     }
+    // an owner in front of (or behind) a listed name that is only part of the device's own: macos names earphones
+    // "<first name>’s airpods pro", and a shorter name of another device can be in the list. invented names. the last
+    // ones must come out as they went in: no personal name, nothing taken
+    static const Known part[] = {
+        {"sound in step with the picture (output: Jane’s AirPods Pro, chosen)", "AirPods Pro", "sound in step with the picture (output: AirPods Pro, chosen)"},
+        {"   audio 48000 frames/s | in step (output: Jane's AirPods Pro)", "AirPods Pro", "   audio 48000 frames/s | in step (output: AirPods Pro)"},
+        {"audio output chosen [#1a2b] -> Janes AirPods Pro", "AirPods Pro", "audio output chosen [#1a2b] -> AirPods Pro"},
+        {"audio output chosen [#1a2b] -> Mary Ann’s AirPods", "AirPods", "audio output chosen [#1a2b] -> AirPods"},
+        {"audio output chosen [#1a2b] -> James’ AirPods Max", "AirPods Max", "audio output chosen [#1a2b] -> AirPods Max"},
+        {"audio output chosen [#1a2b] -> Алекс’s AirPods Pro", "AirPods Pro", "audio output chosen [#1a2b] -> AirPods Pro"},
+        {"audio output chosen [#1a2b] -> 张伟的AirPods Pro", "AirPods Pro", "audio output chosen [#1a2b] -> AirPods Pro"},
+        {"audio output chosen [#1a2b] -> 알렉스의 AirPods Pro", "AirPods Pro", "audio output chosen [#1a2b] -> AirPods Pro"},
+        {"sound (output: Jane’s MacBook Pro Speakers)", "MacBook Pro Speakers", "sound (output: MacBook Pro)"}, // a listed apple name keeps its device words (as before)
+        {"avfoundation: audio from Jane’s MacBook Pro Microphone (chosen)", "MacBook Pro Microphone", "avfoundation: audio from MacBook Pro Microphone (chosen)"},
+        {"avfoundation: audio from Jane’s iPhone Microphone (chosen)", "iPhone Microphone", "avfoundation: audio from iPhone Microphone (chosen)"},
+        {"source start: Jane’s iPhone Camera, format default", "iPhone Camera", "source start: iPhone Camera, format default"},
+        {"sound (output: Jane’s Beats Studio Buds)", "Beats Studio Buds", "sound (output: Beats Studio Buds)"},
+        {"sound (output: Janes Beats Flex)", "Beats Flex", "sound (output: Beats Flex)"},
+        {"audio output chosen [#1a2b] -> Pat’s Desk Speakers", "Desk Speakers", "audio output chosen [#1a2b] -> Desk Speakers"},
+        {"sound (output: AirPods Pro von Jane, chosen)", "AirPods Pro", "sound (output: AirPods Pro, chosen)"},
+        {"sound (output: Bose Desk Speakers)", "Desk Speakers", "sound (output: Bose Desk Speakers)"},
+        {"sound (input: USB Video, auto: same name; output: MacBook Pro Speakers)", "MacBook Pro Speakers", "sound (input: USB Video, auto: same name; output: MacBook Pro)"},
+        {"audio output automatic -> Studio Monitors", "Studio Monitors", "audio output automatic -> Studio Monitors"},
+        {"source start: Cam Link 4K (for Mac mini), format default", "Cam Link 4K (for Mac mini)", "source start: Cam Link 4K (for Mac mini), format default"},
+        // every apostrophe look-alike, a latin owner before a cjk possessive, a katakana full name, o’brien
+        {"sound (output: Jane´s AirPods Pro)", "AirPods Pro", "sound (output: AirPods Pro)"},
+        {"sound (output: Jane‘s AirPods Pro)", "AirPods Pro", "sound (output: AirPods Pro)"},
+        {"sound (output: Jane`s AirPods Pro)", "AirPods Pro", "sound (output: AirPods Pro)"},
+        {"sound (output: Jane′s AirPods Pro)", "AirPods Pro", "sound (output: AirPods Pro)"},
+        {"sound (output: Jane＇s AirPods Pro)", "AirPods Pro", "sound (output: AirPods Pro)"},
+        {"sound (output: Jane的AirPods Pro)", "AirPods Pro", "sound (output: AirPods Pro)"},
+        {"sound (output: JaneのAirPods Pro)", "AirPods Pro", "sound (output: AirPods Pro)"},
+        {"sound (output: Jane의 AirPods Pro)", "AirPods Pro", "sound (output: AirPods Pro)"},
+        {"sound (output: アレックス・スミスのAirPods Pro)", "AirPods Pro", "sound (output: AirPods Pro)"},
+        {"sound (output: O’Brien’s AirPods Pro)", "AirPods Pro", "sound (output: AirPods Pro)"},
+        {"last error: Cannot Open Jane’s AirPods Pro: busy", "AirPods Pro", "last error: Cannot Open AirPods Pro: busy"},
+        // two words of an owner after an ordinary word, four where a name starts (particles too); a verb stays
+        {"last error: Cannot Open Mary Ann’s AirPods Pro: busy", "AirPods Pro", "last error: Cannot Open AirPods Pro: busy"},
+        {"the device Mary Ann’s AirPods Pro is busy", "AirPods Pro", "the device AirPods Pro is busy"},
+        {"sound (output: Ana Maria de Souza’s AirPods Pro, chosen)", "AirPods Pro", "sound (output: AirPods Pro, chosen)"},
+        {"audio output chosen [#1a2b] -> Mary Ann Lee Smith’s AirPods", "AirPods", "audio output chosen [#1a2b] -> AirPods"},
+        {"last error: Cannot Record Jane’s AirPods Pro", "AirPods Pro", "last error: Cannot Record AirPods Pro"},
+        // where a name starts its own first word goes too ("in" is no sentence's start there); "apple’s" is no owner even
+        // after another word; a sentence's full stop is no abbreviation's; "dr." is
+        {"sound (output: In Ho’s AirPods Pro, chosen)", "AirPods Pro", "sound (output: AirPods Pro, chosen)"},
+        {"last error: Connected Apple’s AirPods Pro", "AirPods Pro", "last error: Connected Apple’s AirPods Pro"},
+        {"last error: Capture Stopped. Mary Ann’s AirPods Pro Is In Use", "AirPods Pro", "last error: Capture Stopped. AirPods Pro Is In Use"},
+        {"audio output chosen [#1a2b] -> Dr. Smith’s Bose QC35 II", "Bose QC35 II", "audio output chosen [#1a2b] -> Bose QC35 II"},
+        {"last error: Not Now. Jane’s AirPods Pro", "AirPods Pro", "last error: Not Now. AirPods Pro"},
+        // ordinary text in front of a listed name stays: a brand's possessive in a sentence, a title-case error, a cjk
+        // sentence, a connection word before a cjk possessive
+        {"the card Elgato’s Cam Link 4K entry", "Cam Link 4K", "the card Elgato’s Cam Link 4K entry"},
+        {"last error: Cannot Access MacBook Pro Microphone", "MacBook Pro Microphone", "last error: Cannot Access MacBook Pro Microphone"},
+        {"last error: 无法打开设备的AirPods Pro", "AirPods Pro", "last error: 无法打开设备的AirPods Pro"},
+        {"last error: デバイスのAirPods Proは使用中です", "AirPods Pro", "last error: デバイスのAirPods Proは使用中です"},
+        {"last error: 기기의 AirPods Pro를 사용할 수 없습니다", "AirPods Pro", "last error: 기기의 AirPods Pro를 사용할 수 없습니다"},
+        {"sound (output: Bluetooth的AirPods Pro)", "AirPods Pro", "sound (output: Bluetooth的AirPods Pro)"},
+    };
+    for (auto &c : part) {
+        std::string got = scrubKnown(c.in, {c.name, "USB Video"});
+        bool ok = got == c.want;
+        bad += !ok;
+        printf("%s scrubKnown, a listed name inside a longer one: \"%s\" -> \"%s\"%s\n", ok ? "ok  " : "FAIL", c.in, got.c_str(), ok ? "" : (" (want \"" + std::string(c.want) + "\")").c_str());
+    }
+    { // a mac's or a phone's network name in running text loses the owner part; hyphenated device words stay
+        bool ok = scrub("seen Janes-MacBook-Pro.local and Mary-Anns-iPad, Jane-Does-Mac-mini, janes-macbook-pro.local, Jane-Doe-MacBook-Air.local") == "seen MacBook-Pro.local and iPad, Mac-mini, macbook-pro.local, MacBook-Air.local"
+                  && scrub("Built-in Retina Display, USB-C Digital AV Multiport Adapter, Wi-Fi, Made-for-iPad keyboard, Thunderbolt-3-Mac dock") == "Built-in Retina Display, USB-C Digital AV Multiport Adapter, Wi-Fi, Made-for-iPad keyboard, Thunderbolt-3-Mac dock";
+        printf("%s scrub: a network name like Janes-MacBook-Pro.local keeps only the device part, other hyphenated names stay\n", ok ? "ok  " : "FAIL");
+        bad += !ok;
+    }
+    { // two listed names joined by a cjk possessive: the first is a device, not an owner
+        bool ok = scrubKnown("sound (output: Elgato HD60 X的Desk Speakers)", {"Elgato HD60 X", "Desk Speakers"}) == "sound (output: Elgato HD60 X的Desk Speakers)";
+        printf("%s scrubKnown: a listed name before 的 / の / 의 and another listed name stays\n", ok ? "ok  " : "FAIL");
+        bad += !ok;
+    }
+    { // a network name before a sentence's full stop goes too; one that runs on into a domain is not a sentence's end
+        // a latin s-name before a full stop stays: "cases-iphone." reads the same as "janes-iphone."; a non-latin one goes
+        bool ok = scrub("seen Mary-Anns-iPad. cannot reach Janes-MacBook-Pro. seen Алекс-MacBook-Pro. seen Beats-Janes-iPhone") == "seen Mary-Anns-iPad. cannot reach Janes-MacBook-Pro. seen MacBook-Pro. seen iPhone"
+                  && scrub("see Made-for-iPad. and Thunderbolt-3-Mac. then iPad.com") == "see Made-for-iPad. and Thunderbolt-3-Mac. then iPad.com"
+                  && scrub("seen AirPods-iPhone. and Wireless-Mac.") == "seen AirPods-iPhone. and Wireless-Mac."; // a product word is no owner
+        printf("%s scrub: a network name at the end of a sentence: a non-latin owner goes, an s-name stays (a plural would read the same)\n", ok ? "ok  " : "FAIL");
+        bad += !ok;
+    }
+    { // this mac's own names (made up here: "jane ann doe", /Users/jane, Janes-MacBook-Pro) run before the owner rules: an
+      // owner rule that took only "ann doe’s" would leave "jane" where the full name was to go
+        std::vector<Rule> mach = machineRulesOf(@"/Users/jane", @"Janes-MacBook-Pro.local", @"Jane Ann Doe");
+        static const Known mine[] = {
+            {"last error: Cannot Open Jane Ann Doe’s AirPods Pro: busy", "AirPods Pro", "last error: Cannot Open (name)’s AirPods Pro: busy"},
+            {"last error: The device Jane Ann Doe’s MacBook Pro Microphone is busy", "MacBook Pro Microphone", "last error: The device (name)’s MacBook Pro Microphone is busy"},
+            {"last error: Cannot Open Jane Ann Doe´s AirPods Pro: busy", "AirPods Pro", "last error: Cannot Open (name)´s AirPods Pro: busy"},
+            {"saved in /Users/jane/Movies on Janes-MacBook-Pro.local", "Movies", "saved in ~/Movies on (host)"},
+            {"sound (output: Jane Ann Doe的AirPods Pro)", "AirPods Pro", "sound (output: (name)的AirPods Pro)"},
+        };
+        for (auto &c : mine) {
+            std::string got = scrubKnownWith(c.in, {c.name, "USB Video"}, mach);
+            bool ok = got == c.want;
+            bad += !ok;
+            printf("%s scrubKnown, this mac's own name first: \"%s\" -> \"%s\"%s\n", ok ? "ok  " : "FAIL", c.in, got.c_str(), ok ? "" : (" (want \"" + std::string(c.want) + "\")").c_str());
+        }
+    }
+    { // the same look-alikes and latin owners in a bare name (the devices section) and in running text
+        struct C { const char *in, *want; bool name; } cs[] = {
+            {"Jane´s Bose QC35 II", "Bose QC35 II", true}, {"Jane‘s Elgato HD60 X", "Elgato HD60 X", true}, {"Jane′s Desk Speakers", "Desk Speakers", true},
+            {"Jane的Galaxy Buds2 Pro", "Galaxy Buds2 Pro", true}, {"JaneのWH-1000XM4", "WH-1000XM4", true}, {"Jane의 Galaxy Buds", "Galaxy Buds", true},
+            {"Bluetooth的WH-1000XM4", "Bluetooth的WH-1000XM4", true},
+            {"source Jane´s iPhone Camera, format default", "source iPhone Camera, format default", false}, {"source Jane的iPhone相机, format default", "source iPhone相机, format default", false}};
+        bool ok = true;
+        for (auto &c : cs) {
+            std::string got = c.name ? scrubName(c.in) : scrub(c.in);
+            if (got != c.want) { ok = false; printf("     got \"%s\" for \"%s\"\n", got.c_str(), c.in); }
+        }
+        printf("%s scrub: every apostrophe look-alike and a latin owner before 的 / の / 의 go in a bare name and in running text, a connection word stays\n", ok ? "ok  " : "FAIL");
+        bad += !ok;
+    }
     return bad;
 }
 
@@ -389,6 +570,13 @@ std::string machine() {
     v.push_back("gpu " + (dev ? str(dev.name) : std::string("none")) + ", thermal state " + th +
                 ", low power mode " + (pi.lowPowerModeEnabled ? "on" : "off"));
     if (gSet.genDetail && *detail::note()) v.push_back(std::string("detail from the real frames: off on this mac, ") + detail::note()); // switched on, and refused
+    if (gSet.genMulti && *framegen::multiLast()) v.push_back(std::string("every in-between: refused on this mac, ") + framegen::multiLast() + (*framegen::multiNote() ? "" : " (cleared since)")); // fixed texts, nothing to scrub
+    if (framegen::multiParked()) v.push_back("every in-between: " + std::to_string(framegen::multiParked()) + " calls given up on, still running");
+    if (framegen::available()) { // genFit: the limit a larger source is fitted to. numbers only
+        fit::Limit l = framegen::limit();
+        v.push_back("apple's interpolator takes up to " + std::to_string(l.dim) + " a side, " + std::to_string(l.px) + " pixels (" + (framegen::limitAsked() ? "asked" : "assumed: the system gave none")
+                    + "), fit larger sources " + (gSet.genFit ? "on" : "off"));
+    }
     return join(v);
 }
 
@@ -432,6 +620,23 @@ std::string access(bool commandLine) {
     return join(v);
 }
 
+// colour > bt.709: macos 27 shows the itur_709 tag as gamma 2.4 (128 -> 121), read literally the profile's camera
+// curve gives about 140. one pixel through colorsync on the cpu, only when asked (report, self-test)
+int bt709MidGrey() {
+    CGColorSpaceRef a = CGColorSpaceCreateWithName(kCGColorSpaceITUR_709), b = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    float in[4] = {128 / 255.0f, 128 / 255.0f, 128 / 255.0f, 1}, out[4] = {-1, -1, -1, 1};
+    CGBitmapInfo bi = kCGImageAlphaNoneSkipLast | kCGBitmapFloatComponents | kCGBitmapByteOrder32Little;
+    CGContextRef ca = a ? CGBitmapContextCreate(in, 1, 1, 32, 16, a, bi) : NULL, cb = b ? CGBitmapContextCreate(out, 1, 1, 32, 16, b, bi) : NULL;
+    CGImageRef img = ca ? CGBitmapContextCreateImage(ca) : NULL;
+    if (img && cb) CGContextDrawImage(cb, CGRectMake(0, 0, 1, 1), img);
+    if (img) CGImageRelease(img);
+    if (ca) CGContextRelease(ca);
+    if (cb) CGContextRelease(cb);
+    if (a) CGColorSpaceRelease(a);
+    if (b) CGColorSpaceRelease(b);
+    return out[1] >= 0 && out[1] <= 1 ? (int)lround(out[1] * 255) : -1;
+}
+
 std::string displays(NSScreen *windowScreen) {
     std::vector<std::string> v;
     for (NSScreen *s in NSScreen.screens) {
@@ -454,6 +659,9 @@ std::string displays(NSScreen *windowScreen) {
         v.push_back(l);
     }
     if (v.empty()) v.push_back("(no screens)");
+    int g = bt709MidGrey();
+    v.push_back(g < 0 ? "colour: bt.709 mid grey unknown" : "colour: bt.709 shows mid grey 128 as " + std::to_string(g) + " on srgb" +
+                (g >= 119 && g <= 123 ? " (tv curve, gamma 2.4)" : g >= 135 ? " (lighter, camera curve)" : ""));
     return join(v);
 }
 
@@ -513,6 +721,11 @@ static std::string argText(NSString *k, id o) {
     return valueText(o);
 }
 
+bool secondLine(const std::string &l) {
+    for (const char *p : {"t ", "   ", "extras:", "speed:"}) if (!l.rfind(p, 0)) return true;
+    return false;
+}
+
 int settingsTest() {
     int bad = 0;
     auto check = [&](const char *what, bool ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; };
@@ -526,6 +739,10 @@ int settingsTest() {
     check("settings: drawables 3 is not a change", atDefault(@"drawables", @3, reg));
     check("settings: rateCatchUp and rateYield on are changes, off are not", !atDefault(@"rateCatchUp", @YES, reg) && !atDefault(@"rateYield", @YES, reg) &&
           atDefault(@"rateCatchUp", @NO, reg) && atDefault(@"rateYield", @NO, reg));
+    check("settings: ratePhase on is a change, off is not", !atDefault(@"ratePhase", @YES, reg) && atDefault(@"ratePhase", @NO, reg));
+    check("settings: audioFollow on is a change, off is not", !atDefault(@"audioFollow", @YES, reg) && atDefault(@"audioFollow", @NO, reg));
+    check("settings: audioCushion 2 is a change, 0 is not", !atDefault(@"audioCushion", @2, reg) && atDefault(@"audioCushion", @0, reg));
+    check("settings: rtCapture on is a change, off is not", !atDefault(@"rtCapture", @YES, reg) && atDefault(@"rtCapture", @NO, reg));
     check("settings: a dictionary is listed", !atDefault(@"formats", @{@"avf:x": @"1"}, reg));
     check("settings: two sources with the same short id get two labels",
           entryLabel("audioInputs", "avf:4F2B8D10-3A6C-4E97-B5D1-8C0E6A29F347") != entryLabel("audioInputs", "avf:5A3E9C21-7B40-4D8E-A1F6-3C9B0E7D2A15"));

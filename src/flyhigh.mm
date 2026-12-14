@@ -141,7 +141,7 @@ const char *note() {
     static thread_local char text[200];
     if (installed()) return "";
     os_unfair_lock_lock(&gNoteLock);
-    if (gRefused) snprintf(text, sizeof text, "second generator not usable: %s", gWhy.c_str());
+    if (gRefused) { if (snprintf(text, sizeof text, "second generator not usable: %s", gWhy.c_str()) >= (int)sizeof text) utf8Trim(text); } // a cut reason ends on a whole character
     else snprintf(text, sizeof text, "frame generator files not installed");
     os_unfair_lock_unlock(&gNoteLock);
     return text;

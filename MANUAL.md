@@ -93,7 +93,7 @@ work while the picture has focus. you do not have to read any further than this 
 | / | compare | the original against the finished picture, so you can see whether any of this does something |
 | Z | plain passthrough | all processing off, for when you just want the signal |
 | G | frame generation | off for games where reaction time matters most. 3 is the preset for that |
-| F | full screen | esc leaves it. on a variable refresh screen full screen also means much less delay |
+| F | full screen | esc leaves it. on a variable refresh screen full screen also means much less delay (match display refresh on automatic). with an output rate, the one variable refresh screen tried did not follow it: a fixed 60 hz mode was smoother |
 | W | next window size | 720p up to whatever fits the screen |
 | space | freeze | holds the newest real frame while you flip switches on it |
 | tab | record | what is on screen goes to a .mov in movies/meyra |
@@ -107,7 +107,7 @@ work while the picture has focus. you do not have to read any further than this 
 then, as the mood takes you:
 
 - 30 fps game, hud shimmers in motion: try preset 4 (smooth), or see [huds and still things](#huds-and-still-things).
-- every ms counts: preset 3 (fastest), full screen on a variable refresh screen, and
+- every ms counts: preset 3 (fastest), full screen on a variable refresh screen (match display refresh on automatic), and
   [the screen and the last few ms](#the-screen-and-the-last-few-ms).
 - playing gta vi: presets 8, 9 and 0 use a net trained on that game and nothing else.
 - blacks look grey, shadows look crushed, or something else is plainly wrong:
@@ -197,12 +197,15 @@ the card)". it clears after 2 s back at the rate.
 ## presets
 
 ten sets of picture and motion switches on the number keys. each starts from the same plain base, so a key always
-gives the same thing; levels, colour, audio, window, display, gpu awake and the side bars are left alone. vsync is
+gives the same thing; levels, colour, audio, window, display, gpu awake, the side bars, keep capture on time and
+log where frames wait are left alone. vsync is
 part of a preset: every built-in one turns it on, one of your own sets it as you saved it. the output
-rate goes off, and its own switches (blend, real frames, ride out, even out, catch up, give way, enhance made frames) and the six newer
-block matching switches go back to their defaults, as do bring back detail and trust only vectors that come back; a preset of your own saved
+rate goes off, and its own switches (blend, real frames, ride out, even out, catch up, give way, line up, every in-between, enhance made frames) and the seven newer
+block matching switches go back to their defaults, as do bring back detail and trust only vectors that come back, and
+fit larger sources goes back on; a preset of your own saved
 before v0.6.0 does the same, as it did not know them, and one saved before v0.7.0 sets catch up, give way, bring back
-detail and trust to off. shift + number saves the switches as they are over that slot, and again overwrites what you saved there. presets > remove my preset brings
+detail and trust to off, and one saved with v0.7.0 or before sets line up, every in-between and keep still things out of the search off and
+fit larger sources on. shift + a number key of the number row (⇧1 … ⇧0) saves the switches as they are over that slot, and again overwrites what you saved there. presets > remove my preset brings
 that slot's built-in one back, restore built-in presets all of them. the overlay shows which one is on, and
 "(changed)" once one of its switches is.
 
@@ -213,9 +216,9 @@ that slot's built-in one back, restore built-in presets all of them. the overlay
 | <kbd>3</kbd> | fastest | no generated frames, light sharpening | 0.6 |
 | <kbd>4</kbd> | smooth | soft still rule, hud lock, better cut test | 31.5 |
 | <kbd>5</kbd> | smooth, less delay | the same, early schedule | 28.9 |
-| <kbd>6</kbd> | second generator | the second generator at 480 lines | 31.5 |
+| <kbd>6</kbd> | second generator | the second generator at 480 lines, soft still rule, hud lock, better cut test | 31.5 |
 | <kbd>7</kbd> | second generator, less delay | the same, early schedule | 26.8 |
-| <kbd>8</kbd> | GTA6 clean | a net trained on gta vi on real frames, light sharpening, hud lock | 31.6 |
+| <kbd>8</kbd> | GTA6 clean | a net trained on gta vi on real frames, light sharpening, soft still rule, hud lock, better cut test | 31.6 |
 | <kbd>9</kbd> | GTA6 clean, second generator | the net and the second generator, early schedule | 28.9 |
 | <kbd>0</kbd> | GTA6 everything | the net and most experiments at once, on the tick | 31.6 |
 
@@ -227,7 +230,8 @@ that slot's built-in one back, restore built-in presets all of them. the overlay
 
 ## keys
 
-work while the picture has focus. the overlay shows them too, next to what each is set to.
+work while the picture has focus. the overlay shows them too, next to what each is set to. a key that steps through
+choices (W H R C M N S T I .) steps one back with shift.
 
 | key | picture |
 |---|---|
@@ -239,20 +243,20 @@ work while the picture has focus. the overlay shows them too, next to what each 
 | <kbd>N</kbd> | next enhance net, then off. nets of over 64 passes (the still-picture one) are menu only |
 | <kbd>O</kbd> | enhance on real frames only (experimental) |
 | <kbd>Y</kbd> | steady enhance (experimental) |
-| <kbd>M</kbd> | next upscaler, hashed filters included. apple super resolution only where the mac has it |
+| <kbd>M</kbd> | next upscaler, hashed filters included. apple super resolution only where the mac has it. shift + M the one before |
 | <kbd>U</kbd> | supersample (experimental) |
 | <kbd>[</kbd> <kbd>]</kbd> | sharpening down / up |
-| <kbd>.</kbd> | look: off, mild, middle, strong (experimental) |
+| <kbd>.</kbd> | look: off, mild, middle, strong (experimental). shift + . the other way |
 
 | key | motion |
 |---|---|
 | <kbd>G</kbd> | frame generation |
-| <kbd>I</kbd> | next frame generator: apple's, second at 480 lines, second at 720 lines, block matching. without the second generator's files it is one stop, where return downloads them |
+| <kbd>I</kbd> | next frame generator: apple's, second at 480 lines, second at 720 lines, block matching, metalfx with motion vectors. without the second generator's files it is one stop, where return downloads them. shift + I the other way |
 | <kbd>return</kbd> | download the second generator, only while it is chosen and not installed |
 | <kbd>E</kbd> | frame schedule: early or on the tick |
-| <kbd>S</kbd> | next rule for still areas in generated frames |
-| <kbd>T</kbd> | generate at: full size, 864, 768, 720 lines |
-| <kbd>shift</kbd> + <kbd>T</kbd> | bring back detail from the real frames on, off. on also sets 1280×720, off leaves the size. a short line says which, or why it cannot (not a 1080p source, not apple's generator, macos too old) |
+| <kbd>S</kbd> | next rule for still areas in generated frames, shift + S the one before |
+| <kbd>T</kbd> | generate at: full size, 864, 768, 720 lines. shift + T the other way: 720, 768, 864, full size |
+| <kbd>⌥</kbd> + <kbd>T</kbd> | bring back detail from the real frames on, off. on also sets 1280×720, off leaves the size. a short line says which, or why it cannot (not a 1080p source, not apple's generator, macos too old) |
 | <kbd>Q</kbd> | mark a hud area: the next drag on the picture always shows the real frame (esc cancels) |
 | <kbd>L</kbd> | hud lock (experimental) |
 | <kbd>K</kbd> | cut test (experimental) |
@@ -267,8 +271,8 @@ work while the picture has focus. the overlay shows them too, next to what each 
 | <kbd>shift</kbd> + <kbd>tab</kbd> | keep the last 30 seconds instead of recording from start to stop, and back |
 | <kbd>/</kbd> | compare: original against final cut left / right, above / below, diagonal, side by side, stacked, then every stage, off (shift + / goes back) |
 | <kbd>1</kbd> … <kbd>9</kbd>, <kbd>0</kbd> | presets: a whole set of picture and motion switches at once |
-| <kbd>shift</kbd> + number | save the switches as they are now over that preset (again to overwrite, presets > remove my preset undoes it) |
-| <kbd>H</kbd> | status overlay: compact, with the switches, off |
+| <kbd>⇧</kbd><kbd>1</kbd> … <kbd>⇧</kbd><kbd>0</kbd> | save the switches as they are now over that preset, shift + a number key of the number row (again to overwrite, presets > remove my preset undoes it) |
+| <kbd>H</kbd> | status overlay: compact, with the switches, off (shift + H the other way) |
 | <kbd>F</kbd> | full screen (esc leaves it) |
 | <kbd>W</kbd> | next window size, in full screen the next size the picture is made at |
 | <kbd>X</kbd> | full screen keeps the window's resolution |
@@ -289,6 +293,7 @@ menu only.
 |---|---|---|---|
 | source | device, input or format, audio input, restart source | ⌘R | |
 | source | format > layout (experimental, only where the format offers both): uncompressed (least delay), compressed (mjpeg) | | uncompressed |
+| source | keep capture on time under load (experimental, a blackmagic device's (blackmagic driver) entry only) | | off |
 | source | save snapshot (png, to pictures) | ⌘S | |
 | picture | levels: automatic, video range, full range | R | automatic |
 | picture | colour: bt.709, srgb, the screen's own | C | bt.709 |
@@ -310,18 +315,19 @@ menu only.
 | motion | frame generation | G | on |
 | motion | frame schedule: early, on the tick | E | on the tick |
 | motion | still areas in generated frames: exact match only, soft, by motion against contrast (two kinds) | S | exact match only |
-| motion | generate at: full size, 1536×864, 1344×768, 1280×720 (apple's interpolator: smaller is faster and softer) | T | full size |
-| motion | generate at > bring back detail from the real frames, trust only vectors that come back (apple's interpolator at 1280×720 on a 1080p source, macos 26, experimental) | shift + T (bring back detail) | off |
+| motion | generate at: full size, 1536×864, 1344×768, 1280×720 (apple's interpolator: smaller is faster and softer; metalfx: full size and 1280×720) | T | full size |
+| motion | generate at > fit larger sources (apple's interpolator: a source over its limit gets a copy shrunk to fit) | | on |
+| motion | generate at > bring back detail from the real frames, trust only vectors that come back (apple's interpolator at 1280×720 on a 1080p source, macos 26, experimental) | option + T (bring back detail) | off |
 | motion | generated frame deadline: by the slowest, by the usual (early schedule) | | by the slowest |
 | motion | show late generated frames a refresh later | | off |
-| motion | frame generator (experimental): apple's interpolator, a second one from files you install, at 480 or 720 lines, or block matching (no files) | I | apple's |
+| motion | frame generator (experimental): apple's interpolator, a second one from files you install, at 480 or 720 lines, block matching (no files), or metalfx with motion vectors (macos 26) | I | apple's |
 | motion | frame generator > find the whole picture's shift first, take one side where the frames disagree (block matching, experimental) | | off |
-| motion | frame generator > find small fast things, go soft where the match is bad, take one side, steady, keep the followed character whole, show a real frame across a cut, made frames as sharp as real ones (block matching, experimental) | | off |
+| motion | frame generator > find small fast things, go soft where the match is bad, take one side, steady, keep the followed character whole, keep still things out of the search, show a real frame across a cut, made frames as sharp as real ones (block matching, experimental) | | off |
 | motion | output rate (experimental): off, every signal tick, every screen refresh, fixed 30 / 50 / 60 fps, times 2 / 3 / 4, times 2 following the gap, source rate (real frames only) | | off |
 | motion | output rate > blend in-betweens instead of generating (experimental) | | off |
 | motion | output rate > real frames: fewest (evenest motion), some, more, all (experimental) | | some |
 | motion | output rate > ride out dropped frames: off, one tick (+17 ms), two ticks (+33 ms), three ticks (+50 ms) (experimental) | | off |
-| motion | output rate > even out the game's late frames, catch up after a hiccup, made frames give way, enhance the made frames too (experimental) | | off |
+| motion | output rate > even out the game's late frames, catch up after a hiccup, made frames give way, line up with the screen's refresh, apple's generator makes every in-between frame, enhance the made frames too (experimental) | | off |
 | motion | hud lock (experimental): what has stood still for a second keeps its real pixels in generated frames | L | off |
 | motion | mark hud area, clear hud areas, show hud areas: up to 8 rectangles that always show the real frame in generated ones | Q | none |
 | motion | cut test (experimental): scene cuts told by a coarse picture and its histogram, flashes let through | K | off |
@@ -330,6 +336,8 @@ menu only.
 | motion | skip only after a lasting backlog (experimental): a frame is skipped to catch up only after half a second behind | | off |
 | motion | match display refresh: off, automatic, source rate | | automatic |
 | audio | play audio, earlier / later by 5 ms | A, ; ' | on, 0 |
+| audio | follow the picture's delay (experimental) | | off |
+| audio | ride out sound stalls (experimental): off, small, medium, large, automatic | | off |
 | audio | output: automatic or a device | | automatic |
 | audio | volume up / down, mute | ↑ ↓ (⌘↑ ⌘↓), \\ (⌘\\) | 100 %, unmuted |
 | window | show status overlay | H | on |
@@ -340,11 +348,12 @@ menu only.
 | window | compare: off, original against final (left / right, above / below, diagonal, side by side, stacked), every stage | / | off |
 | recording | record what is on screen to a .mov, or keep the last 30 seconds and save them when asked | tab, shift + tab | off |
 | recording | recording menu: size (as shown, 2160p, 1440p, 1080p, 720p), bitrate (by size, or 10 to 100 mbit), overlay and hint lines in the file, open recordings folder | | at most 1080p, by size, not in the file |
-| presets | ten sets of switches, save the current ones over one, remove one of yours, restore the built-in ones | 1 … 9, 0 | |
+| presets | ten sets of switches, save the current ones over one, remove one of yours, restore the built-in ones | 1 … 9, 0; ⇧1 … ⇧0 saves | |
 | meyra | vsync | V | on |
 | meyra | take the screen buffer late, two screen buffers instead of three (experimental) | | off |
 | meyra | game mode in full screen | | on |
 | meyra | keep the gpu awake (uses more power) | | off |
+| meyra | log where frames wait (for a log) | | off, on for a run with `--log` or `-frameLog` |
 | meyra | turn meyra off: the capture device is let go and nothing is drawn, generated or played. the window and the settings stay, the same item turns it on again | | |
 | meyra | check for updates, at launch, revert to previous version | | at launch: on |
 | help | keyboard shortcuts, copy debug report, common problems and fixes (the readme's [help](README.md#help) in the browser), discord | | |
@@ -374,9 +383,14 @@ what goes on after.
 
 - **levels**: if blacks look grey or shadows look crushed, pick the range by hand. the overlay shows the darkest
   value seen: 16 on a black picture means the source sends video range.
-- **colour**: how the picture's colours are handed to macos. bt.709 is what the source says they are and looks
-  the same on every screen, a little flat. srgb has the contrast of a tv. the screen's own skips colour
-  management: most saturated, and different on each screen.
+- **colour**: how the picture's colours are handed to macos. bt.709 is the video standard, what the source says
+  they are. on macos 27 it is shown the way a reference tv shows it (gamma 2.4): the darkest of the three, deep
+  shadows, best in a dim room. srgb is the computer standard: the same numbers with lighter shadows and mid-tones
+  (about gamma 2.2), easier in a bright room. the screen's own skips colour management: most saturated, and
+  different on each screen. the tv curve for bt.709 was seen on macos 27; macos 15 and later most likely do the
+  same, macos 14 is the open question (the colour spaces involved first appear with macos 15) and may show bt.709
+  lighter. the debug report says how this mac shows it: `colour: bt.709 shows mid grey 128 as 121 on srgb` is the
+  tv curve, about 140 the lighter one.
 - **dither removal**: many games add a fine checker or noise pattern to hide banding. upscaled and sharpened it
   turns into grain. this takes it out before anything else touches the picture. leave it on unless a game
   looks smeared in flat areas.
@@ -388,7 +402,7 @@ what goes on after.
   small. at source size after dither removal. it steps aside while frames are generated: only the real ones would
   be steadied. the motion comes from a block search in the shaders on a quarter size copy.
 - **sharpening**: brightness only, colour is left alone, and limited so edges get no bright halos. off, low,
-  medium, high. with enhance or metalfx on, go lower.
+  medium, high. with an enhance net on, go lower; with metalfx upscaling medium is the usual pick.
 - **look** (experimental, off): a tone curve and one factor on the colours, put on last, before sharpening. fitted on
   before / after videos of gta vi with the dlss 5 look. most of what makes that look is such a curve plus new
   lighting; the lighting cannot be had from a video signal, so only the curve is here. it changes brightness and
@@ -402,7 +416,8 @@ what goes on after.
   for when you just want the signal. one thing is still done: when the display's queue has backed up (after the
   display changed mode, after a stall), one exact repeat is left out to clear a place, as with frame generation
   off. it used to be exempt and then ran two to three refreshes behind for good.
-- **snapshot**: one processed frame as png in pictures, without the overlay.
+- **snapshot**: one processed frame as png in pictures, without the overlay. tagged with the colour setting (bt.709,
+  or srgb also for the screen's own), as the recording.
 
 ### upscaling
 
@@ -503,7 +518,8 @@ and a guess needs watching.
     against real 60 fps frames: 34.0 / 35.7 db (480 / 720) to apple's 32.2 on moderate motion, 29.2 / 29.9 to 30.0
     on fast motion.
     starting it takes a few seconds, the picture is shown without generated frames meanwhile.
-  - generate at is for apple's interpolator and is idle while the second generator is in use. still areas, hud
+  - generate at is for apple's interpolator (metalfx takes full size and 1280×720) and is idle while the second
+    generator is in use. still areas, hud
     lock, cut test and both schedules work the same with either. it needs what frame generation needs
     (macos 26, apple silicon). hidden, for tests: `-genModelDir DIR` reads the three files from another folder.
   - **block matching** (experimental): quicker than apple's, searches pans up to about
@@ -513,7 +529,7 @@ and a guess needs watching.
     disagree about what moves where, the side that fits its surroundings is taken instead of a double image. the
     method follows macframegen and zerofg (see `THIRD_PARTY_NOTICES.md`), the code is meyra's own. generate at is
     idle with it, like with the second generator.
-  - six more switches for block matching, all experimental and off, all measured on made-up scenes and recorded
+  - seven more switches for block matching, all experimental and off, all measured on made-up scenes and recorded
     clips with a test tool, not judged by many eyes yet. none of them acts while blend in-betweens is on (see
     [output rate](#output-rate)):
     - **find small fast things**: the coarse levels of the search lose anything narrower than about two of their cells,
@@ -529,6 +545,17 @@ and a guess needs watching.
     - **keep the followed character whole**: a still or slow thing in front of moving scenery (the character the camera
       follows) keeps its outline, ground only one of the two frames shows is filled from around it, and the picture's
       border is left alone. about 0.3 ms more a pair.
+    - **keep still things out of the search**: what has stood still for about a second (the hud, the minimap, a logo)
+      and the hud areas you marked are taken out of both frames before the motion is searched, filled in from the
+      picture around them, and put back after the frame is made, as the two real frames have them (a hud that glows
+      or flickers by a few levels comes back with its flicker). a fixed hud then no longer drags the
+      scenery next to it to a stop, and its edges no longer smear into what passes behind. it keeps its own record of
+      what stood still, so it works with hud lock off too (with hud lock on, hud lock still has the last word). a
+      pixel that changes between the two frames by more than a few levels is never taken out. the frame generator
+      line in the overlay says "nothing still" while nothing has stood still long enough: the first second or so, or a
+      scene without a hud. on test clips with a hud over a pan the scenery within 32 px
+      of the hud came out 1.2 to 1.4 db closer to the real frame. a character that stands still in front of a pan
+      comes out exact, but one that only bobs a little can come out a little softer. about 0.8 ms more a pair.
     - **show a real frame across a cut** (output rate only, grey without one): when most of the picture fits no motion (a cut, a camera
       whip), the slots show the nearer real frame instead of a made one torn between two pictures, until most fits
       again.
@@ -536,15 +563,66 @@ and a guess needs watching.
       way, about 0.88 of a real frame's on the test clips. this gives it back (0.98), held inside what is around each
       pixel so nothing rings. a slightly wrong match gets sharper too. 0.16 ms more a made frame. with an output rate
       most frames on screen can be made ones, which is when it matters most.
+  - **metalfx with motion vectors** (experimental, macos 26, greyed where the gpu has no metalfx frame interpolation):
+    apple's metalfx frame interpolator on the gpu. the media engine measures how each 16×16 block moved between the
+    two real frames, the vectors are spread to every pixel and handed to it with a flat depth. against real 60 fps
+    frames, moving pixels, nine clips: 32.6 db, apple's 31.2 at full size and 27.4 at 1280×720, block matching 33.6.
+    on a second, larger set of clips with real footage the two came out about equal; on fades it was 4 to 8 db worse.
+    about 6 to 8 ms a made frame at 1080p (about 5 with a 60 fps game), a chained pair up to about 8.4, a primed
+    pair up to about 12, so late frames are likelier than with apple's. gpu figures depend on how busy the gpu
+    already is. sources over 2560×1440 are refused (4k took 14 ms, at worst 23) and apple's runs. it keeps a history
+    and wants every pair to follow the one before; after a gap (a pair not asked, a new size, the generator chosen
+    again) it is primed first, about 2 ms more for that pair (up to 6). at a cut or a very fast turn it usually
+    hands back the newer real frame unchanged: no made frame, the real frame stays up, and the
+    overlay counts it as handed back, not late. 15 handed back in a
+    row reset its history, 30 refuse it. it makes only the middle, like apple's. when it does not start or keeps
+    failing, apple's takes over and the motion line says why. generate at 1280×720 works with it (about 4.4 ms,
+    level with or a little slower than apple's there, 28.9 db, much softer); the other sizes are idle and T skips
+    them. bring back detail is idle with it. seen on still frames: on a whip sharp torn chunks where apple's smears.
+    edge guard: where a pan brings new picture in at the left or right edge, a block's match lies outside the older
+    frame and the media engine's vector there is about 0 or the wrong way, which tore a band of pieces along that
+    edge. those blocks take the motion from further in; a block still between the two real frames (a hud) keeps its
+    own. a row whose motion reads under 4 px a pair is left as it is, but the media engine reads in steps of 2 px, so
+    a 3 px pan reads 4 on some rows and is touched there (made-up 3 px pan: about 0.3 db lower at that edge). seven
+    clips (pans, whips, a moving scene, a spin), 48 px bands: left 22.5 to 23.1 db, right 22.7 to 23.7, pixels off by
+    more than 40 from 4.1 to 3.4 %, the inside and top and bottom the same. what stays: a soft smear about half the
+    motion wide at that edge, some rows still wrong on very fast pans (about 90 px a pair), top and bottom as before,
+    and a hud at a side edge can be pulled along a little (0.2 to 0.5 db in a hud box, by clip). a fast thing near a
+    side edge moving inward can hand its motion to the background between it and the edge for a frame or two (seen
+    on made-up scenes only). with black bars at the sides (a 4:3 game in 16:9) it does nothing: the tear at the
+    picture's own edge stays. about 0.2 ms more a made frame (0 to 0.3 median). `-genEdgeGuard 0` on the command
+    line turns it off for a run; a run log then says so. the method follows metalgoose (see
+    `THIRD_PARTY_NOTICES.md`), the code is meyra's own.
 - **generate at**: apple's interpolator is quicker on a smaller picture. this hands it a smaller copy of each
   real frame and scales the generated frame back up; real frames are not touched. full size takes about 11 ms a
-  frame, 1536×864 about 7.4, 1344×768 about 6, and 1280×720 (its fast path, what "generate at 720p" was) about 3.6.
+  frame, 1536×864 about 7, 1344×768 about 6, and 1280×720 (its fast path, what "generate at 720p" was) about 3.6.
   generated frames get softer on the way down, seen most on fast pans: against the real 60 fps frames of two
   clips, 30.8 / 30.3 db at full size, 30.5 / 29.6 at 864, 29.9 / 29.1 at 768, 28.1 / 28.0 at 720. the in-between
-  sizes are shrunk on the cpu (a plain area filter in six bands, about 0.6 ms). 1080p sources only, and it only
+  sizes are shrunk on the cpu (a plain area filter in six bands, about 0.6 ms). 1080p sources, and with fit larger
+  sources (below) also a larger source the one shrink reaches near its shape (1440p: all three sizes; 4k, or a shape
+  far from 16:9: none, it runs at the fitted size and generate at says so). it only
   saves delay on the early schedule, and there only with the deadline "by the usual" (below): by the slowest
-  never waits less than 12 ms. measured, real frame arrival to its present call: 30.6 ms at full size, 26.5 at
+  never waits less than 12 ms (6 while bring back detail acts). measured, real frame arrival to its present call: 30.6 ms at full size, 26.5 at
   864, 24.9 at 768, 22.6 at 720 (28.8 at 720 by the slowest).
+  - **fit larger sources** (on): apple's interpolator has a size limit. macos 27 tells it (on an m4 max: 1920 a side
+    and 1920×1080 in pixels; macos 26 has no query, and where macos 27's answers 0 the same is assumed), and the run log and the debug report say
+    what it told. a larger source (2560×1440, 3840×2160) starts a session and then fails every call ("not working
+    for this picture"). with this on, such a source gets a copy shrunk to a size near its shape that the
+    interpolator takes without padding (1440p and 4k: 1920×1080; 2560×1600: 1792×1120; 3440×1440: 1920×800;
+    3840×1080: 1920×544), by
+    the same area filter as generate at, and the made frame is enlarged back by position. real frames are not
+    touched. measured on a fast 1080p clip enlarged to 1440p and 4k: the made frame is within 0.1 db of what the
+    1080p source itself gets (28.98 against 28.91 db at 1440p) against the true middle frame. cost, each real frame
+    on the render thread: the source is converted (which a larger source did not need before) and shrunk. at 1440p
+    the two together take about 0.8 ms in the app (0.78 over 145 s of one run; the shrink is split in six bands, so
+    other cores share it, and its cpu summed over them is not measured). at 4k about 2.9 ms (convert 1.5 + shrink
+    1.4, in a test program, not in the app). the call at 1920×1080: 10.9 ms on average in the app at 1440p (13.7 the
+    slowest call after the first second), 12-17 ms paced in a test program. looked at once on a screen: a 1440p clip replayed on one mac,
+    full screen, 29.4 made frames a second from 30 fps content. not yet from a card, not at 4k. a source more than
+    twice the fitted size either way, or with no size the interpolator takes near its shape (4096×2160, 3840×1440,
+    3840×1620, 3840×2400, 5k and up), is not fitted: it fails as before, and the
+    idle reason says that no size the interpolator takes is near its shape and at least half its size. apple's interpolator only: block matching and metalfx keep their own sizes.
+    the overlay says "at 1920×1080 (fitted)". off: as before.
   - **bring back detail from the real frames** (experimental, off; apple's interpolator at 1280×720 on a 1080p source,
     macos 26, greyed otherwise): while apple's interpolator works on the
     720 copies, the media engine finds how each 16×16 block moved between the two copies. each 8×8 patch of
@@ -559,27 +637,28 @@ and a guess needs watching.
     own full size frame is no better than its 720 one. on a fast camera turn it is about level with 1536×864 (the
     made frame at 720 is wrong there, and moved detail cannot fix that). on moving things the frame to frame shimmer showed no difference
     to 720 alone that the measure could see; where nothing moves it can shimmer more than 720 alone. the vectors are
-    made beside apple's call: about half a ms more a frame than 720 alone (0.1 to 0.45 in the last runs), the slow 1 in
+    made beside apple's call: about 0.7 ms more a frame than 720 alone, the slow 1 in
     20 about 1 ms more. the gpu part is waited for at most 3 ms, else that frame goes up at 720. once 20 frames in a
     row were made this way, by the slowest waits at least 6 ms instead of 12. idle while the noise filter is on (real frames are shown filtered then, and
     raw detail would be grain in the made ones only). a made frame whose vectors come too late goes up at 720 as before.
-    <kbd>shift</kbd> + <kbd>T</kbd> turns it on and off. on also sets generate at to 1280×720, off leaves the size as it is.
+    <kbd>⌥</kbd> + <kbd>T</kbd> turns it on and off. on also sets generate at to 1280×720, off leaves the size as it is.
     the menu item only goes on at 1280×720; left on and greyed (another size, another generator, a 4k source) it is
-    idle, and shift + T or a preset turns it off. the method follows playglide, see `THIRD_PARTY_NOTICES.md`.
+    idle, and option + T or a preset turns it off. the method follows playglide, see `THIRD_PARTY_NOTICES.md`.
   - **trust only vectors that come back** (experimental, off, greyed unless the one above is on): a second set of
     vectors the other way, and a side whose vector does not lead back to where it started gives no detail. measured no
     gain: it changes pixels in every made frame, and the score by 0.01 db at most, down. kept to look at by eye.
 - **frame schedule**: on the tick gives the steadiest motion. early shows frames a few ms sooner (about 3).
 - **generated frame deadline** (early schedule): how long after a real frame arrives its generated frame is
   waited for. **by the slowest** (as it always was): the slowest frame of the last few seconds plus 2.5 ms, and
-  never under 12 ms. safe, but one slow frame holds every frame back, and the second generator on a shared gpu
+  never under 12 ms (6 while bring back detail acts, above). safe, but one slow frame holds every frame back, and the second generator on a shared gpu
   nearly always has one. **by the usual**: the time 95 in 100 of the last 120 frames were made in, plus 2 ms, no floor
   (still at most 15 ms). a quick generator then gets its frames up sooner, and about one in twenty comes too late
   and is left out (or shown a refresh on, next switch). with apple's interpolator at full size it changes next
   to nothing: its frames all take about the same.
 - **show late generated frames a refresh later**: a generated frame that is not ready when it is due is shown
   when it comes, as long as a whole refresh of the screen still lies between then and its real frame. that needs
-  a screen that refreshes faster than the source sends: 100 or 120 hz, or variable refresh in full screen. on a
+  a screen that refreshes faster than the source sends: 100 or 120 hz, or variable refresh in full screen (match
+  display refresh on automatic). on a
   60 hz screen with a 60 hz source the next refresh is the real frame's, there is no room, and the frame is left
   out as before (the overlay shows the switch amber, idle).
 
@@ -602,9 +681,10 @@ has delivers). otherwise the menu items are grey and the overlay row says why. o
   is made. the display is left at its rate and match display refresh is grey. on a screen a little off the source
   (60.00 hz for 59.94) nearly every frame is made, at a point that rolls through the gap every 16 s, and the delay is
   about a refresh more. at 100 hz it leaves out a frame now and then (0.4 to 0.8 a second measured). with apple's
-  generator (or the second one) it looks uneven on a screen that is not a multiple of the game's rate (100 hz with a
-  30 fps game): it makes only the middle frame, the other refreshes show the nearer real one. pick block matching or
-  blend there, or another rate.
+  generator (or the second one, or metalfx) it looks uneven on a screen that is not a multiple of the game's rate (100 hz
+  with a 30 fps game): it makes only the middle frame, the other refreshes show the nearer real one. pick block matching or
+  blend there, or another rate, or with apple's turn on apple's generator makes every in-between frame (below). for a
+  30 fps game with apple's a 60 hz mode is better: times 2 or 3 (below), or fixed 60.
 - **fixed 30 / 50 / 60 fps**: that many frames a second at even times, whatever the source sends: 25 or 40 fps filled to
   60. needs a screen at a multiple of it or variable refresh; fixed 60 on a 100 hz screen cannot be even (10 and 20 ms
   steps on the glass). 50 is untried on a screen.
@@ -612,14 +692,93 @@ has delivers). otherwise the menu items are grey and the overlay row says why. o
   twice the usual rate, and as many made in a longer gap as fit it, meant to keep the output steady when the game dips.
   frames never go up faster than the screen refreshes: a times mode the screen cannot take is thinned, down to real
   frames only (60 fps content on a 60 hz screen), and the overlay says "the screen takes n /s".
+- **a 30 fps game on a 60 hz screen**: times 3 or times 2. the screen takes two frames a gap, so times 3 is thinned
+  to two, as times 2: the real frame and one at the exact middle, which is what apple's generator makes anyway. on one
+  30 fps game that gave 30 real and 30 made frames a second in every run, steps even to 0.01 ms, about 30 ms less delay
+  than fixed 60 with even out, and it needs neither even out nor every in-between. fixed 60 with even out settles at
+  start where its frames land between the game's, and that differs from run to run: in three runs the steps were off by
+  0.7, 1.1 and 2.2 ms typically, and the mix went from 30 real + 30 made to 30 made + 30 nearest real. it showed.
 - **source rate (real frames only)**: nothing made, each real frame a fixed delay after it came, as even as the
   source sends them. not the source rate under match display refresh, which sets the screen's rate.
-- **which generator fills what**: block matching makes a frame at any point. apple's interpolator and the second
-  generator only make the middle; the other slots then show the nearer real frame, and the overlay says "apple's and
-  the second generator make only the middle: pick block matching or blend".
+- **which generator fills what**: block matching makes a frame at any point. apple's interpolator, the second
+  generator and metalfx only make the middle; the other slots then show the nearer real frame, and the overlay says
+  "apple's and the second generator make only the middle: pick block matching or blend" (with metalfx: "the metalfx
+  generator makes only the middle: ..."). with apple's generator makes every
+  in-between frame on, apple's makes the quarters (below) and that line goes, or says why it is idle.
 - **blend in-betweens instead of generating**: the frames in between are a cross-fade of the two real frames by time.
   no motion to get wrong, softer, little gpu time. works whichever generator is chosen, but it is the block generator's
   code: if that cannot start, nothing is made and the motion line says why.
+- **apple's generator makes every in-between frame** (experimental, off; apple's generator at generate at 1536×864 or
+  smaller): apple's makes 1/4, 1/2 and 3/4 of a gap, not only the middle, in one go: the 1/4 and 1/2 come out together,
+  the 3/4 a little later, each goes up as soon as it is out. every slot shows the nearest of the three; a slot within an
+  eighth of a gap of a real frame shows the real one. what that means per rate:
+  - times 2, every signal tick (30 fps game, 60 hz signal), fixed 60 at a steady 30: the middle, as without it.
+  - times 4, every screen refresh at 120 hz, fixed 120: all three, each on its time.
+  - times 3: 1/4 and 3/4 instead of the thirds. the steps go 1/4, 1/2, 1/4 of a gap, each frame a twelfth of a gap
+    (3 ms at 30 fps) off its time. on a 60 hz screen times 3 is thinned to the middle, as times 2.
+  - every screen refresh at 100 hz (or 144) from 30 fps: every slot a made frame or a real one, but each up to an
+    eighth of a gap off its time (4 ms at 30 fps): a little uneven, far less than the real frames it shows without
+    (simulated, 30 fps with a dropped frame a second, 120 s at delays of 1 to 33 ms: 390 to 403 made without it,
+    4410 to 4421 with it). on a screen, 30 fps game on 100 hz, it still looked choppy on camera pans. at 100 hz a 30
+    fps gap needs tenths and apple's makes quarters: at 1280×720 about 40 of 100 frames a second were still up to 4 ms
+    off their time. at 1536×864 a call took about 19 ms, near two 10 ms refreshes, and 29 of 98 landed 9 to 19
+    ms off. for a 30 fps game use a 60 hz mode instead: times 2 or 3, or fixed 60 (above).
+  - times 2 following the gap: up to three in a long gap, at the quarters.
+  - even out the game's late frames, mostly at a fixed rate: this is where it changes the most. even out lets the
+    slots sit wherever the capture's delay puts them in the gap, often off the middle, and that moves with the delay.
+    without this switch apple's makes a frame only for a slot within 2 % of the middle; the others show the nearer
+    real frame, up to half a gap (16 ms at 30 fps) off. on replays of a recorded 30 fps run and of made-up 30 fps
+    sources, fixed 60 on a 100 hz screen, over delays of 1 to 17 ms from a frame's arrival to meyra having it
+    (simulated): apple's made a median of 0.1 to 6 % of those slots, up to 96 % at a lucky delay; with this switch a
+    median of 81 to 99 %, about half at the least lucky (the slots near a real frame show it). with a dropped frame a
+    second, 120 s at delays of 1 to 33 ms: 66 to 241 made frames without it, 2245 to 3210 of about 3590 with it.
+    the frame shown is then the
+    nearest quarter: a median 1 to 4 ms off its slot's time, at most an eighth of the gap (4 ms at a steady 30 fps,
+    more in the long gap round a dropped frame). most pairs then ask the middle alone (no extra cost) or 1/4 and 3/4
+    (as much as all three).
+
+  which size: generate at 1536×864 (a 30 fps game: as before, nothing changes), or 1344×768 for a 60 fps game
+  (below). at 1280×720 the quarters are softer: on one test clip they scored 26.9 db against 27.3 and 27.1 for the
+  real frames shown without this switch, so a made frame there is no better than a real one a
+  little off its time. 1536×864 softens the middle too: 29.7 db against 33.3 at full size on the same clip. so it is
+  worth it only where slots fall off the middle: times 3 and 4, every screen refresh at 100 or 144 hz, even out. at
+  times 2 or every signal tick it changes nothing but the size.
+
+  where the quarters are not enough: a slot between two quarters still shows a frame up to an eighth of a gap off its
+  time, a small unevenness that can show on a fast steady pan. block matching makes each slot at its own time, and
+  blend has no motion to get wrong: pick one of them where the steps must be exactly even, at full size (idle there),
+  and for a 60 fps game at 1344×768 or 1536×864, where only some of the quarters fit a 16.7 ms gap (the middle and
+  3/4). at 1536×864 that is hit and miss: it sits about 1 ms under the line, and a slow start or a slow spell leaves the
+  middle alone for a second or two. for a 60 fps game use 1344×768.
+
+  the cost: apple's makes the middle first, each quarter one step after it, 1/4 and 3/4 one after the other, and hands
+  them over in order. at 1280×720: the middle alone 3.6 to 4.7 ms, one quarter (with or without the middle) 6.6,
+  1/4 and 3/4 (with or without the middle) 9.8; at 1536×864 7, 13.6, 20.3; 1344×768 about 6, 11, 16.5. the delay
+  rises by up to the first frame's extra: about 3 ms at 1280×720, 5 at 1344×768, 7 at 1536×864 (measured offline).
+  while pairs with quarters are more than 2 % of all (until under 1 %), the delay is set by theirs, the
+  whole time and on every pair, not only on theirs: about 5-6 ms more at 1536×864, 2-3 at 1280×720, held steady
+  rather than jumping by that much as a few of them come and go (simulated, 1536×864, a 30 fps game dropping 1 to 3
+  frames a second: 16-17 ms where it jumped between 10 and 16). a 30 fps game with even out asks quarters on most
+  pairs anyway: its delay is theirs either way, nothing changes there. and
+  the neural engine is busy much more: with even out at 1536×864 about half of each second. at full size (1080p) all
+  three would take 32 of the 33 ms a pair has: it is idle there and says so. a pair whose frames would not all be out
+  2 ms before the next pair is due gets the most of them that are (60 fps content at 1536×864: the middle and 3/4,
+  about 1 ms under that line, hit and miss as above), else the middle alone, as without. the time it goes by is the 90th of
+  the calls of the last 2 s (up to 16), leaving out a session's first call and one after a pause (slow to wake); one
+  pair in 30 that it cuts asks what the size's usual time allows, where that is more (not while detail from the real
+  frames acts); its time counts only if it is under the one in force, so it can open the rule but not keep it shut.
+  such a pair, and the first with quarters after none fitted, stay out of the times the delay is set by (cold, they
+  would raise it for every pair). so one or two slow calls among the last 16 do not keep the quarters out; three do,
+  until they are 2 s old. while it cuts,
+  the overlay says "middle only now" or "some quarters left out now", and so does the log's line each second. detail
+  from the real frames is idle on every pair while it makes quarters (any in the last second), so made frames do not
+  go sharp and soft from pair to pair. the first calls after each start are checked (a frame written, not a copy of a
+  real one, not flat); a failure turns it off until frame generation is off for a few seconds, with a log line and the
+  reason in the overlay. a call not done within twice its usual time and 20 ms (at most 100 ms) is given up and a new
+  session takes over (the old one is ended once its call is done). three calls that did not finish in time within 10 s
+  turn it off until frame generation is off for a few seconds, as a failure does; two calls given up on that were
+  still running 3 s later turn it off until meyra is started again. the overlay and the debug report say which.
+  block matching still scores higher on test clips.
 - **real frames** (fewest, some, more, all): only where the screen's rate is not a whole multiple of the game's (30 on
   100 hz, 25 on 60). a slot this close to a real frame shows the real frame rather than a made one a little off its
   time: fewest within 5 % of a gap (a step at most 1.6 ms off; 30 fps on 100 hz: 10 of the 30 real), some within 10 %
@@ -633,7 +792,8 @@ has delivers). otherwise the menu items are grey and the overlay row says why. o
   two cover a missed frame (66 ms, the one before shown twice); three a game that misses two in a row (100 ms) holds one
   slot, not two. on replays of a 30 fps game dropping a frame a second, at fixed 60: one tick took the 50 ms case from
   60 holds a minute to none; the 66 ms case needed two (119 to none). the price is that delay all the time, and the
-  overlay's delay says how much of it is held: "(33 held for drops)".
+  overlay's delay says how much of it is held: "(33 held for drops)". seen on a screen: one tick was enough for one 30
+  fps game (16 late frames and 16 uneven gaps in 27,000) and about 21 ms quicker than two.
 - **even out the game's late frames** (needs ride out; with every signal tick, every screen refresh or a fixed rate):
   most 30 fps games move their picture a fixed step a frame, late or not (measured on one: a 50 ms frame moved as far
   as a 33 ms one). shown by when it came, such a frame crawls at two thirds speed for three refreshes: a rattle on near
@@ -681,6 +841,27 @@ has delivers). otherwise the menu items are grey and the overlay row says why. o
   swing down. every screen refresh and the fixed rates have one slot a refresh and never push: greyed there, as are
   every signal tick and source rate. not in turns (apple super resolution with generation): its timing is the
   stages', untried. the rule follows zerofg, see `THIRD_PARTY_NOTICES.md`.
+- **line up with the screen's refresh** (experimental, off; where every output frame spans a whole two or more
+  refreshes of the screen: 60 fps on a 120 hz screen, a fixed 30 on a 60 hz one. every gain below was measured in
+  simulation only, not yet on a real screen): a frame handed over just before a refresh lands on that refresh or the
+  next by a fraction of a ms of jitter. the output and the screen run at nearly but not exactly the same pace, so every
+  few seconds the hand-overs pass through that band and come out uneven, a burst of steps one refresh long and one
+  short: 300 to 450 a minute in the simulator. with this a frame due less than 4 ms before a refresh waits until half a
+  ms after it, on the refresh grid the glass reports. once a pass through the band that is one step, not a burst:
+  about 40 a minute left. four recorded sessions, replayed at 120 hz: 300-330 a minute to 34-61.
+  the cost: a frame that waits does not go up 4 ms later, it goes up a whole refresh later (8.3 ms at 120 hz, 16.7 ms
+  at a fixed 30 on 60). while the output drifts against the screen that is some frames for part of each pass: about
+  2.2 ms more delay on average (median and p90). with even out late frames it was 2 to 7 ms more (median and p90,
+  depending on the run). where the screen runs locked to the game (59.94 on 119.88) it is every frame or none, for as
+  long as it stays locked: every frame where it would flip without this, but also every frame handed over 3 to 4 ms
+  before the refresh, where it would not have (+8.3 ms for nothing there, in the simulator's model of the screen).
+  give way and the drain judge a frame by when it would have gone up, not by the wait. idle at one frame a refresh
+  (there it gained nothing: the next frame is due right there), at 60 on 100 hz (not a whole ratio), in full screen on
+  a screen with a refresh range whatever match display refresh says (it may follow the frames: nothing to line up
+  with), and at every screen refresh (it lines up already). the overlay's row says which. the 4 ms band assumes the
+  screen takes a frame up to about 2 ms before its refresh; 3 ms holds only to about 1.2 ms, and that is not measured
+  (`-ratePhaseLead` tries another). the idea of a delay chosen against the refresh follows metalgoose, see
+  `THIRD_PARTY_NOTICES.md`.
 - **enhance the made frames too**: without it, the enhance net after the generator steps aside as soon as more than one
   frame in ten is made (with even out, nearly always), on real frames too, so the picture stays alike. with it the net
   runs on every frame that goes up, made or real. a 6x16 net at 1080p costs several ms each, and at 60 a second made and
@@ -701,7 +882,7 @@ what the output rate does to the rest:
 - the still rule and hud lock take the nearer real frame of the pair. hud lock can flicker for a moment when the delay
   rises past two gaps.
 - the sound follows the picture's delay as it is on the glass.
-- glow with past picture (side bars) falls back to the glow.
+- glow with past picture (side bars) falls back to the glow, and cannot be picked while an output rate is set.
 - built-in presets turn the output rate off and put its switches back to their defaults.
 
 the overlay shows an `out` line while it runs: frames a second and how many were real, made, nearer real (a slot whose
@@ -776,18 +957,24 @@ turn them on.
 what meyra does with the display, and what it asks of macos and the gpu.
 
 - **match display refresh** only touches the display when its rate is not a multiple of the source's (a 100 hz
-  display with 60 fps content), and only while meyra runs.
+  display with 60 fps content), and only while meyra runs. source rate: the display runs at the source's rate, a
+  fixed mode, also on a variable refresh screen in full screen. off: the mode is left alone.
 - **variable refresh**: if the screen has adaptive sync (set its refresh rate to "variable" in system settings)
-  or promotion, go full screen. meyra then leaves the mode alone and the screen shows each frame as it comes:
+  or promotion, go full screen with match display refresh on automatic. meyra then leaves the mode alone and the
+  screen shows each frame as it comes:
   even motion and much less delay than a fixed 60 hz mode (measured on a 48-100 hz screen: about 5 ms without
-  frame generation, 36 ms with, against 25 and 85). in a window macos draws at the screen's top rate, so there
-  the matched mode is used as before.
+  frame generation, 36 ms with, against 25 and 85). with an output rate (fixed 60) the one variable refresh screen tried did not follow:
+  frames landed on its 100 hz grid, a third of the steps uneven, and a fixed 60 hz mode was smoother. in a window
+  macos draws at the screen's top rate, so there the matched mode is used as before. with match display refresh on
+  source rate variable refresh is not used: a
+  fixed mode is set where the screen offers one at the source rate, else the mode is left alone. with it off meyra leaves the mode alone and times frames as for a fixed rate; whether the
+  screen still follows each frame then is not known. the overlay's display line says which of the two holds.
 - **vsync**: off shows frames without waiting for the display, a few ms sooner, and can tear. on a variable
   refresh screen it makes next to no difference (measured 1 to 2 ms).
 - **take the screen buffer late** (meyra menu, experimental, off): the screen's buffer is asked for after the
   frame's gpu work is written down, not before, so a buffer that is still on screen no longer holds that work up.
   it costs gpu time: on a replay at 1440p on an m4 max the gpu's time a second went from about 110 to about 200 ms
-  with it on. whether it buys delay is not measured yet.
+  with it on. measured at 100 hz: no gain in delay; at 60 hz not measured.
 - **two screen buffers instead of three** (meyra menu, experimental, off): the layer cycles two buffers, not three:
   one frame less can queue before the screen. can stall when a frame takes long.
 - **game mode**: meyra tells macos it is a game, so full screen gets game mode (more cpu and gpu priority,
@@ -803,15 +990,165 @@ what meyra does with the display, and what it asks of macos and the gpu.
   generator 6.6 -> 4.1 ms a frame (95th percentile 10.5 -> 6.8), a 6x16 enhance net 7.3 -> 4.4 ms, both
   together 8.9 -> 5.7 ms for the generator. it costs power and heat for as long as it runs (not measured: that
   needs root), apple calls the trick wasteful and an os update can stop it working. so it only runs while meyra
-  is the app in front, a picture is coming in, and an enhance net or the second generator is on. when something
+  is the app in front, a picture is coming in, and gpu work runs for every frame: an enhance net, a generator on the
+  gpu (the second one, block matching, metalfx) or bring back detail. when something
   else already has the gpu full it makes things worse (with a training job at 97%: 130 -> 78 of 294 generated
   frames in time): then leave it off.
+- **log where frames wait** (meyra menu, off; setting `presentStats`): for a log. it costs about 30 ns a frame and
+  half a ms a second on the main thread, measured outside the app; its effect on frame pacing on a screen is not
+  measured yet. it is on by itself for a run started with `--log FILE` or `-frameLog FILE`, unless `-presentStats NO` is given
+  too; that is never saved. so a `--log` run from this version on carries the lines below and the frame log's three
+  more columns: to compare with a log of an older version line by line, add `-presentStats NO`. in a run it is on by
+  itself for, the menu item shows on, and choosing it turns it off; choosing it again turns it on for good. two more
+  lines a second under the `t` line:
+  - `   present`: the present calls, how many reached the glass and how many never did; per frame the time from the
+    commit to the gpu starting on it (the gpu was busy with other work, ours or another app's), how long it ran, and
+    from the gpu being done to the glass (the compositor's part: about one to two refreshes is normal); how long meyra
+    held a drawable before it went up, the most frames handed over and not yet on the glass, drawables asked for and
+    got (the wait for one is the `t` line's drawable wait), the gaps between frames on the glass in refreshes (1, 2,
+    3, 4 or more; half a second and over is a pause, no signal or a covered window, and counts nowhere, as in the `t`
+    line), and holes: a gap of at least 1.75 times the usual spacing (a frame time; with an output rate's times n,
+    times n following the gap or source rate, whose presents are not one a refresh, the mean of the middle half of
+    the last 16 steps from one call to the next) that is also 0.9 of a refresh or more over it (0.75 where the
+    calls show a frame missing: presents a little slower than the screen make the same gaps on time),
+    and either a frame is missing before it (the calls since the last frame shown span 1.75 frame times or more: a
+    late call, a frame not made or not shown) or it is longer than on-time frames ever make on that screen, or the
+    frame, done in time, went up two refreshes or more after the earliest it could have (the compositor held it). on
+    a screen faster than the frames that allows one refresh for a frame that just missed its latch: 59.94 fps on 100
+    hz shows 20, 20, 10 ms and now and then 10, 30, 10, and that is no hole. a lost frame is a hole at 60, 100 and 120
+    hz; at 75 or 144 hz, or 50 fps on 60 hz, some only show in the gaps. at 60 fps on a 60 hz screen a frame that
+    misses its refresh is shown twice, and that is a hole. a frame meyra left out on purpose (to drain the display's queue, or a made frame
+    giving way) is counted as `left out on purpose` and excuses only its own frame's time (at an output rate whose
+    spacing is learnt, one spacing): a real loss next to it is still a hole. on the early schedule a repeat that is not shown again (content under 30 fps, a still picture shown
+    again only every 0.1 s) excuses its frame time the same way, without being counted. at an output rate a still
+    picture shown again only to keep it up (every 0.25 s, while the source keeps sending) is no hole, nor is the gap
+    after it to the next new frame; a rate's first present and a capture stall are judged as any present. nothing is
+    judged while the rate's spacing is first learnt (a few presents, and again when the unit the rate is timed by
+    changes, a new screen refresh). where that unit is the frame time before it too (a 60 hz screen), the
+    steps from before the rate count until 16 new ones have come, so its first presents can be judged by the
+    spacing before it. a lost present
+    is still one hole on every steady cadence tried offline; where a refresh is nearly as long as the spacing (59.94
+    on 75 or 144 hz, three in a 30 fps gap at 120 hz) only some show. presented handlers that come back out of order are put back in screen order first. each hole is put down to the frame that ended it: *late call* (meyra's render thread handed it over late: slow work, no frame to
+    show, a drawable wait), *late gpu* (handed over in time, the gpu got to it or finished it late), *held after the
+    gpu* (done on the gpu in time and still shown late: the compositor held it or its drawables) or, shown only when
+    there are any, *missed its refresh* (handed over on time and done in time, but a hair too late for the screen's
+    next refresh, so the frame before it stayed up one refresh longer: what a frame done right as the refresh comes
+    does, as a 59.94 fps source against a 60 hz screen does now and then). then the window:
+    visible or covered all over, meyra in front or behind, key, windowed or full screen, the screen's refresh as
+    macos gives it and as frames land, the backing scale, the drawable's size, the screen's pixels against the panel's
+    own (a scaled mode), and other apps' windows over meyra's (how many and how much they cover, and the system's, like
+    the dock). that last part is only there when you turned the item on in the menu (or it is saved on, or the run
+    was started with `-presentStats YES`), never in a run it is on by itself for: it reads the window list, only the
+    windows' places and layers, which macos gives without the screen recording permission (checked in a command-line
+    test on macos 27 with the permission not given: places and layers came, names were left out; not yet checked for
+    the app itself). `-presentOverlap NO` leaves it out.
+  - `   cpu`: meyra's cpu time a second, the share on the performance cores, the time its threads were ready to run and
+    had no core (the number that says another program is starving it), the cpu time of the render thread and the frame
+    generator, how far apart the capture and sound calls came at most (a stretch of half a second or more with none,
+    no signal or a source that stopped, is said apart as a pause), and the system's load average. for capture and the
+    sound feed it gives the cpu time of the whole thread the call last came on, from when it came there: on a
+    blackmagic card that is the card's thread, which hands over both and runs the card's own software between (one
+    figure then); on standard capture a shared system thread that runs other work too, so that figure swings from
+    second to second and says little about the calls themselves.
+  - a `window state:` line whenever the window's state changes (covered, in front, key, full screen, screen, scale,
+    other windows over it or not). the drawable's size is only in the present line, so dragging the window's size
+    does not log a line a second.
+  - in the frame log, three more columns: `commit`, `gpustart`, `gpuend` (see the frame log below).
+  its cost, measured outside the app: about 30 ns a frame for the bookkeeping, and about half a ms a second on the
+  main thread (the window list most of it). its effect on frame times on a screen is not measured yet.
 
 ### sound
 
 - **play audio**: the source's sound, held back so it lands with the picture. off if the console's sound
-  goes somewhere else.
-- **earlier / later**: nudges the sound 5 ms at a time, for when lips and voices are off.
+  goes somewhere else. once a second the sound is aimed at the picture's measured delay (capture to the glass, the
+  same figure the overlay shows), plus earlier / later, less the output device's own delay. that figure moves with
+  everything that adds delay: frame generation, the output rate, ride out, even out, a preset, the generate-at size. the
+  aim moves halfway to each second's figure; within 5 ms of it the sound is slowed or sped up a little (at most 0.5 %),
+  further off it fades out and in again at the new place, a short dip of about 3 ms. a change of 68 ms is in step
+  after about 5 s, with four such dips; 8 ms after about 2 s, with none. measured offline, not by ear. the figure
+  leaves out the first picture back after meyra's window was hidden or covered (on a still game it is that picture's
+  age, up to seconds) and a frame held back over half a second through a pause, and the aim stops at 1.2 s, what the
+  sound buffer keeps. before, music could jump back and play late, or go quiet, when the window came back on a still
+  game. the log's audio line says "left out N" in a second where that happened.
+- **earlier / later**: nudges the sound 5 ms at a time, for when lips and voices are off. what it makes up for is mostly
+  the screen's own delay, which meyra cannot measure, so it holds in every mode.
+- **follow the picture's delay** (experimental, off): a change of the picture's delay of more than 10 ms is taken at
+  once, with one or two dips instead of four (68 ms: in step after about 1.5 s instead of 5); smaller ones still go
+  halfway each second. it goes halfway as without it when the new figure is over half a second (no real delay seen is
+  that long); when it would jump back the other way within two figures (seconds that had one) of the last jump, unless
+  that is more than 20 ms and the first time (a figure taking turns would otherwise cost a dip a second; a rise of one
+  second is still jumped up and back); and with even out, since that picture swings on purpose. measured offline, not
+  yet heard. greyed while play audio is off; the overlay's sound section has a row for it ("halfway: even
+  out" while even out runs).
+- **ride out sound stalls** (experimental, off; small, medium, large: 60, 100, 150 ms): the sound comes in with each
+  frame from the capture card, and on a busy mac (compiles, an export) that hand-over now and then comes 10 to 280 ms
+  late. without this the sound keeps only about 4 ms in reserve, so each late hand-over is a dropout, and one later
+  than 70 ms also makes meyra take the sound's clock afresh: about a quarter second silent. this holds the step's
+  delay in reserve as the least the sound has: a late hand-over within it is not heard (with standard capture: from
+  the 32nd chunk after the source starts, about a third of a second, up to about 0.7 s on a device that sends large
+  chunks); a longer one fades out and back in once, in step, silent only for the part past the reserve. the clock is not taken afresh for a late
+  hand-over, only once it stays 20 ms late or more, and level, for a third of a second (then it moves, one short dip). the price
+  is sound delay, the step's figure and one output call (2.7 ms at the usual 128 frames), and only where the sound would play sooner: where it waits for a later picture anyway (frame
+  generation on wired speakers, the picture 80 to 130 ms behind), that wait is the reserve, and earlier / later and
+  follow the picture's delay act as before above it. on bluetooth headphones, whose own delay already puts the sound
+  behind the picture, every step is that much more behind. replayed offline against two recorded sessions on a loaded
+  mac: seconds with a dropout 79 %, 97 % and 99.8 % fewer (the other session 60, 89 and 99 %). heard on one setup, on a
+  build before the last sound fixes: medium for 71 minutes on bluetooth earphones, no dropout (few stalls came); the
+  fixed steps not yet heard on this release's code. off is
+  exactly as before. switching it is one short dip. greyed while play audio is off; the overlay's sound section
+  has a row for it, the numbers line says "sound +N ms for stalls" while it is on, and the log's audio line counts
+  the late packets (with a blackmagic card; with standard capture only automatic sees them).
+  **automatic** holds only as much as the stalls asked for. it starts at 10 ms, over a floor one output call higher
+  than off's, as the other steps (2.7 ms at the usual 128 frames, more on an output that asks for bigger calls). a late
+  hand-over raises the reserve at once to its lateness + 20 ms, at most 150 ms; while sound plays the reserve grows by
+  playing 0.1 % slower (1 ms a second, about 1.7 cents). a hand-over later than the reserve is one short faded pause, at least 10 ms,
+  after which the sound goes on where it stopped (nothing left out, nothing played twice; past 150 ms the rest is left
+  out), and that pause counts as lateness: the reserve goes to it + 20 ms. a lateness that lasts, or holds of one size
+  that keep coming, cost a few pauses while the reserve grows, not a fade at each. after an output switch, a change of the
+  output's own delay or of the picture's, or no signal, nothing is played twice either: where the new aim would play
+  sound again, it stays silent until it would not, as long as the change (the picture's delay rising 100 ms is 100
+  ms of silence; a change of more than half a second plays the difference again, as the fixed steps do). five
+  minutes without a stall that large and it falls back, 0.1 % faster, 1 ms a second, to 10 ms. so the first stall
+  after a calm spell is heard once and the ones after it, no larger, are ridden out. with standard capture, whose
+  sound is stamped with when it was captured, a late hand-over is seen by how much later than usual it comes; more
+  than a second with no sound sent at all is taken as no signal, not as a stall. on bluetooth the sound is 13 to 33
+  ms more behind the picture while the mac is calm, up to 150 ms more while it stalls, and wanders between them
+  slowly. replayed offline: the calm session +21 ms on average and no dropout (medium: +100); the loaded one where
+  the load came and went (about an hour) about a dozen seconds with a dropout at +63 ms on average (medium 66 at
+  +100); the one loaded throughout 6 seconds at +102 ms (medium 14). heard on one setup: 10 minutes on the mac's
+  own speakers on a loaded mac, two dropouts in the first 22 s and none after; the reserve climbed to 90 ms within
+  30 s, held it about 5 minutes, then fell back to 13-31 ms. on this release's code 19 minutes, about 17
+  on bluetooth earphones and under 2 on the mac's own speakers, with output switches: nothing wrong heard, one dropout
+  in the log, the reserve 59 ms on average and 99 at most.
+  the numbers line says "sound +N ms for stalls
+  (automatic)" with the reserve now, the overlay row "automatic (now +N ms)", and the log's audio line the reserve
+  now, the one it moves toward and the pauses picked up.
+- **keep capture on time under load** (source menu, experimental, off; a blackmagic device's "(blackmagic driver)"
+  entry only, greyed for other entries, the same card's "(standard capture)" too, unless it is on already: then it
+  stays clickable so it can be turned off):
+  blackmagic's driver hands each picture with its sound to meyra on a thread of its own, an ordinary one. on a busy mac
+  it waits its turn for the processor, so the hand-over above comes late. with this on that thread is put in the
+  real-time band from inside the hand-over (1 ms of work in a 2 ms window; 4 in 8 with an rgb signal, whose
+  conversion takes 2.7 ms at 1080p on an m4 max: an rgb signal above 1080p gives up there, and on a slower mac
+  1080p may too, not measured), the way meyra's drawing thread always is.
+  the hand-over's own work was about 0.05 ms in a model of it (not the real callback, not with a card); the log's
+  capture thread line shows the real figure, and the thread's whole cpu time a second, with whatever blackmagic's
+  software does on that thread between hand-overs, which then runs in the real-time band too. every hand-over
+  reads it back: taken away it is set again, but if that keeps happening (three times a second, or three thread
+  changes a second), if the system throws the thread out of the band (it ran a second or so without a break: priority
+  0 for a few seconds) or the hand-over keeps running past its window, it gives up, gives the thread its own policy
+  back, logs it once and the overlay says "not holding" until it is switched off and on or the source restarts. off,
+  or when the source stops, the thread gets its own policy back too, but not its qos class: macos takes a thread out
+  of the qos classes for good once it had a time constraint, so it goes on as a plain thread (the log says at what
+  priority, against what it had; whether a source restart brings a fresh thread is not known). measured in a test
+  program
+  (a stand-in callback under 32 to 48 parallel compiles): today's way 2 to 3 ms late at the 99th percentile and up to
+  37 ms, with this 0.01 ms at the 99th percentile and at most 0.02 ms; not yet run with a card. the stalls in recorded sessions were up to 280 ms, longer than cpu load
+  made in the test, so part of them may come from further up (blackmagic's own software or driver), which this cannot
+  reach. usb devices: avfoundation's queue cannot be held this way (tried: gone by the next frame), and it already
+  runs at a higher priority than ordinary work. while on, the log has a line a second: `capture thread: real time,
+  set N lost N on N new threads, callback max N ms, N past the slot, priority at start min N, thread cpu N ms/s`
+  (97 = held). the give-back is logged when the source stops, also at quit.
 - **output**: where the sound plays. automatic follows the output chosen in system settings, as before. a device picked
   here is kept: meyra plays on it whatever the mac's default is, and if it is unplugged the default plays until it is
   back, within a second either way. a device that is listed but will not start yet (headphones still connecting, a
@@ -823,7 +1160,10 @@ what meyra does with the display, and what it asks of macos and the gpu.
   short fade-in, no gap, and the delay is aimed again for the new device's own latency (untested by ear). the switch
   holds menus and keys for a moment, not the picture. a device with more than two channels gets the pair set as its stereo speakers in audio midi setup. the
   list is read each time the menu opens; two devices with the same name are told apart by a number after the second
-  ("… 2"). greyed while play audio is off.
+  ("… 2"). greyed while play audio is off. an output whose own delay is more than the picture's (bluetooth, airplay, a
+  tv that reports its delay) and that hands out large buffers (about 384 frames and more, 8 ms and up) no longer stays
+  silent: up to v0.7.0 the sound never started on such an output; now it starts within about a second and keeps
+  playing, also when the output's buffers grow while it plays.
 - **volume, mute**: meyra's own volume, the mac's is left alone. ↑ and ↓ (or the number pad's + and −) go 5 % a step,
   each step sounds about as much quieter as the last (the level is the step cubed: 50 % is -18 db). a bar shows the
   level for 1.5 s, with or without the overlay. \\ mutes (⌘\\ in the menu); a volume key unmutes. where the \\ key
@@ -838,10 +1178,14 @@ what meyra does with the display, and what it asks of macos and the gpu.
   says "no audio input" and where to pick one.
 - with an output rate the sound follows the picture's delay as it lands on the glass, ride out included. with even out
   the game's late frames it stays at the mean while the picture swings around it.
+- the sound has one delay a second, the picture's changes a little from frame to frame. in most seconds the frames lie
+  within a few ms of each other; when the output rate changes its delay (a mode change, ride out, even out), some
+  seconds spread wider and the sound sits at their middle.
 
 ### window, overlay and comparing
 
-- **status overlay**: source, frame rate, delay, and most switches with their key and what they are set to. the
+- **status overlay**: source, frame rate, delay (`-` in a second where nothing new reached the screen), and most
+  switches with their key and what they are set to. the
   `order` line at the top is what the frames of the last second really went through, in the order it happened;
   a step that is switched on and did not run is named with the reason (`metalfx idle: window not larger than
   source`). `cadence` is new frames in the signal's frames, `30 in 60` for a 30 fps game. when frame generation
@@ -849,12 +1193,23 @@ what meyra does with the display, and what it asks of macos and the gpu.
   H steps from off to compact to full. compact: the steps left to right as they ran, each with a dot (green it ran,
   amber it is on but idle) and its key, one line of numbers (with "vol N %" or "muted" at its end while meyra's
   volume is not full) and the presets. full: the switches in three columns,
-  picture, motion, and now (source, timing, gpu ms per stage, window and presets). the row changed last is lit.
+  picture, motion, and now (source, timing, gpu ms per stage, window and presets); a column's last groups move to
+  the shortest one (sound goes beside "now") so the three end near the same height, and the label columns are as wide
+  as the longest label. the overlay fits the picture's height: if it is taller, its text gets smaller, down to 8
+  points; a window too small even then gets the compact overlay, at its full size, with a line that the switches need a
+  taller window.
+  laid out offline (`--self-test`) at five window sizes from 1280×720 to 3440×1440 with most switches on, a running
+  picture's rows (the gpu stages, capture counts, an output rate's numbers and note) and the longest values of the
+  rows that have long ones: the full overlay fits from a 1600×900 window up, in points (at 9.75 points there). a 720p window can get the
+  compact overlay with the note (it does with an output rate running and long reasons showing), and a 1920×1080 window
+  on a 2x screen (960×540 points) does. not yet looked at on
+  a screen.
+  the row changed last is lit.
   with an output rate the numbers line gets the delay held for drops and an `out` line (see
   [output rate](#output-rate)); a card that sends too few frames gets an amber line of its own (see
   [too few frames from the card](#too-few-frames-from-the-card)). the full overlay has rows for the side bars, the
-  letterbox crop, the side stretch, the six newer block matching switches, bring back detail and trust vectors, every
-  output rate switch, and meyra's volume, mute and audio output, each with its
+  letterbox crop, the side stretch, the seven newer block matching switches, bring back detail and trust vectors, every
+  output rate switch, and meyra's volume, mute, audio output, follow the picture's delay and ride out sound stalls, each with its
   reason when it is on and idle ("needs ride out drops", "the source's picture format is not one it takes", "canvas,
   glow only"); a long reason goes on over the next rows. not in it, menu only: match display refresh, super
   resolution's pad edges and run with frame generation, where enhance runs and its smaller windows, side bar
@@ -899,8 +1254,8 @@ pictures from a test tool, with little play on a screen yet.
   and fading into the glow over about 1.5 s. where it is unsure (the side the camera turns towards, cuts, zoom or forward
   motion, flat areas, things at different depths) it is the glow; marked hud areas and parts that do not move with the
   picture are kept out. on gameplay footage it mostly shows the glow with a faint copy in the first ~70 px. not with
-  the side stretch, not with an output rate, not while the letterbox crop fills the window: the glow then, and the
-  overlay says "canvas, glow only". costs about 0.4 ms of cpu a new frame (about twice that from a 4k source), after
+  the side stretch, not with an output rate (the menu item is greyed with either), not while the letterbox crop fills
+  the window: the glow then, and the overlay says "canvas, glow only". costs about 0.4 ms of cpu a new frame (about twice that from a 4k source), after
   the frame has gone to the screen.
 - **fill the window with letterboxed pictures**: a game showing a wide picture with black bands above and below (a
   2.39:1 cutscene) gets the band made larger until it fills the window. it takes bands of 4 % of the height or more each,
@@ -926,7 +1281,8 @@ pictures from a test tool, with little play on a screen yet.
   the mac's video encoder, with the sound as it is played, at full level (meyra's volume and mute are only for what you
   hear). at most 1080p high unless the recording menu says otherwise
   (as shown, 2160p, 1440p, 720p): a bigger picture is scaled down on the gpu first. bitrate by size (37 mbit at 1080p,
-  66 at 1440p) or one picked in the menu. the file carries the tone curve the colour setting shows the window with. a red
+  66 at 1440p) or one picked in the menu. the file is tagged with the colour setting (bt.709 or srgb). apple's
+  players show a bt.709 file lighter than the window was, as they show every bt.709 video. a red
   dot sits in the corner meanwhile, which is never in the file, and neither are the overlay and the hint lines unless
   the recording menu says so. the screen never waits for it: each frame is copied on the gpu and handed on, and when
   the encoder or the disk fall behind the file loses a frame, the screen does not. measured on an m4 max, windowed
@@ -1002,30 +1358,34 @@ help > copy debug report puts a plain text on the clipboard, to paste into an is
 without asking ten questions first.
 
 - **machine**: meyra's version and build, macos, the mac's model, chip, memory, cores, gpu, thermal state, low power mode,
-  and, when bring back detail is on but this mac refuses it, why.
+  and, when bring back detail is on but this mac refuses it, why; the same for every in-between; the size apple's
+  interpolator takes (asked of macos, or assumed) and whether fit larger sources is on.
 - **displays**: each screen's size in points and pixels, scale, refresh, its top rate and variable refresh range, which
   one is built in, main, and has the window.
+- **access**: camera and microphone permission as macos has it (read only, never asks; from terminal they are the
+  terminal's), whether the app's signature holds, and whether it is signed ad hoc.
 - **source**: name, kind, format and layout, whether compressed is offered, audio input as automatic, none or chosen
   with the input's name, how automatic found it and what it runs (`audio input auto -> USB3 Digital Audio (same usb
   vendor:product), 48000 Hz 2 ch, open`), or why there is none, its state, the too-few-frames line.
 - **now**: the order line, frames in, new, cadence, delay, gpu, why frame generation makes nothing if it does not, gpu
-  ms per stage, window size, overlay, preset, the sound line, the audio output (automatic or chosen, with the output's
-  short hash, and what plays), meyra's volume when it is not 100 %, the message on screen or the last one and how long it
+  ms per stage, window size, overlay, preset, log where frames wait when it is on, the sound line, the audio output (automatic or chosen, with the output's
+  short hash, and what plays), meyra's volume when it is not 100 %, ride out sound stalls and follow the picture's delay when on, the message on screen or the last one and how long it
   has been gone, the last error, the capture line (frames from the device,
   timestamp spacing, drops by reason, what macos runs) and the same counts since the source started.
 - **capture start (kept)**: kept apart from the log so they are still there after minutes of play: each source start
   with its format and layout, what was asked and what macos ran after the start and a second later, whether meyra had
   to set it again, the first frame's size and layout, the audio input and how it was found or why there is none, the
   first too-few-frames line and test switches in use.
-- **access**: camera and microphone permission as macos has it (read only, never asks; from terminal they are the
-  terminal's), whether the app's signature holds, and whether it is signed ad hoc.
+- **log, kept events**: the lines that say something changed, the last 8 of each kind: frame generation (its limit,
+  ready, unavailable, failing), the window's state (log where frames wait), a source sending too few frames, and
+  getting them back. kept apart so minutes of once-a-second lines, or one kind repeating, do not push them out.
+- **log, last lines**: the last 30 of the once-a-second lines: the `t` line, the lines under it (with keep
+  capture on time on, its `capture thread` line too), `extras:` and `speed:`; the others carry device ids and folders, so they stay out.
 - **devices**: what `--list-devices` prints: per device what audio input > automatic takes and how, or why none; per
   audio input how it is connected (usb, built-in, virtual, continuity, bluetooth) and its usb vendor:product; every
   audio output with its short hash, how it is connected, channels and rate, which is the default and which is chosen.
 - **changed settings**: every saved setting that differs from what meyra uses when it is not set, and test switches
   given on the command line. per-source entries carry the short hash, so two sources can be told apart.
-- **log, last lines**: the last 20 of the once-a-second lines and the source lines; the others carry device ids and
-  folders, so they stay out.
 
 what is taken out: your home folder (as ~), the mac's name, your full name, an owner's name in front of or behind a device
 ("someone's iphone camera" becomes "iphone camera", "iphone von …", "iphone de …", "iphone d’…", "iphone di …",
@@ -1035,7 +1395,13 @@ the like, or in front of 's, 的, の, 의, and keep the rest, so a card or scre
 report gets the same for the device names in it, the last message too), usb serials, mac addresses and other long
 ids (usb ids become vendor:product), audio input and output ids (a chosen output shows only as its short hash), and folders in values (only the last part stays). not caught: a
 name in front of another make's device with nothing between ("alex bose"), a device named only after its owner ("alex
-camera"). read it before you paste it anyway.
+camera"), an owner of three or more words inside a sentence (all but the last two words stay: "cannot open mary ann
+lee’s airpods" keeps "mary"), an owner inside a sentence in front of another make's device ("cannot open jane’s desk
+speakers"), a lower-case owner of two or more words ("jane smith’s airpods" keeps "jane"), a network name without the s
+and without .local ("jane-macbook-pro"), with another ending ("janes-ipad.lan", ".LOCAL"), or a latin one when a full stop
+follows the name ("seen janes-ipad.", "toms-ipad.)": "cases-iphone." would read the same), and inside a sentence an
+owner's first word that can start a sentence ("cannot open in ho’s airpods" keeps "in"). read it before you paste it
+anyway.
 
 `Meyra.app/Contents/MacOS/Meyra --debug-report` prints the same and quits, with no window, so without the source, now,
 capture start and log sections.
@@ -1055,7 +1421,8 @@ capture start and log sections.
   it starts on automatic again (which finds a card's own sound by itself since 0.6.2). pick it again if needed.
 - interlaced formats are shown without deinterlacing.
 - capture cards that deliver compressed video may defeat repeated-frame detection, which frame generation needs. the
-  compressed layout has not been tried on a card that offers it.
+  compressed layout has not been tried on a card that offers it. 4k60 from a usb card likely comes this way on a 5
+  gbit/s link (it does not fit uncompressed): open, no log of it yet.
 - the output rate needs macos 26 even for source rate and blend, and takes uncompressed 4:2:2 frames only (what every
   route meyra has delivers). 24 / 25 fps content and the 50 fps rate are untried on a screen.
 - ride out dropped frames on 60 fps content: a picture that comes a few ms late on an otherwise usual gap is in time,
@@ -1075,6 +1442,11 @@ capture start and log sections.
   - very uneven sources (4 to 20 new frames a second) swing the delay by tens of ms with ride out off.
 - catch up after a hiccup and made frames give way (new in v0.7.0): every gain in this manual is from simulation on
   recorded timings, not yet seen on a screen.
+- line up with the screen's refresh: simulated only. where the screen takes a frame before its refresh at 120 hz in a
+  window is not measured; the 4 ms wait band rests on a model of it. whether the built-in 120 hz screen in a window
+  keeps a fixed grid or follows the frames is not known either: if it follows, the switch only adds delay. a game
+  frame that comes in while a frame waits is taken in first (1.5 to 3 ms), so a held frame can go up that much past
+  half a ms after the refresh; at 120 hz that still lands where meant.
 - bring back detail from the real frames (new in v0.7.0) was measured offline on test clips through the built code,
   and looked at live on one setup only. still areas can shimmer more than plain 720, a fast camera turn gains nothing over
   1536×864, a whip faster than apple's own full size frame gains nothing at all.
@@ -1084,8 +1456,19 @@ capture start and log sections.
 - capture clock drift on 30 fps content: the output rate follows a card clock that drifts against the screen on its
   own slots, but not while a gap between two real frames is handed out, which is most of the time with a 30 fps game.
   over many minutes at a fixed 60 the delay could walk up by a tick. not measured, open.
+- on a fixed 120 hz screen in a window, with frame generation and no output rate, frames can land a refresh
+  early or late, and the motion looks uneven (a user report: 1440p, block matching). line up with the screen's
+  refresh is meant for this, but acts only with an output rate and is simulated only. not fixed; a run with
+  `--log` helps.
+- on a heavily loaded mac (many parallel compiles) the picture can still stall and its delay climb. ride out
+  sound stalls helps only the sound, keep capture on time under load only a blackmagic card's hand-over, not yet
+  tried under load. the cause of the picture's stalls is not proven.
 - not new, there since v0.5.0: on a still picture with frame generation on, the sound can jump about 0.2 s late for a
   couple of seconds after a long-held frame.
+- log where frames wait at an output rate (times n, times n following the gap, source rate): a loss that goes on for
+  seconds (every other present not made) counts as holes for about the first five, then is taken as the new spacing;
+  and at source rate a game slower than the signal (50 fps in a 60 hz signal) can read about 10 late calls a second
+  where nothing is lost. both found offline, not yet seen on a screen.
 - recording while the letterbox crop or the side stretch fills the window keeps only the middle of the screen. side bars
   are never in snapshots or recordings.
 
@@ -1114,12 +1497,14 @@ only place the version lives. `OUT`, `BUNDLE_ID` and `SIGN` can be overridden, e
 | `src/canvas.mm` | side bars: glow with past picture |
 | `src/letterbox.mm` | finding the black bands of a letterboxed picture |
 | `src/debugreport.mm` | the debug report's machine, displays and settings parts, and what it takes out |
+| `src/waits.h`, `src/waits.mm` | log where frames wait: the present book and its hole verdicts (plain c++), the cpu and thread readers, the window's state, `-injectStall` |
 | `src/cadence.h` | comparing frames and timing them: tolerant repeats, scene cuts, the capture clock |
 | `src/hashstab.mm` | shaders of hashed filters and stabilise, built the first time one of them is used |
 | `src/framegen.mm` | frame generation thread |
 | `src/detail.mm` | bring back detail from the real frames: media engine vectors and its shaders |
 | `src/flyhigh.mm` | second frame generator |
 | `src/blocks.mm` | block matching frame generator |
+| `src/mfxgen.mm` | metalfx with motion vectors frame generator |
 | `src/nets.mm` | enhance nets: files in, metal shaders out |
 | `src/noise.mm` | noise filter |
 | `src/awake.mm` | keeps the gpu's clock up |
@@ -1128,6 +1513,7 @@ only place the version lives. `OUT`, `BUNDLE_ID` and `SIGN` can be overridden, e
 | `src/audioout.h` | audio output list and choice, retry steps, the volume's steps. plain c++, its own self-test |
 | `src/record.mm` | recording: what is on screen to the hardware hevc encoder, a .mov in movies/meyra |
 | `src/source*.mm` | capture: system route, vendor drivers, replay |
+| `src/rtcap.h`, `src/rtcap.mm` | keep capture on time under load: the callback thread's real-time policy, read back, given up rather than fought for |
 | `src/display.mm` | display refresh matching |
 | `src/update.mm` | updates from github releases |
 | `resources/Shaders.metal` | shaders, compiled when the app starts |
@@ -1149,7 +1535,7 @@ only place the version lives. `OUT`, `BUNDLE_ID` and `SIGN` can be overridden, e
 | `--debug-report` | print the [debug report](#debug-report) and exit, no window |
 | `--source ID` | `replay:PATH`, `avf:UNIQUEID` or `decklink:ID`, for this run only |
 | `--seconds N` | quit after n seconds, never asks for permissions |
-| `--log FILE` | write the once-a-second statistics to a file |
+| `--log FILE` | write the once-a-second statistics to a file. turns log where frames wait on for the run, without the other windows (`-presentStats NO`: not; to compare with an older version's log) |
 | `--snapshot FILE` | save one processed frame as png |
 | `--capture-test FILE` | capture the window as other apps would, save as png |
 | `--window WxH`, `--screen NAME`, `--fullscreen` | where and how to open |
@@ -1162,7 +1548,7 @@ only place the version lives. `OUT`, `BUNDLE_ID` and `SIGN` can be overridden, e
 | `--update-revert-test APP KEPTDIR` | put a copy of the app back from the kept bundle (test) |
 | `--snapshot-at S`, `--capture-at S` | when `--snapshot` and `--capture-test` happen, in seconds (test) |
 | `--gamemode-test [on\|off\|-] [KEPT]` | the game mode launch step and switch on this bundle, prints and exits (test: it changes macos' per-app game mode flag) |
-| `--self-test` | checks that the I and M keys reach every choice, the debug report's name rules, audio input > automatic's rules, the audio output list, retries and volume steps, and shift + T's reasons, prints and exits |
+| `--self-test` | checks that the I and M keys reach every choice and shift steps them back, the key table and the menu's keys, the debug report's name rules, audio input > automatic's rules, the audio output list, retries and volume steps, capture stalls through the sound buffer with ride out sound stalls off, on and automatic (made up, nothing plays), keep capture on time's rules (its numbers, set again when lost, giving up instead of fighting the system, the thread given back when off), option + T's reasons, the refresh pick, the settings' save and load, the probe's counting (`-probe`), log where frames wait's hole verdicts on made up frames (a late command buffer, a held one, a late call, none) and `-injectStall`'s reading, and that the debug report keeps its event lines, prints and exits. never writes the saved settings. `make check` runs it |
 | `--audio-out-test` | sets up an output unit on every audio output the way a choice does, reads it back and takes it down, never started, so nothing plays. prints and exits (test) |
 
 </details>
@@ -1183,7 +1569,12 @@ with past picture), `sideDim` (0.3 to 0.95, 0.7), `sideBlur` (0.25 to 2, 1), `si
 `letterboxCrop`, `sideStretch` (0 to 3), `stretchCentre` (0 to 0.6, 0.3); and per source `layouts` (like `formats`).
 new in v0.7.0: `audioOut` (an output's uid, empty or missing is automatic), `audioVol` (0 to 1, the volume's place in 5 %
 steps, 1 untouched; the level is its cube), and, experimental and off, `genDetail`, `genTrust` (apple's generator at
-1280×720), `rateCatchUp`, `rateYield` (output rate). mute is not saved: every start is unmuted.
+1280×720), `rateCatchUp`, `rateYield` (output rate). new in v0.8.0: `genFit` (fit larger sources, on unless set to 0), and,
+experimental and off, `genHudErase` (block matching > keep still things out of the search), `audioFollow` (follow the
+picture's delay), `ratePhase` (output rate > line up with the screen's refresh), `genMulti` (output rate > apple's
+generator makes every in-between frame), `genModel` 4 (metalfx with motion vectors, macos 26), `audioCushion` (ride
+out sound stalls, 0 to 3, 4 automatic), `rtCapture` (keep capture on time under load), and `-probe` (command line only, below); and, for a log, `presentStats` (log where frames
+wait, off; on for a run with `--log` or `-frameLog` unless `-presentStats NO`). mute is not saved: every start is unmuted.
 `defaults delete io.github.k33bs.meyra` resets them.
 
 </details>
@@ -1193,9 +1584,50 @@ steps, 1 untouched; the level is its cube), and, experimental and off, `genDetai
 
 hidden, for tests, on the command line only (a `--set` or `defaults write` of them is ignored): `-muteOutput YES`
 (mutes the output, the sound path still runs and is measured), `-frameLog FILE` (one row per drawn frame, kept in
-memory and written as csv at quit; also turns on the block generator's pair figures. with catch up or give way on in
-the run, two columns at the end: `catch`, the delay in ms a catch-up under way steps back from, else 0, and `yield`, y on
-a row of kind `yield`: a made frame left out, or with the output rate off an in-between not asked for).
+memory and written as csv at quit; also turns on the block generator's pair figures. optional columns at the end,
+in this order, each only when its switch was on in the run: with catch up or give way, `catch`, the delay in ms a
+catch-up under way steps back from, else 0, and `yield`, y on a row of kind `yield`: a made frame left out, or with
+the output rate off an in-between not asked for. with line up with the screen's refresh, `held`, the ms a frame
+waited to go up just after a refresh, else 0. with apple's generator making every in-between asked for a pair,
+`made`, the quarter a made frame was made at, empty for the others. with log where frames wait, `commit`, `gpustart`,
+`gpuend`: the present's commit and the presenting command buffer's gpu start and end, seconds since launch, 0 where not
+known. with `-probe`, `probe` and `psame`, last, below).
+
+`-injectStall KIND:MS:EVERY` (test, command line only, a list with commas): puts a known stall in, to check that log
+where frames wait blames the right place. a line `inject: ...` in the log at each one. kinds: `render` (the render
+thread sleeps before it asks for a drawable: the `t` line's tick and *late call*), `drawable` (it sleeps holding the
+drawable before it goes up: *drawable held* and *late call*), `glass` (the frame goes up no sooner than MS after the
+call, `presentDrawable:atTime:`: done on the gpu in time and shown late, as when the compositor holds it: *held after
+the gpu*), `gpu` (a command buffer that waits MS goes on meyra's queue just before the frame's, so the gpu starts the
+frame that late: *commit->gpu start* and *late gpu*), `capture` (the capture callback sleeps: `calls up to` in the `cpu` line's capture part, `a pause of` from 500 ms on), `audio` (the thread that
+feeds sound sleeps: `audio feed ... calls up to`, and underruns in the audio line). EVERY: every nth time the place is
+passed, or `Ns` every n seconds (the first n seconds after launch). e.g. `-injectStall render:40:3s,glass:50:3s`. nothing is suspended or slowed but the place named.
+
+`-probe 1`, also command line only (test): meyra films its own window through screencapturekit at 160x90, at the
+screen's refresh, and counts what the window server put together. a line a second in the log: updates (the window
+was put together again), how many showed a new picture and how many the same one, uneven gaps by the same rule as the
+main line's "on screen" (once over updates, once over new pictures, each gap by the rule in force for its frame), the
+longest gap, the spacing's average and spread, the spacing in screen refreshes (1, 2, 3, 4 or more, off the grid),
+idle / blank / paused samples, and how late the probe's own handler ran at most. with `-frameLog`, two more columns,
+the last: `probe`, when the window server showed that frame (seconds since start, empty: no update matched), and
+`psame`, s when it was the same picture as the update before. at quit one line gives how far the window server's time
+is from metal's `presented`. that offset is only certain to a whole refresh when the run had something to line up: a
+refresh with nothing presented, or repeated frames in a moving scene. it is worked out per stretch of about 2000
+frames, and the line says which case it was: settled in so many stretches, all agreeing (the columns are each frame's
+own); settled over the whole run only (too little per stretch to check that it held throughout); "moved during the
+run" when stretches disagree, e.g. after a full screen toggle (no pick, the columns stay empty); or "known only
+modulo" one refresh (or the update spacing) when nothing lined up, and then the two columns may belong to a
+neighbouring frame. what it cannot see: the panel itself, tearing (it gets whole frames), whether a variable refresh
+screen really followed. a sample the capture itself drops (its queue full, a busy mac) looks the same as a refresh the
+window server skipped: a large "handler late" (near 8 refreshes) points to the capture. a still scene, and slow or
+faint change, reads as "same" (it compares a small grey picture with the one before).
+macos 14.4 or newer (older: one line, off). macos offers an app its own window without the screen recording
+permission, and the probe never asks for it, but whether macos shows a prompt the first time is not written down:
+declining is safe, it gives one line and the probe stays off for the run, and it never asks again by itself. on the
+one mac tried no dialog came, and macos showed its recording mark on meyra's window (top left) while it ran. it also
+runs in `--seconds` test runs when given, since it is asked for by name. **the probe itself may change pacing** (the
+window server composes a captured window differently): compare a run at `-probe 0` with one at `-probe 1`, same
+source, and look at the main line's real->glass and uneven gaps.
 
 more hidden switches, for tests: `-netHalfMax N` (half precision up to layers of N features, 24), `-genSpinWait YES` (the
 second generator's thread watches its command buffer instead of sleeping on it; measured no quicker, off),
@@ -1209,13 +1641,15 @@ waited for, in ms, 4 to 15, 12; lower is sooner with a quick generator, more lat
 filter's strength, 0 to 1, 0.5), `-chain PRE:POST` (which stages run before the interpolator on real frames and which
 after, on every frame; none set is `:DUS`, the usual order. the letters are in `src/common.h`).
 
-a few more sit with the switch they belong to: `-genModelDir DIR` (frame generator), `hudStill` (hud lock),
-`-recKeepSeconds N`, `-recMbit N` and `-recDir PATH` (recording), `stretchCentre` (side stretch).
+a few more sit with the switch they belong to: `-genModelDir DIR` (frame generator), `-genEdgeGuard 0` (metalfx
+with motion vectors), `hudStill` (hud lock), `-recKeepSeconds N`, `-recMbit N` and `-recDir PATH` (recording),
+`stretchCentre` (side stretch).
 
 for the output rate, on the command line only: `-rateCap NO` (presents no longer held to the screen's refresh, for
 testing the backed-up queue), `-rateDrain NO` (a backed-up queue is not shed), `-rateClock NO` (frames timed by
 arrival on the path instead of the capture clock), `-rateTestLate N` (every nth made frame counts as late),
-`-rateTestMax K` (a request holds at most k positions). on the command line or with `defaults write`: `rateFastWin N`
+`-rateTestMax K` (a request holds at most k positions), `-ratePhaseLead MS` (line up with the screen's refresh: the
+wait band in ms instead of 4, more than 0 and under 8). on the command line or with `defaults write`: `rateFastWin N`
 (how many gaps the quick fall of the delay looks at, 8), and for the replay source `replayJitter MS` (every frame
 handed over up to that many ms off its tick, either way), `replayJitterSeed N` (12345), `replayJitterShape YES` (off
 the tick the way a real capture measured). all of these are logged as `settings: KEY VALUE (test)` when set.
@@ -1240,7 +1674,8 @@ reads gpu timestamps at the start and end of every pass. the net and metalfx are
 time is what lies between two that are, so a net at the source's size followed by metalfx shows as one figure,
 `net+scale`. the numbers are time on the gpu's clock, other apps' gpu work that got in between included.
 
-**making a release.** set `VERSION` in the `Makefile`, update `CHANGELOG.md`, run `make release`. it builds
+**making a release.** set `VERSION` in the `Makefile`, update `CHANGELOG.md`, run `make release`. it runs `make
+check` first (the self-test and the signature; a failure stops it), then builds
 `build/Meyra-vVERSION.zip` and `build/release-notes.md` with the checksum in it, and uploads nothing. on github,
 create a release tagged `vVERSION`, paste the notes (the updater reads the checksum from them) and attach the
 zip.
@@ -1264,7 +1699,7 @@ got an elgato or something else with its own sdk? drivers are welcome. the black
 ## some numbers
 
 counted on 2026-11-22, for v0.3.0. the runs are the ones that left a log behind, so they are a lower bound.
-the counts of upscalers and frame generators are newer: counted again in the source for v0.5.0.
+the counts of upscalers and frame generators are newer: recounted from the source for this version.
 
 | | |
 |---|---|
@@ -1275,7 +1710,7 @@ the counts of upscalers and frame generators are newer: counted again in the sou
 | 25 | shader functions |
 | 38 | nets in the box, 34 of them our own |
 | 665,185 | weights in our own nets. the smallest has 1,321, the largest 93,089 |
-| 10 | presets. 6 upscalers (hashed filters experimental), 3 frame generators (the second one and block matching experimental), 7 ways to compare before and after |
+| 10 | presets. 6 upscalers (hashed filters experimental), 4 frame generators (the second one, block matching and metalfx with motion vectors experimental), 7 ways to compare before and after |
 | 0.6 ms | from a frame's arrival to its present call, frame generation off |
 | 11x | faster building of a big net's shaders (7.3 s to 0.66 s) |
 | 88 of 88 | test pictures unchanged, bit for bit, with every new switch off |
