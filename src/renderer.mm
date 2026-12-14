@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 k33bs
 // additional terms under section 7 of the licence: see "licence" in README.md
+// the 30 fps assumption (Assumed30, assume30Active, their use in submit) is by Bartholomeas, pull request 3, GPL-3.0-or-later
 #import <Cocoa/Cocoa.h>
 #import <ImageIO/ImageIO.h>
 #import <MetalFX/MetalFX.h>
@@ -2561,6 +2562,11 @@ static void runDue() {
     gNextDue = gMidDue > 0 ? gMidDue : gRealDue;
 }
 
+// the tick's genOk, for the capture thread's switches that exist to feed frame generation (assume30, repeatAlt): they
+// act only while it runs, otherwise a repeat they call goes the stock way (and a real frame taken for one is lost)
+static std::atomic<bool> gGenNow{false};
+bool generatingNow() { return gGenNow.load(std::memory_order_relaxed); }
+
 // one capture tick. owns pb.
 // changed: a repeat that is not bit for bit the frame before (something small moved: a spinner, a cursor, typed text)
 // when: the time to plan this frame's presents from. its arrival, unless ptsTime has a steadier one
@@ -2591,6 +2597,7 @@ static void tick(CVPixelBufferRef pb, double arrival, double when, bool repeat, 
     // frame generation needs yuv 4:2:2 input at an even size the interpolator accepts
     bool yuv = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_422YpCbCr8;
     bool genOk = effFrameGen() && yuv && framegen::ready(smw ? smw : pw, smw ? smh : ph, gm);
+    gGenNow.store(genOk, std::memory_order_relaxed);
     // the chain as it can run now. without the interpolator its pre stages run after (the noise filter before show).
     // genSmall's copy is made from the raw frame, so the same there. a filter the interpolator has to wait for needs
     // timed presents: on the tick 1 + 10 + 11 ms is past the 18.7 there are, it runs beside it instead
@@ -2837,6 +2844,31 @@ static int rollOf(const Profile &cur, const Profile &prev) {
 
 // repeatTol: the tolerant test's own samples, of the last NEW frame (cadence.h)
 static cadence::Sig gTolSig, gTolNow; static bool gHaveTol;
+static cadence::Assumed30 gAssumed30;
+// repeatAlt: the frame before's samples and the rhythm (cadence::AltLock). capture thread only
+static cadence::Sig gAltSig[2]; static int gAltI; static bool gHaveAlt; static cadence::AltLock gAlt; // gAltSig[gAltI]: this frame's
+// -repeatAltGuard NO (command line): a small step counts whatever share of the picture moved (cadence::AltLock's guard
+// off). the guard is measured on recordings only: for a card whose repeats are off by more than 8 levels at edges
+static bool altGuardArg() { static const bool on = ![[NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain][@"repeatAltGuard"] isEqual:@"NO"]; return on; }
+bool altGuardOn() { return altGuardArg(); }
+// the guard's figures for the log (altGuardTake): the steps small enough for a repeat, the share of their samples more
+// than kAltBand levels off, and how often the guard alone kept the rhythm from being taken. capture thread adds, the
+// main thread takes them once a second
+static os_unfair_lock gGuardLock = OS_UNFAIR_LOCK_INIT;
+static AltGuardStats gGuard;
+AltGuardStats altGuardTake() { os_unfair_lock_lock(&gGuardLock); AltGuardStats g = gGuard; gGuard = {}; os_unfair_lock_unlock(&gGuardLock); return g; }
+static std::atomic<bool> gAltLocked{false};
+static std::atomic<double> gAltSeen{0}; // the last frame the rhythm saw: frames that stop leave no lock standing in the overlay
+bool repeatAltLocked() { return gAltLocked.load(std::memory_order_relaxed) && CACurrentMediaTime() - gAltSeen.load(std::memory_order_relaxed) < 0.5; }
+// assume30's phase (cadence::phase30): the step before this frame's, and the turns made, for a log line once a second
+static float gStepPrev = -1;
+static std::atomic<int> gPhaseTurns{0};
+int assume30Turns() { return gPhaseTurns.exchange(0); }
+
+bool assuming30() {
+    return cadence::assume30Active(gSet.assume30, gFrameDur, effFrameGen(), gSet.rate) && framegen::available() && generatingNow();
+}
+
 static cadence::PtsClock gClock; // ptsTime. capture thread only
 
 void submit(CVPixelBufferRef pb, double arrival, double captured, bool late, double pts) {
@@ -2854,14 +2886,22 @@ void submit(CVPixelBufferRef pb, double arrival, double captured, bool late, dou
     gClockFed = (gSet.ptsTime || (rclock && rateRuns())) && pts >= 0;
     if (gClockFed) when = gClock.feed(pts, arrival, gFrameDur);
     else if (gClock.n) gClock = cadence::PtsClock();
+    bool assume = assuming30();
+    if (!assume) gAssumed30 = {};
+    bool alt = gSet.repeatAlt && !gSet.passthrough && !assume && effFrameGen() && generatingNow(); // assume 30 fps decides alone when both are on. effFrameGen: generatingNow is the last tick's, a frame behind a switch-off
+    if (!alt && (gAlt.n || gAlt.locked)) { gAlt = {}; gAltLocked = false; }
+    if (!alt && !assume && gHaveAlt) { gHaveAlt = false; gStepPrev = -1; } // the frames' samples: either switch takes them
     if (lockLuma(pb, l)) {
         Sig g; Profile p; int dark;
         analyse(l, g, p, dark, darkest);
-        if (tol) cadence::sig(l, gTolNow);
+        if (alt || assume) cadence::sig(l, gAltSig[gAltI]);
+        if (tol && !assume) { if (alt) gTolNow = gAltSig[gAltI]; else cadence::sig(l, gTolNow); } // the same samples: made once
         CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
         static int rolledRun; // a real roll is a frame or two. more in a row is the detector fooled: let the picture through
         if (!(gHaveProf && rollOf(p, gProf))) rolledRun = 0;
         else if (!gSet.passthrough && ++rolledRun <= 2) { // screen keeps the last good frame. passthrough shows it as it came
+            gAssumed30 = {};
+            gHaveAlt = false; gAlt = {}; gAltLocked = false; gStepPrev = -1; // the rhythm and the phase's steps start over after a roll
             bump(&Stats::rolled);
             CFRelease(pb);
             return;
@@ -2874,14 +2914,38 @@ void submit(CVPixelBufferRef pb, double arrival, double captured, bool late, dou
         repeat = nd <= kRepeatSlack;
         gSig = g; gHaveSig = true;
         changed = repeat && nd > 0;
-        if (tol) { // instead of the exact test. the first frame after switching on is new
+        float moved = 0, step = (alt || assume) && gHaveAlt ? cadence::sigStep(gAltSig[gAltI], gAltSig[gAltI ^ 1], &moved) : -1; // moved: AltLock's guard
+        if (assume) {
+            repeat = gAssumed30.next(cadence::assume30Time(pts >= 0 ? pts : arrival, gAssumed30.last, gFrameDur), gFrameDur);
+            // the fix: which frame is the repeat, from the steps (cadence::phase30); the alternation goes on from it
+            bool fixed = cadence::phase30(repeat, step, gStepPrev);
+            if (fixed != repeat) { gAssumed30.repeat = repeat = fixed; gPhaseTurns++; }
+            changed = false;
+            gHaveTol = false;
+        } else if (tol) { // instead of the exact test. the first frame after switching on is new
             cadence::SigDiff d = gHaveTol ? cadence::sigDiff(gTolNow, gTolSig) : cadence::SigDiff();
             repeat = d.same; changed = d.changed;
             if (repeat) { over = d.over; shift = d.shift; }
             else { gTolSig = gTolNow; gHaveTol = true; }
         } else gHaveTol = false;
+        if (alt) { // after the usual tests: a frame they call new may still be a repeat by the rhythm
+            bool rep = step >= 0 && gAlt.next(step, altGuardArg() ? moved : 0);
+            if ((step >= 0 && step <= cadence::kAltSmall) || gAlt.blocked) {
+                os_unfair_lock_lock(&gGuardLock);
+                if (step >= 0 && step <= cadence::kAltSmall) { gGuard.n++; gGuard.sum += moved; gGuard.max = fmaxf(gGuard.max, moved); gGuard.over += moved > cadence::kAltOver; }
+                gGuard.blocked += gAlt.blocked;
+                os_unfair_lock_unlock(&gGuardLock);
+            }
+            if (rep && !repeat) { repeat = true; changed = false; }
+            gAltLocked = gAlt.locked;
+        }
+        if (alt || assume) { gAltI ^= 1; gHaveAlt = true; gStepPrev = step; gAltSeen.store(CACurrentMediaTime(), std::memory_order_relaxed); }
         if (changed) bump(&Stats::nearRepeats);
-    } else gHaveTol = false;
+    } else {
+        gHaveTol = false;
+        gAssumed30 = {};
+        gHaveAlt = false; gAlt = {}; gAltLocked = false; gStepPrev = -1;
+    }
     os_unfair_lock_lock(&gLock);
     gS.in++;
     if (darkest < gS.darkest) gS.darkest = darkest;
@@ -2905,6 +2969,9 @@ void submit(CVPixelBufferRef pb, double arrival, double captured, bool late, dou
 void noSignalFrame() { bump(&Stats::nosignal); }
 
 void beginSource(double frameDur, bool sameSource) {
+    gGenNow = false; // the old source's answer: the new one's first tick sets it
+    gAssumed30 = {};
+    gHaveAlt = false; gAlt = {}; gAltLocked = false; gStepPrev = -1;
     gHaveSig = gHaveProf = gHaveTol = false;
     gClock = cadence::PtsClock(); // the old source has stopped, the new one has not started
     if (!sameSource) { gFullSeen = false; gDarkFrames = 0; }

@@ -16,6 +16,7 @@
 #include "common.h"
 #include "display.h"
 #include "framegen.h"
+#include "cadence.h"
 #include "fit.h"
 #include "detail.h"
 #include "flyhigh.h"
@@ -404,6 +405,8 @@ static const Tip kTips[] = {
     {"hudclear", "hud areas", "forgets every marked rectangle"},
     {"hudshow", "show hud areas", "outlines the marked rectangles on the picture while the status overlay is on, compact or with the switches. with the overlay off the picture is clean"},
     {"cuttest", "cut test", "a closer look at whether two frames are a scene cut, so no frame is generated across one. a flash does not count as a cut (experimental)"},
+    {"repeatalt", "repeats by their rhythm", "a 30 fps game whose repeated frames come back too different for the repeat tests (some usb cards): while the steps between frames go small, large, small, large, the small ones are taken as repeats. it ends at the first repeat that changes like a new picture (a dropped frame, most 60 fps content) and nothing is assumed. turn it off for 60 fps games. for this session (experimental)"},
+    {"assume30", "assume 30 fps", "for known 30 fps content in a 60 hz capture: use every other input frame for interpolation. disable for 60 fps content (experimental)"},
     {"repeattol", "tolerant repeats", "a repeated frame may differ by a few levels and still count as a repeat. for capture devices with a noisy signal (experimental)"},
     {"ptstime", "capture clock", "frames are timed by the capture device's clock instead of by when they arrived (experimental)"},
     {"repeatroll", "skip after a lasting backlog", "a frame is only skipped to catch up when the screen has been behind for half a second without a break, not at the first late frame (experimental)"},
@@ -1172,6 +1175,7 @@ static bool gOvlTestSmall; // drawn without the switches' table
         dispatch_async(dispatch_get_main_queue(), ^{ [weak statusChanged:copy]; });
     };
     renderer::beginSource(_source->frameDuration(), same);
+    if (!same && gSet.assume30) { gSet.assume30 = false; logLine("assume 30 fps: off (another source)"); } // the contributor's rule: for the session's source only
     renderer::clear();
     audio::stop();
     audio::reset();
@@ -1424,6 +1428,13 @@ static bool gOvlTestSmall; // drawn without the switches' table
                           [self stageSum:s], s.stageCb, s.stageN);
     if (_hasCap) logLine("   capture %s", [self capText].UTF8String); // system capture: what the device itself delivered
     waits::sync(); // a setting written from outside (defaults, --command) counts from the next second
+    if (gSet.repeatAlt) { // for a card's log: would the guard (cadence::AltLock) keep its repeats out
+        renderer::AltGuardStats g = renderer::altGuardTake();
+        if (g.n || g.blocked)
+            logLine("   repeats by rhythm: %d steps small enough for a repeat, samples more than %d levels off: mean %.2f %%, most %.2f %%, %d over %.0f %% (never taken)%s; the guard alone kept the rhythm from being taken %d time%s",
+                    g.n, cadence::kAltBand, g.n ? 100 * g.sum / g.n : 0.0, 100 * g.max, g.over, 100 * cadence::kAltOver, renderer::altGuardOn() ? "" : " (guard off: taken anyway)", g.blocked, g.blocked == 1 ? "" : "s");
+    }
+    if (int n = renderer::assume30Turns()) logLine("   assume 30 fps: the repeat phase turned %d time%s from the frames (a game frame dropped or shown once)", n, n == 1 ? "" : "s");
     [self watchWindow];
     if (waits::on()) { // presentStats: where frames waited, the window, the processor. off: nothing read, nothing logged
         static const bool overlap = argOn([NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain][@"presentOverlap"], true); // hidden: -presentOverlap NO leaves the window list alone
@@ -1587,6 +1598,7 @@ static NSString *oo(bool b) { return b ? @"on" : @"off"; }
 // new frames in the signal's frames, as counted this second
 - (NSString *)cadence:(const renderer::Stats &)s {
     int in = roundRate(s.in), real = roundRate(s.real);
+    if (s.in && renderer::assuming30()) return [NSString stringWithFormat:@"%d frames, every other one taken for a repeat (assume 30 fps)", in]; // assumed, not counted
     NSString *what = !s.in ? @"" : !s.real ? @" (still picture)" : _starved ? @" (too few frames from the card)" : s.repeats * 4 < s.in ? @" (no repeated frames)" : abs(2 * real - in) <= 2 ? @" (every frame comes twice)" : @"";
     return [NSString stringWithFormat:@"%d in %d%@", real, in, what];
 }
@@ -1635,6 +1647,8 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
         else if ([why isEqual:@"starting"]) [o addObject:@"frame generation starting"];
         else [o addObject:[@"frame generation idle: " stringByAppendingString:[why componentsSeparatedByString:@" ("].firstObject]];
     }
+    if (gSet.assume30) [o addObject:renderer::assuming30() ? @"assume 30 fps active" : @"assume 30 fps idle"];
+    if (gSet.repeatAlt && !renderer::assuming30()) [o addObject:renderer::repeatAltLocked() ? @"repeats by rhythm taken" : @"repeats by rhythm idle"];
     [o addObject:renderer::fullRange() ? @"levels (full range)" : @"levels (video range)"];
     bool anyNet = did(kDidPreE) || did(kDidE0) || did(kDidE1) || did(kDidE2);
     if (did(kDidE1)) [o addObject:net];
@@ -2010,6 +2024,12 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
             {!gSet.ratePhase ? kOff : rateRuns() && netRi.phase == 1 ? kOn : kIdle, @"", @" line up refresh", phaseName(netRi), @"ratephase"},
             {!gSet.rateEnhanceMade ? kOff : rateRuns() && netRi.net == 1 ? kOn : kIdle, @"", @" enhance made too", netMadeName(netRi), @"rateenhancemade"},
             {renderer::rateClock() ? kIdle : sw(gSet.ptsTime), @"J", @"capture clock", renderer::rateClock() ? @"used by the rate" : oo(gSet.ptsTime), @"ptstime"}, {sw(gSet.repeatTol), @"P", @"tolerant repeats", oo(gSet.repeatTol), @"repeattol"},
+            {!gSet.assume30 ? kOff : renderer::assuming30() ? kOn : kIdle, @"", @"assume 30 fps", !gSet.assume30 ? @"" : renderer::assuming30() ? @"on" : gSet.passthrough ? @"idle: passthrough"
+             : !effFrameGen() ? @"idle: needs frame generation" : gSet.rate ? @"idle: needs the output rate off" : !framegen::available() ? @"idle: no frame generator here"
+             : !renderer::generatingNow() ? @"idle: frame generation is not running now" : @"idle: needs a 59.94 or 60 hz input", @"assume30"},
+            {!gSet.repeatAlt ? kOff : renderer::repeatAltLocked() && !renderer::assuming30() ? kOn : kIdle, @"", @"repeats by rhythm", !gSet.repeatAlt ? @"" : gSet.passthrough ? @"idle: passthrough"
+             : renderer::assuming30() ? @"idle: assume 30 fps decides" : !renderer::generatingNow() ? @"idle: frame generation is not running now"
+             : renderer::repeatAltLocked() ? @"on, taken" : @"on, no rhythm now", @"repeatalt"},
             {sw(gSet.repeatRoll), @"", @"skip after backlog", oo(gSet.repeatRoll), @"repeatroll"},
             {!gSet.rtCapture ? kOff : _sourceId.rfind("decklink:", 0) || *rtcap::why() ? kIdle : kOn, @"", @"capture on time", !gSet.rtCapture ? @"off" : _sourceId.rfind("decklink:", 0) ? @"idle: needs a blackmagic device's (blackmagic driver) entry"
                 : *rtcap::why() ? [@"not holding: " stringByAppendingString:@(rtcap::why())] : rtcap::holding() ? @"on" : @"on, no frames yet", @"rtcapture"},
@@ -2026,6 +2046,8 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
             {kPick, @"↑ ↓", @" volume", gSet.audioMute ? [NSString stringWithFormat:@"muted (%d %%)", audioout::percent(gSet.audioVol)] : [NSString stringWithFormat:@"%d %%", audioout::percent(gSet.audioVol)], @"volume"},
             {sw(gSet.audioMute), @"\\", @"mute", oo(gSet.audioMute), @"audiomute"},
             {kPick, @"", @" output", audio::outputState() == 4 ? @"nothing plays" : audio::outputState() == 5 ? @"the new one did not start, the old one plays on" : gSet.audioOut.empty() ? @"automatic" : audio::outputState() == 2 ? @"not connected" : audio::outputState() == 3 ? @"did not start" : @"chosen", @"audioout"}};
+        // the two session switches' rows only while each is on (off: not worked out, left out): the table is as before them
+        mot.erase(std::remove_if(mot.begin(), mot.end(), [](const Row &r) { return (!gSet.assume30 && [r.cmd isEqual:@"assume30"]) || (!gSet.repeatAlt && [r.cmd isEqual:@"repeatalt"]); }), mot.end());
         NSString *aud = [self soundText].lowercaseString;
         std::vector<Row> inf = {
             {kHead, nil, @"now", nil, nil},
@@ -2238,7 +2260,8 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
         @"source": @"UltraStudio Recorder 3G (Blackmagic driver)",
         @"signal": @"1920x1080 @ 59.94, the signal as the card reports it",
         @"display": @"qx27b4m 60 hz (matched while running), 100 hz before",
-        @"audio": @"no sound coming in (input: ultrastudio recorder 3g (blackmagic driver), chosen; output: macbook pro speakers, chosen)"};
+        @"audio": @"no sound coming in (input: ultrastudio recorder 3g (blackmagic driver), chosen; output: macbook pro speakers, chosen)",
+        @"assume30": @"idle: frame generation is not running now", @"repeatalt": @"idle: frame generation is not running now"};
     renderer::Stats s{};
     framegen::Stats g{};
     superres::Stats r{};
@@ -2249,17 +2272,20 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
                                                                         {"3440x1440-fullscreen-stretched", 3440, 1440, 1, true}, {"1920x1080-2x", 1920, 1080, 2, false},
                                                                         {"2704x1520-2x-builtin", 2704, 1520, 2, true}};
     int bad = 0;
-    for (auto &z : zs) {
+    // twice: the session switches off (their rows left out, the table as before them), then on
+    for (int pass = 0; pass < 2; pass++) for (auto &z : zs) {
+        gSet.assume30 = gSet.repeatAlt = pass;
         gOvlTestW = z.w; gOvlTestH = z.h; gOvlTestScale = z.sc; gOvlTestCut = 0; gOvlTestSize = NSZeroSize; _ovlPt = 0;
-        gOvlTestPng = dir ? [NSString stringWithFormat:@"%s/overlay-%s.png", dir, z.n] : nil;
+        gOvlTestPng = dir ? [NSString stringWithFormat:@"%s/overlay-%s%s.png", dir, z.n, pass ? "-session-switches" : ""] : nil;
         [self updateOverlay:s gen:g sr:r];
         double room = z.h - 2 * 12 * z.sc, roomW = z.w - 2 * 12 * z.sc; // the renderer draws it 12 points in from the picture's edge
         bool ok = gOvlTestSize.height > 0 && gOvlTestSize.height <= room && gOvlTestSize.width <= roomW && !gOvlTestCut && (!z.full || !gOvlTestSmall)
                   && (!gOvlTestSmall || gOvlTestPt == kOvlPt); // the compact one at full size, as 0.7.0
-        printf("%s overlay at %s: %.0f×%.0f px of %.0f×%.0f at %.2f pt%s, %d labels touching their value\n", ok ? "ok  " : "FAIL", z.n, gOvlTestSize.width, gOvlTestSize.height,
-               roomW, room, gOvlTestPt, gOvlTestSmall ? ", the switches left out" : "", gOvlTestCut);
+        printf("%s overlay at %s%s: %.0f×%.0f px of %.0f×%.0f at %.2f pt%s, %d labels touching their value\n", ok ? "ok  " : "FAIL", z.n, pass ? " (assume 30 fps and rhythm on)" : "",
+               gOvlTestSize.width, gOvlTestSize.height, roomW, room, gOvlTestPt, gOvlTestSmall ? ", the switches left out" : "", gOvlTestCut);
         bad += !ok;
     }
+    gSet.assume30 = gSet.repeatAlt = false;
     { // the cost: a window where it fits only smaller, once with the size to find, then as each second goes on
         gOvlTestW = 1280; gOvlTestH = 720; gOvlTestScale = 1; gOvlTestPng = nil; _ovlPt = 0;
         double t0 = nowSec();
@@ -2472,6 +2498,18 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     else if ([c isEqual:@"hudclear"]) { gSet.hudN = 0; settingsSave("hudRects"); _view.marking = NO; logLine("hud areas: none"); }
     else if ([c isEqual:@"hudshow"]) { gSet.hudShow = !gSet.hudShow; settingsSave("hudShow"); [_view showAreas:0]; }
     else if ([c isEqual:@"cuttest"]) { gSet.cutTest = !gSet.cutTest; settingsSave("cutTest"); }
+    else if ([c isEqual:@"repeatalt"]) {
+        gSet.repeatAlt = arg ? arg.boolValue : !gSet.repeatAlt;
+        logLine("repeats by their rhythm: %s", gSet.repeatAlt ? "on" : "off");
+        brief = gSet.repeatAlt ? @"repeats by their rhythm on: a repeat may differ, the small-large rhythm of the steps tells it" : @"repeats by their rhythm off";
+    }
+    else if ([c isEqual:@"assume30"]) {
+        gSet.assume30 = arg ? arg.boolValue : !gSet.assume30;
+        logLine("assume 30 fps: %s", gSet.assume30 ? "on" : "off");
+        brief = !gSet.assume30 ? @"assume 30 fps off"
+              : renderer::assuming30() ? @"assume 30 fps on: skips alternate input frames"
+              : @"assume 30 fps selected: needs frame generation, 60 hz input and output rate off";
+    }
     else if ([c isEqual:@"repeattol"]) { gSet.repeatTol = !gSet.repeatTol; settingsSave("repeatTol"); }
     else if ([c isEqual:@"ptstime"]) { gSet.ptsTime = !gSet.ptsTime; settingsSave("ptsTime"); }
     else if ([c isEqual:@"repeatroll"]) { gSet.repeatRoll = !gSet.repeatRoll; settingsSave("repeatRoll"); }
@@ -3279,6 +3317,8 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [mo addItem:item(@"Clear HUD Areas", @"hudclear", nil)];
     [mo addItem:item(@"Show HUD Areas", @"hudshow", nil)];
     [mo addItem:item(@"Better Scene Cut Test", @"cuttest", nil)];
+    [mo addItem:item(@"Assume 30 FPS in 60 Hz Input", @"assume30", nil)];
+    [mo addItem:item(@"Find Repeats by Their Rhythm", @"repeatalt", nil)];
     [mo addItem:item(@"Tolerant Repeat Detection", @"repeattol", nil)];
     [mo addItem:item(@"Time Frames by Capture Clock", @"ptstime", nil)];
     [mo addItem:item(@"Skip Only After a Lasting Backlog", @"repeatroll", nil)];
@@ -3594,6 +3634,8 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     else if ([c isEqual:@"hudclear"]) enabled = gSet.hudN > 0;
     else if ([c isEqual:@"hudshow"]) on = gSet.hudShow;
     else if ([c isEqual:@"cuttest"]) { on = gSet.cutTest; enabled = !pass; }
+    else if ([c isEqual:@"repeatalt"]) { on = gSet.repeatAlt; enabled = !pass || on; }
+    else if ([c isEqual:@"assume30"]) { on = gSet.assume30; enabled = (!pass && !gSet.rate && gSet.frameGen) || on; } // on: it can still be turned off
     else if ([c isEqual:@"repeattol"]) { on = gSet.repeatTol; enabled = !pass; }
     else if ([c isEqual:@"ptstime"]) { on = gSet.ptsTime; enabled = !pass; }
     else if ([c isEqual:@"repeatroll"]) on = gSet.repeatRoll; // passthrough drains too
@@ -4086,6 +4128,162 @@ static int selfTest() {
           && !strcmp(detailKeyWhy(true, true, "", true, 0, 1920, 1080), "does nothing while plain passthrough is on"));
     check("option + T on: idle note for frame generation off, then noise filter, else none",
           !strcmp(detailKeyIdle(true, false), ", idle: frame generation off (G)") && !strcmp(detailKeyIdle(true, true), ", idle: noise filter on") && !*detailKeyIdle(false, true));
+    cadence::Assumed30 alternating;
+    bool follows = true;
+    for (int i = 0; i < 120; ++i) {
+        follows &= alternating.next(i / 60.0, 1.0 / 60) == (i % 2 != 0);
+    }
+    check("assume 30 fps: alternates at 60 hz and restarts after a timestamp gap",
+          follows && !alternating.next(2.2, 1.0 / 60) && alternating.next(2.2 + 1.0 / 60, 1.0 / 60)
+          && !alternating.next(0, 1.0 / 60));
+    { // a card that stamps both copies of a repeat alike: still every other one (as given: every frame new)
+        cadence::Assumed30 a, b; int ra = 0, rb = 0;
+        for (int i = 0; i < 120; i++) { double t = i / 2 * (2 / 60.0); ra += a.next(cadence::assume30Time(t, a.last, 1 / 60.0), 1 / 60.0); rb += b.next(t, 1 / 60.0); }
+        char w[160];
+        snprintf(w, sizeof w, "assume 30 fps: both copies of a repeat stamped alike: %d of 120 taken for repeats (as given %d)", ra, rb);
+        check(w, ra == 60 && rb == 0);
+    }
+    check("assume 30 fps: opt-in, 59.94/60 hz only, frame generation on and output rate off",
+          !cadence::assume30Active(false, 1.0 / 60, true, 0)
+          && cadence::assume30Active(true, 1.0 / 59.94, true, 0)
+          && !cadence::assume30Active(true, 1.0 / 30, true, 0)
+          && !cadence::assume30Active(true, 1.0 / 60, false, 0)
+          && !cadence::assume30Active(true, 1.0 / 60, true, 2));
+    { // assume 30 fps, the phase from the steps (cadence::phase30). a cadence: per tick the game frame shown and whether the
+      // picture moves; a repeat's step 0.6 levels (a card that changes it a little), a new moving frame's 8.7, a cut's 40,
+      // a still one's 0.4. wrong: ticks called otherwise than the truth (the second and later copies are repeats), from
+      // tick `from` on; lost: game frames none of whose copies is called new (never shown). a tick may be missing (a
+      // capture drop): its timestamp is skipped. fix false: the contributor's alternation alone
+        struct Cad { std::vector<int> frame, mode, tick; };
+        auto add = [](Cad &c, std::initializer_list<int> runs, int m, bool skipFirst = false) { // run lengths of one game frame each
+            int id = c.frame.empty() ? 0 : c.frame.back() + 1, t = c.tick.empty() ? 0 : c.tick.back() + 1;
+            for (int n : runs) { for (int k = 0; k < n; k++) { if (skipFirst && !k) { t++; continue; } c.frame.push_back(id); c.mode.push_back(m); c.tick.push_back(t++); } id++; }
+        };
+        auto pairs = [&](Cad &c, int n, int m) { for (int i = 0; i < n; i++) add(c, {2}, m); };
+        auto run = [](const Cad &c, int from, bool fix, int *turns, int *lost) {
+            cadence::Assumed30 a; float prev = -1; int w = 0; *turns = 0;
+            std::vector<int> shown(c.frame.empty() ? 0 : c.frame.back() + 1, 0);
+            for (size_t i = 0; i < c.frame.size(); i++) {
+                bool same = i && c.frame[i] == c.frame[i - 1];
+                float step = !i ? -1 : same ? 0.6f : c.mode[i] == 2 ? 40.0f : c.mode[i] == 0 ? 0.4f : 8.7f;
+                bool r = a.next(c.tick[i] / 60.0, 1.0 / 60);
+                if (fix) { bool f = cadence::phase30(r, step, prev); if (f != r) { a.repeat = r = f; (*turns)++; } }
+                prev = step;
+                if ((int)i >= from && r != same) w++;
+                if (!r) shown[c.frame[i]]++;
+            }
+            *lost = 0;
+            for (size_t k = 1; k < shown.size(); k++) *lost += !shown[k]; // the first frame always goes up
+            return w;
+        };
+        int t, l, tu, lu;
+        Cad c;
+        pairs(c, 30, 1);
+        bool inPhase = !run(c, 0, true, &t, &l) && !t && !l;
+        // out of phase at the start (the first frame is a repeat's second copy): right from the first new picture on
+        c = Cad(); add(c, {1}, 1); pairs(c, 30, 1);
+        int startFix = run(c, 3, true, &t, &l), startOld = run(c, 3, false, &tu, &lu);
+        bool startLost = !l;
+        // a dropped game frame (three copies) in the middle: right again from the next game frame
+        c = Cad(); pairs(c, 15, 1); add(c, {3}, 1); pairs(c, 15, 1);
+        int dropFix = run(c, 34, true, &t, &l), dropOld = run(c, 34, false, &tu, &lu);
+        bool dropLost = !l;
+        // out of phase at the start, then a still stretch: the phase found before it is kept through it; and a cut
+        c = Cad(); add(c, {1}, 1); pairs(c, 5, 1); pairs(c, 20, 0); pairs(c, 5, 1);
+        int stillFix = run(c, 3, true, &t, &l), stillTurns = t, stillOld = run(c, 3, false, &tu, &lu);
+        c = Cad(); add(c, {1}, 1); pairs(c, 10, 1); add(c, {2}, 2); pairs(c, 10, 1);
+        int cutFix = run(c, 3, true, &t, &l), cutTurns = t, cutOld = run(c, 3, false, &tu, &lu);
+        // every game frame gets a copy called new: a frame shown once, a 3 then a 1, a capture drop of a new frame's tick
+        int lostSingle, lost31, lostCap, w1, w2, w3;
+        c = Cad(); pairs(c, 15, 1); add(c, {1}, 1); pairs(c, 15, 1); w1 = run(c, 0, true, &t, &lostSingle);
+        c = Cad(); pairs(c, 15, 1); add(c, {3, 1}, 1); pairs(c, 15, 1); w2 = run(c, 0, true, &t, &lost31);
+        c = Cad(); pairs(c, 15, 1); add(c, {2}, 1, true); pairs(c, 15, 1); w3 = run(c, 0, true, &t, &lostCap);
+        char w[300];
+        snprintf(w, sizeof w, "assume 30 fps, the phase from the steps: wrong calls with the fix / without: out of phase at the start %d / %d, after a dropped frame %d / %d",
+                 startFix, startOld, dropFix, dropOld);
+        check(w, inPhase && !startFix && startOld > 20 && startLost && !dropFix && dropOld > 20 && dropLost);
+        snprintf(w, sizeof w, "assume 30 fps, the phase from the steps: kept through a still stretch (%d wrong, %d turns; without the fix %d) and a cut (%d wrong, %d turns; without %d)",
+                 stillFix, stillTurns, stillOld, cutFix, cutTurns, cutOld);
+        check(w, !stillFix && stillTurns == 1 && stillOld > 20 && !cutFix && cutTurns == 1 && cutOld > 20);
+        snprintf(w, sizeof w, "assume 30 fps: every game frame has a copy called new: a frame shown once (%d lost, %d wrong calls), a 3 then a 1 (%d, %d), a capture drop (%d, %d)",
+                 lostSingle, w1, lost31, w2, lostCap, w3);
+        check(w, !lostSingle && !lost31 && !lostCap);
+    }
+    { // repeatAlt: the rhythm of the steps between frames (cadence::AltLock)
+        auto run = [](std::initializer_list<float> pat, int n, int *repeats, int *firstAt) {
+            cadence::AltLock a;
+            std::vector<float> p(pat);
+            *repeats = 0; *firstAt = -1;
+            for (int i = 0; i < n; i++) if (a.next(p[i % p.size()])) { if (*firstAt < 0) *firstAt = i; (*repeats)++; }
+            return a.locked;
+        };
+        int r, f;
+        bool lk = run({8.7f, 0.6f}, 120, &r, &f); // a 30 fps pan through a card that changes its repeats a little
+        bool ok = lk && r >= 55 && f <= cadence::kAltLock;
+        int r60, f60, rs, fs, rm, fm, rq, fq;
+        bool n60 = !run({5.0f}, 120, &r60, &f60), ns = !run({9.0f, 7.0f}, 120, &rs, &fs), nm = !run({8.0f, 3.0f}, 120, &rm, &fm), nq = !run({0.3f}, 120, &rq, &fq);
+        check("repeats by rhythm: a 30 fps pan with repeats 0.6 levels off locks within 8 frames and calls every other frame a repeat", ok);
+        check("repeats by rhythm: no lock on uniform 60 fps steps, a strobe (9 / 7), 8 / 3 (the small step not small) or a still picture",
+              n60 && ns && nm && nq && !r60 && !rs && !rm && !rq);
+        cadence::AltLock a; // locked, then the repeat slot moves like a new picture (a dropped game frame): new at once, then taken again
+        for (int i = 0; i < 20; i++) a.next(i % 2 ? 0.6f : 8.7f);
+        bool was = a.locked;
+        if (!a.phase) a.next(8.7f); // a new picture first: the next step is the repeat slot
+        bool rep = a.next(8.7f), out = !a.locked;
+        int back = -1;
+        for (int i = 0; i < 20 && back < 0; i++) if (a.next(i % 2 ? 8.7f : 0.6f)) back = i;
+        check("repeats by rhythm: a repeat slot that moves ends the lock, that frame is new, the rhythm is taken again within 9 frames", was && out && !rep && back >= 0 && back <= cadence::kAltLock + 1);
+        // pictures through sigStep: a 60 fps game drifting 0.25 px a frame with a block that moves every second frame
+        // (half-rate animation) has small and large steps in turn, but the small ones move edges: no lock. the same
+        // block at 30 fps, its repeats with card noise (+-2 levels per 8x8 block, as at 1080p): locks
+        auto pic = [](cadence::Sig &o, double pan, int blockX, int noiseSeed) {
+            o.w = cadence::kSigW; o.h = cadence::kSigH;
+            uint32_t r = noiseSeed * 2654435761u;
+            for (int y = 0; y < o.h; y++) for (int x = 0; x < o.w; x++) {
+                double u = x + pan; int i = (int)u; double f = u - i;
+                auto tex = [y](int x) { return 90.0 + ((x / 37 + y / 23) % 2 ? 50 : 0); };
+                double v = tex(i) * (1 - f) + tex(i + 1) * f;
+                if (x >= blockX && x < blockX + 60 && y >= 100 && y < 160) v = (x - blockX) / 6 % 2 ? 230 : 20;
+                if (noiseSeed) { uint32_t h = (r ^ ((y / 4) * 977u + (x / 4) * 131u)) * 2246822519u; v += (int)(h >> 29) % 5 - 2; }
+                o.b[y * o.w + x] = (uint8_t)std::min(255.0, std::max(0.0, std::round(v)));
+            }
+        };
+        int blockedN = 0; // the log's "the guard alone kept the rhythm from being taken"
+        auto lockOn = [&](bool sixty) {
+            cadence::AltLock al; cadence::Sig cur, prev; int reps = 0;
+            for (int g = 0; g < 40; g++) {
+                if (sixty) pic(cur, g * 0.25, 40 + g / 2 * 8, 0);
+                else pic(cur, g / 2 * 2.0, 40 + g / 2 * 8, g % 2 ? g : 0); // the second copy of each game frame with noise
+                if (g) { float over; float st = cadence::sigStep(cur, prev, &over); reps += al.next(st, over); if (sixty) blockedN += al.blocked; }
+                prev = cur;
+            }
+            return reps;
+        };
+        int r60h = lockOn(true), r30n = lockOn(false);
+        char w[200];
+        snprintf(w, sizeof w, "repeats by rhythm: no lock on a 60 fps drift with half-rate animation (%d repeats; 16 without the guard; the guard reported %d times), a lock at 30 fps with noisy repeats (%d)", r60h, blockedN, r30n);
+        check(w, !r60h && blockedN > 0 && r30n >= 12);
+        // the guard must not make a rhythm of its own: a 60 fps drift of 0.1 px beside a box that blinks 2 on 2 off,
+        // 45x45 +30 (1.6 % of the samples) and 60x60 +20 (2.8 %). a guarded step raised to a large one locked on them
+        auto blink = [](int box, int lift) {
+            cadence::AltLock al; cadence::Sig cur, prev; int reps = 0;
+            for (int g = 0; g < 60; g++) {
+                cur.w = cadence::kSigW; cur.h = cadence::kSigH;
+                for (int y = 0; y < cur.h; y++) for (int x = 0; x < cur.w; x++) {
+                    double u = x + g * 0.1; int i = (int)u; double f = u - i;
+                    auto tex = [y](int x) { return 90.0 + ((x / 37 + y / 23) % 2 ? 50 : 0); };
+                    double v = tex(i) * (1 - f) + tex(i + 1) * f + (x < box && y < box && (g / 2) % 2 ? lift : 0);
+                    cur.b[y * cur.w + x] = (uint8_t)std::min(255.0, std::max(0.0, std::round(v)));
+                }
+                if (g) { float over; float st = cadence::sigStep(cur, prev, &over); reps += al.next(st, over); }
+                prev = cur;
+            }
+            return reps;
+        };
+        int b45 = blink(45, 30), b60 = blink(60, 20);
+        snprintf(w, sizeof w, "repeats by rhythm: no lock on a 60 fps drift beside a box blinking 2 on 2 off, 1.6 %% (%d repeats) and 2.8 %% of the picture (%d)", b45, b60);
+        check(w, !b45 && !b60);
+    }
     bad += debugreport::scrubTest();
     { // a line cut inside a character (the log's 2048 bytes, the second generator's 200): the cut goes back to a whole
       // character, and a bad byte that still gets through is replaced, so the report is never nil and never raw

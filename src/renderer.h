@@ -82,6 +82,13 @@ void setScale(double backingScale);  // main thread, for the overlay size
 // sources call these
 void beginSource(double frameDur, bool sameSource); // before a source starts: forget the previous one (levels survive a restart of the same source)
 void setFrameDur(double sec);
+bool assuming30();
+bool generatingNow();                // frame generation ran on the last tick (the source's format and size, the generator ready)
+bool repeatAltLocked();
+struct AltGuardStats { int n = 0, over = 0, blocked = 0; double sum = 0; float max = 0; }; // see renderer.mm gGuard
+bool altGuardOn();                   // repeatAlt's guard: off with -repeatAltGuard NO
+AltGuardStats altGuardTake();         // repeatAlt: the guard's figures since the last call (the log, once a second)              // repeatAlt: the rhythm is taken now
+int assume30Turns();                 // assume30: how often the phase was turned since the last call
 void applyColour();                  // main thread: gSet.colour changed
 void applyDrawables();               // main thread: gSet.drawables changed
 void signalChanged();                // the source's signal changed format: levels detection starts over

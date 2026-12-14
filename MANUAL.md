@@ -935,6 +935,40 @@ turn them on.
   histogram both apart, or cells apart and nothing lining up. a brightness jump with the same picture
   underneath is a flash and gets its frame, and so does the frame after a jump that is back where the picture
   was before. pairs that are neither still go by the old limit, so very fast motion is skipped as before.
+- **assume 30 fps in 60 hz input** (experimental, for this session; motion menu): for a 30 fps game through a card whose
+  repeated frames come back too different for even tolerant repeats (some usb cards): every frame then looks new and
+  frame generation makes nothing. with this on meyra does not ask: every other frame is a repeat, and frame generation
+  makes the in-between. which frame of each pair is the repeat it takes from the frames: of two steps (a frame's mean
+  difference to the one before) the clearly smaller one marks the repeat, so a game frame the game drops or shows only
+  once turns the pairs at once (the log says so once a second); where the steps cannot tell (a still picture, a fade,
+  a cut) the pairs stay as they were. needs frame generation, a 59.94 or 60 hz input and no output rate, and acts only
+  while frame generation runs (not for a picture format or size it cannot take); while it is on the overlay has a row
+  that says on or why idle, and the cadence line says the repeats are taken, not counted. it does what it says on 60 fps
+  content too: every other real frame becomes a made one, so turn it off for a 60 fps game, and it is off again when
+  another source is picked. a game under 30 fps (20: every frame three times) gets every third frame wrong. the idea
+  and the switch are a contributor's (pull request 3); measured offline on a recording of a 30 fps game with its repeats
+  made 0.6 to 1.6 levels different: about 28 made frames a second at 59.94 hz in. about one frame in twenty is called
+  the wrong way round, at the game's own dropped and single frames; of the game's distinct pictures none is lost by it.
+  not yet tried on a card that needs it, nor looked at on a screen.
+- **find repeats by their rhythm** (experimental, for this session; motion menu): for the same cards, assuming
+  nothing. while the picture moves the steps go small (a repeat that came back a little different), large (a new
+  picture), small, large; after 8 frames of that the small-step frames are repeats. the first repeat that changes like
+  a new picture (60 fps content, a menu, a game frame dropped or shown once) ends it, that frame is new, and the usual
+  tests decide until the rhythm is back. it does not take a still picture, uniform 60 fps motion, a strobe or steps that
+  are not clearly small and large, and a small step must be nearly the same picture: of the difference to the frame
+  before, under 1 sample in 100 more than 8 levels off. a slow drift under half-rate animation or a blink every second
+  frame is not taken. a 60 fps game where every second frame changes only a small part of the picture, or barely moves
+  anywhere (a very slow camera, a small sprite that moves every second frame), still can be, so turn it off for a 60
+  fps game too. acts only while frame generation runs; with assume 30 fps on as well, assume 30 fps decides. a card
+  whose errors go that far never locks. where they sit on every frame, a repeat's difference carries both frames'
+  errors, so about 1 sample in 200 of each frame is already enough. while the switch is on the log says once a second
+  how much of the small steps was that far off and how often that alone kept the rhythm out; `-repeatAltGuard NO` on
+  the command line turns the test off (and lets the 60 fps cases above lock again). measured offline on the same
+  footage: about 22 made frames a second at 59.94 hz in (21 with the repeats 1.6 levels off; none for about 8 frames
+  after each irregular one), none of the 60 fps recording's frames taken for repeats. not yet tried on a card that needs
+  it, nor looked at on a screen.
+- which: the rhythm first, it takes only a clear rhythm. assume 30 fps where the rhythm keeps dropping out in a 30 fps
+  game. either only while that game runs.
 - **tolerant repeats** (experimental): meyra tells a 30 fps game in a 60 hz signal by its repeated frames, and
   a repeat has to match bit for bit (bar 10 of 2048 samples). some usb capture cards hand repeats back with
   a fifth of the pixels one level off: every frame then looks new and frame generation stops. with the switch a
@@ -1642,7 +1676,8 @@ filter's strength, 0 to 1, 0.5), `-chain PRE:POST` (which stages run before the 
 after, on every frame; none set is `:DUS`, the usual order. the letters are in `src/common.h`).
 
 a few more sit with the switch they belong to: `-genModelDir DIR` (frame generator), `-genEdgeGuard 0` (metalfx
-with motion vectors), `hudStill` (hud lock), `-recKeepSeconds N`, `-recMbit N` and `-recDir PATH` (recording),
+with motion vectors), `-repeatAltGuard NO` (find repeats by their rhythm: a small step counts however much of the
+picture moved, for a card whose repeats come back more than 8 levels off at edges), `hudStill` (hud lock), `-recKeepSeconds N`, `-recMbit N` and `-recDir PATH` (recording),
 `stretchCentre` (side stretch).
 
 for the output rate, on the command line only: `-rateCap NO` (presents no longer held to the screen's refresh, for

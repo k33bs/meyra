@@ -801,7 +801,10 @@ std::string settings() {
     }
     NSDictionary *args = [d volatileDomainForName:NSArgumentDomain];
     for (NSString *k in [args.allKeys sortedArrayUsingSelector:@selector(compare:)])
-        if (!skipKey(k)) v.push_back(str(k) + " = " + argText(k, args[k]) + " (command line, this run only)");
+        if (!skipKey(k)) v.push_back(str(k) + " = " + argText(k, args[k]) + ([k isEqual:@"assume30"] || [k isEqual:@"repeatAlt"] ? " (command line: not read, a session switch is set from the menu)" : " (command line, this run only)"));
+    // switches for this session only, never saved: on here, or the report would not say so
+    if (gSet.assume30) v.push_back("assume30 = on (this session only)");
+    if (gSet.repeatAlt) v.push_back("repeatAlt = on (this session only)");
     return join(v);
 }
 

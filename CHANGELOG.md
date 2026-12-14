@@ -1,5 +1,33 @@
 # changelog
 
+## v0.8.1
+
+released: 2026-12-14
+
+two switches for usb capture cards that hand a 30 fps game's repeated frames back a little different: every frame then
+looks new and frame generation makes nothing. both experimental, off by default and for this session only (not saved,
+not in the presets). nothing else changed; with both off meyra runs as v0.8.0.
+
+- motion > assume 30 fps in 60 hz input: for a 30 fps game at 59.94 or 60 hz. every other frame is taken for a repeat
+  without asking, and frame generation makes the in-between. which frame of a pair is the repeat is read from the
+  frames, so a frame the game drops or shows only once turns the pairs. turn it off for a 60 fps game: every other real
+  frame would become a made one. off again when another source is picked. by bartholomeas, pull request 3, with a
+  phase fix.
+- motion > find repeats by their rhythm: assumes nothing. while the picture moves it takes the small, large, small,
+  large rhythm of the steps between frames, and lets go at the first frame that breaks it. a small step has to be
+  nearly the same picture, so a 60 fps game with half-rate animation or a blink is not taken; one where every second
+  frame changes only a small part of the picture, or barely moves anywhere, can be, so turn it off for a 60 fps game
+  too.
+- both act only while frame generation runs. while one is on, the full overlay has a row for it that says on or why
+  idle.
+- measured offline only, on a recording of a 30 fps game whose repeats were made 0.6 to 1.6 levels different (the
+  contributor measured about 0.6 on their usb capture card; 1.6 is the heaviest we tried): about 28 made frames a
+  second at 59.94 hz in with assume 30 fps (about one frame in twenty called the wrong way round, at the game's own
+  dropped and single frames; none of its distinct pictures lost), about 21 to 22 with the rhythm. of a 60 fps
+  recording the rhythm took no frame for a repeat. neither switch was tried on a card that needs it, and neither was
+  looked at on a screen. with the rhythm on, the log says once a second whether its test of a repeat would keep a
+  card's repeats out.
+
 ## v0.8.0
 
 released: 2026-12-14

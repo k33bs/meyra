@@ -94,13 +94,12 @@ static int gQSeen;
 static bool gQFloor;                      // ... over 2 %, until under 1 %
 static int multiN(int w, int h) { return gSet.genMulti && !gMultiNo && !gMultiDead && (long)w * h <= kMultiPx && gSet.rate ? 2 : 1; }
 
-bool available() {
-    static int v = -1;
-    if (v < 0) {
-        v = 0;
-        if (@available(macOS 26.0, *)) v = VTLowLatencyFrameInterpolationConfiguration.isSupported ? 1 : 0;
-    }
-    return v == 1;
+bool available() { // a function-local static: filled once, safely, whichever thread asks first (the capture thread does too)
+    static const bool v = [] {
+        if (@available(macOS 26.0, *)) return (bool)VTLowLatencyFrameInterpolationConfiguration.isSupported;
+        return false;
+    }();
+    return v;
 }
 
 int model() {
