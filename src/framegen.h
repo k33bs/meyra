@@ -33,9 +33,11 @@ bool detailActs();               // gendetail made the last 20 pairs full size i
 double waitPeakMs();             // the same for the time spent waiting on `ready`
 const char *status();            // short text for the overlay
 // genFit (fit.h): the largest frame apple's interpolator takes. macos 27 says (both class queries); before that the
-// same as macos 27 says on an m4 max, 1920 a side and 1920x1080 in pixels, assumed. asked once
+// same as macos 27 says on an m4 max, 1920 a side and 1920x1080 in pixels, assumed. asked once. a session start
+// refused over fewer pixels (an m1 pro on macos 26: 921600) lowers the pixels for the run
 fit::Limit limit();
-bool limitAsked();               // the limit came from the system, not assumed
+bool limitLearned();             // the pixels came from a refusal
+const char *limitHow();          // "asked", "assumed: the system gave none" or "learned from its refusal"
 void logLimit();                 // the limit into the log (once, at launch)
 bool sizeOk(int w, int h);       // the interpolator asks for no padding at this size (its sourcePixelBufferAttributes). kept per size
 

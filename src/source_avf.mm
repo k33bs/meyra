@@ -264,11 +264,12 @@ static std::string audioFormatText(AVCaptureDevice *a) {
 //   avfEarly     format and rates set right after the device input, before the outputs are added
 //   avfKeepLock  the device stays locked from setting the format until after startRunning (ffmpeg does this)
 //   avfReapply   NO: never set again after start. always: set format and rates again after start even if macos runs them
+//                (unset: set again where size or rate differ, never the format over the device's own layout)
 //   avfOut       what the output asks for: 420v (and the device's own 420v format where it lists one at that size and
 //                rate), 420f, native (the device's own layout if it is 2vuy or 420v/420f). frame generation, any rate and
 //                the noise filter need 2vuy: with 420v/420f they stay idle
 //   avfAll       all of the above: early, keep lock, reapply always, 420v
-struct AvfDiag { bool early = false, keepLock = false; int reapply = 1; std::string out; }; // reapply: 0 never, 1 where it differs, 2 always
+struct AvfDiag { bool early = false, keepLock = false; int reapply = 1; std::string out; }; // reapply: 0 never, 1 where size or rate differ, 2 always
 static AvfDiag avfDiag() {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     AvfDiag g;
@@ -292,6 +293,16 @@ static std::string diagText(const AvfDiag &g) {
 }
 
 static double durSec(CMTime t) { return CMTIME_IS_NUMERIC(t) && t.value > 0 && t.timescale > 0 ? CMTimeGetSeconds(t) : 0; }
+// one of the format's rate ranges holds this frame duration (by capcheck::sameDur at the ends)
+static bool takesDur(AVCaptureDeviceFormat *f, CMTime t) {
+    double s = durSec(t);
+    if (!f || s <= 0) return false;
+    for (AVFrameRateRange *r in f.videoSupportedFrameRateRanges) {
+        double lo = durSec(r.minFrameDuration), hi = durSec(r.maxFrameDuration);
+        if ((s >= lo || capcheck::sameDur(s, lo)) && (s <= hi || capcheck::sameDur(s, hi))) return true;
+    }
+    return false;
+}
 static std::string fmtText(const capcheck::Fmt &f) {
     if (!f.w) return "nothing";
     char b[128];
@@ -338,6 +349,7 @@ public:
     AudioInputInfo ain_; // under cl_
     double askedFps_ = 0, activeFps_ = 0, activeMinFps_ = 0;
     bool mismatch_ = false;
+    bool restarted_ = false, noReapply_ = false; // session queue: watchSet restarted capture once, and nothing is set after start since
 
     AVFSource(const std::string &id, const SourceOptions &o) : id_(id), opt_(o) { steps_.reserve(512); }
     ~AVFSource() override { stop(); }
@@ -439,6 +451,7 @@ public:
         [session_ addInput:vin];
         AvfDiag dg = avfDiag();
         if (!diagText(dg).empty()) logPin("avfoundation: test switches%s", diagText(dg).c_str());
+        if (noReapply_) dg.reapply = 0;
         // the chosen mode, or the default one. only worked out here: nothing is set on the device yet
         auto modes = modesOf(dev_);
         std::string want = opt_.format.empty() ? defaultMode(modes) : opt_.format;
@@ -552,7 +565,8 @@ public:
                ai.state == 1 ? ("from " + ai.name + " (" + ai.how + ")").c_str() : "off",
                ![vout_.availableVideoCVPixelFormatTypes containsObject:@(outFmt)] ? [NSString stringWithFormat:@", %s not offered by the output", fourcc(outFmt).c_str()].UTF8String : "");
         // macos can run another format or rate than was set (it may reset them at start): read back, set again where
-        // it differs. where it runs what was asked nothing is set a second time. once more a second later
+        // size or rate differ (capcheck::toSet: never the format over the device's own layout). where it runs what was
+        // asked, or only the device's layout differs, nothing is set a second time. once more a second later
         verify("after start", dg.reapply);
         AVCaptureSession *s = session_;
         int again = dg.reapply == 2 ? 1 : dg.reapply;
@@ -563,7 +577,8 @@ public:
     }
 
     // session queue. what macos runs against what was asked, as one log line. mode 0: only look, 1: set again where
-    // size, layout or rate differ, 2: set again anyway. at most three tries
+    // size or rate differ, never the format over the device's own layout (capcheck::toSet), 2: set again anyway. at
+    // most three tries
     capcheck::Fmt readBack() {
         capcheck::Fmt f;
         if (AVCaptureDeviceFormat *af = dev_.activeFormat) {
@@ -580,22 +595,28 @@ public:
         capcheck::Fmt now = readBack();
         int d = capcheck::differs(asked_, now);
         std::string a = fmtText(asked_), was = fmtText(now);
-        if (mode == 0 || (mode == 1 && !capcheck::runsOther(d))) {
-            logPin("avfoundation: %s: asked %s, macos runs %s%s", tag, a.c_str(), capcheck::runsOther(d) || (d & capcheck::kMaxDur) ? was.c_str() : "the same",
-                   capcheck::runsOther(d) ? " (not set again: avfReapply off)" : "");
+        int set = capcheck::toSet(d, mode, [dev_.activeFormat isEqual:askedFmt_], takesDur(dev_.activeFormat, askedDur_));
+        if (set == capcheck::kSetNone) {
+            const char *left = !capcheck::runsOther(d) ? ""
+                             : mode == 0 ? noReapply_ ? " (not set again: capture was started once more without it)" : " (not set again: avfReapply off)"
+                             : capcheck::mismatch(d) ? ", left as it is (the device's own layout does not take the asked rate, and setting the format again can stop its stream)"
+                             : ", left as it is (only the layout differs, the output converts)";
+            logPin("avfoundation: %s: asked %s, macos runs %s%s", tag, a.c_str(), capcheck::runsOther(d) || (d & capcheck::kMaxDur) ? was.c_str() : "the same", left);
             publish(now, d);
             return;
         }
         int tries = 0;
+        bool setFmt = false, durOnly = false; // the format itself; the rate alone, as decided
         std::string why;
         do {
             NSError *le = nil;
             if (![dev_ lockForConfiguration:&le]) { why = std::string(", lock refused: ") + (le.localizedDescription.UTF8String ?: "no reason given"); break; }
             @try {
-                // only durations off: the format stays, setting it again would restart the device's stream
-                if (mode == 2 || (d & (capcheck::kSize | capcheck::kLayout)) || ![dev_.activeFormat isEqual:askedFmt_]) dev_.activeFormat = askedFmt_;
+                // only durations: the format stays, setting it again would restart the device's stream
+                if (set == capcheck::kSetFormat) { dev_.activeFormat = askedFmt_; setFmt = true; }
                 dev_.activeVideoMinFrameDuration = askedDur_;
                 dev_.activeVideoMaxFrameDuration = askedDur_;
+                durOnly |= set == capcheck::kSetDur;
             } @catch (NSException *x) {
                 why = std::string(", refused: ") + (x.reason.UTF8String ?: "?");
             } @finally {
@@ -604,10 +625,44 @@ public:
             tries++;
             now = readBack();
             d = capcheck::differs(asked_, now);
-        } while (tries < 3 && why.empty() && capcheck::runsOther(d));
-        logPin("avfoundation: %s: asked %s, macos runs %s, after reapply %s (%d %s)%s", tag, a.c_str(), was.c_str(),
+            set = mode == 2 ? (capcheck::runsOther(d) ? capcheck::kSetFormat : capcheck::kSetNone)
+                            : capcheck::toSet(d, mode, [dev_.activeFormat isEqual:askedFmt_], takesDur(dev_.activeFormat, askedDur_));
+        } while (tries < 3 && why.empty() && set != capcheck::kSetNone);
+        logPin("avfoundation: %s: asked %s, macos runs %s, after reapply%s %s (%d %s)%s", tag, a.c_str(), was.c_str(), durOnly && !setFmt ? " of the rate only" : "",
                capcheck::runsOther(d) ? fmtText(now).c_str() : "as asked", tries, tries == 1 ? "try" : "tries", why.c_str());
         publish(now, d);
+        if (mode == 1 && setFmt) watchSet();
+    }
+    // session queue. some cards send nothing more once the format is set again on the running device: frames came in
+    // this session and none for 2 s, checked 2.5 s after the set, and capture is started once more the way avfReapply
+    // NO does it. no frame at all yet is no signal, not the set: left. once a start
+    void watchSet() {
+        if (restarted_) return;
+        auto alive = alive_;
+        __weak AVCaptureSession *s = session_; // not kept: the old one goes when it is replaced, as after stop()
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2500 * NSEC_PER_MSEC), sessionQ_, ^{
+            if (!*alive || !s || session_ != s || restarted_) return; // `this` only behind the alive check
+            double l = last_;
+            if (l <= 0 || nowSec() - l < 2) return; // 0: no frame in this session
+            restarted_ = noReapply_ = true;
+            logPin("avfoundation: frames stopped after the format was set again (none for 2 s): capture started once more, nothing set after the start");
+            for (id o : observers_) [NSNotificationCenter.defaultCenter removeObserver:o]; // first: a stop error is not an error to report
+            observers_.clear();
+            [session_ stopRunning];
+            [vout_ setSampleBufferDelegate:nil queue:NULL];
+            [aout_ setSampleBufferDelegate:nil queue:NULL];
+            dispatch_sync(videoQ_, ^{}); // callbacks already queued read session_
+            dispatch_sync(audioQ_, ^{});
+            session_ = nil; vout_ = nil; aout_ = nil; del_ = nil;
+            audioOn_ = false;
+            state_ = 0; // running is reported again with the next frame
+            last_ = 0; // the new session's frames from 0
+            os_unfair_lock_lock(&cl_);
+            firstSeen_ = false; // its first frame logged again
+            lastPts_ = -1;
+            os_unfair_lock_unlock(&cl_);
+            configure();
+        });
     }
     void publish(const capcheck::Fmt &now, int d) {
         os_unfair_lock_lock(&cl_);
@@ -616,7 +671,7 @@ public:
         askedFps_ = asked_.minDur > 0 ? 1 / asked_.minDur : 0;
         activeFps_ = now.minDur > 0 ? 1 / now.minDur : 0;
         activeMinFps_ = now.maxDur > 0 ? 1 / now.maxDur : 0;
-        mismatch_ = capcheck::runsOther(d);
+        mismatch_ = capcheck::mismatch(d);
         os_unfair_lock_unlock(&cl_);
     }
 

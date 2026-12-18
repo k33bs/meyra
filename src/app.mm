@@ -143,12 +143,22 @@ static NSString *multiWhy() {
     renderer::lastSize(w, h, fw, fh, up);
     if ((renderer::genSizeNow(sw, sh) ? (long)sw * sh : (long)w * h) <= framegen::kMultiPx) return @"idle";
     // can generate at get this source to 1536x864 at all? 4k is more than one shrink away, a shape far from 16:9 has
-    // none of its sizes, and a size under the limit other than 1080p has no generate at. the gate as the renderer asks
-    // it, the size check stood in for (sizeOk is the render thread's): it does not decide the generate at part
+    // none of its sizes, and a size under the limit other than 1080p has no generate at. where a refusal lowered the
+    // limit, the largest of its sizes still under it (1280x720), and the fitted size itself may be small enough. the
+    // gate as the renderer asks it, the size check stood in for (sizeOk is the render thread's): it does not decide
+    // the generate at part
     auto any = [](int, int) { return true; };
-    if (fit::gate(true, 0, 3, gSet.genFit, w, h, framegen::limit(), any).sm) return @"idle: needs generate at 1536×864 or smaller";
-    if (!gSet.genFit && fit::gate(true, 0, 3, true, w, h, framegen::limit(), any).sm) return @"idle: needs fit larger sources and generate at 1536×864 or smaller";
-    return @"idle: this source is over 1536×864 and generate at cannot make it smaller";
+    fit::Limit l = framegen::limit();
+    int st = 3;
+    while (st && !fit::within(kGenSmallW[st], kGenSmallH[st], l)) st--;
+    NSString *at = [NSString stringWithFormat:@"%d×%d", kGenSmallW[st], kGenSmallH[st]];
+    if (st && fit::gate(true, 0, st, gSet.genFit, w, h, l, any).sm) return [NSString stringWithFormat:@"idle: needs generate at %@ or smaller", at];
+    if (!gSet.genFit) {
+        fit::Gen f = fit::gate(true, 0, st, true, w, h, l, any);
+        if (f.sm) return [NSString stringWithFormat:@"idle: needs fit larger sources and generate at %@ or smaller", at];
+        if (f.how == 1 && (long)f.w * f.h <= framegen::kMultiPx) return @"idle: needs fit larger sources";
+    }
+    return st ? [NSString stringWithFormat:@"idle: this source is over %@ and generate at cannot make it smaller", at] : @"idle: generate at cannot make this source small enough";
 }
 // genMulti acting: what it gets done now (the drop rule leaves out what has no time before the next pair)
 static NSString *multiDoing() {
@@ -339,7 +349,7 @@ static const Tip kTips[] = {
     {"gensmall:2", 0, "apple's interpolator gets a copy at 1344x768 and the result is scaled back up: about 6 ms instead of 11 a frame, softer. 1080p sources, and 1440p with fit larger sources"},
     {"gensmall:1", 0, "apple's interpolator gets a copy at 1280x720, its fast size, and the result is scaled back up: about 4 ms instead of 11 a frame, the softest generated frames. 1080p sources, and 1440p with fit larger sources. also the metalfx generator: about 4 ms instead of 8, much softer, 1080p sources only"},
     {"gensmall", "generate at", "the size apple's interpolator works at. smaller is quicker and softer, real frames are not touched. 1080p sources, and 1440p with fit larger sources. the metalfx generator takes full size or 1280x720 only, 1280x720 on 1080p sources only"},
-    {"genfit", "fit larger sources", "a source larger than apple's interpolator takes (1440p, 4k; macos 27 tells the limit, an m4 max says 1920 a side and 1920x1080 in pixels; macos 26 has no query and the same is assumed) gets a copy shrunk to fit, and the made frame is enlarged back. real frames are not touched. off: such a source makes no frames. at 1440p generate at's sizes work too, at 4k the fitted size is the only one"},
+    {"genfit", "fit larger sources", "a source larger than apple's interpolator takes (1440p, 4k; macos 27 tells the limit, an m4 max says 1920 a side and 1920x1080 in pixels; macos 26 has no query and the same is assumed, and a smaller one it names when it refuses a size is taken from that: an m1 pro on macos 26 takes 1280x720 in pixels, so 1080p is fitted there too) gets a copy shrunk to fit, and the made frame is enlarged back. real frames are not touched. off: such a source makes no frames. at 1440p generate at's sizes work too, at 4k the fitted size is the only one"},
     {"gendetail", "detail from the real frames", "with generate at 1280x720 only: the made frame is enlarged and the fine detail of the two real frames is moved into it along motion vectors from the media engine, where the two real frames agree along them. on calmer pictures ahead of 1536x864, on fast camera turns about level with it, softer than full size. still areas can shimmer more than without it. about 0.7 ms more a frame than 1280x720 alone, the slowest about 1 ms more. 1080p sources only, macos 26, idle while the noise filter is on (experimental). option + t turns it on and off, on also sets 1280x720"},
     {"gentrust", "only vectors that come back", "with detail from the real frames: a second vector field the other way, and a side whose vector does not come back gives no detail. measured on test clips: no gain, a hair worse. for looking at by eye (experimental)"},
     {"#Generate At", 0, "the size apple's interpolator works at. smaller is quicker and softer, real frames are not touched. 1080p sources, and 1440p with fit larger sources"},
@@ -1574,7 +1584,14 @@ static NSString *oo(bool b) { return b ? @"on" : @"off"; }
     if (rateRuns() && gSet.rateBlend && blocks::refused()) return [@"blend is the block generator's and it did not start: " stringByAppendingString:@(blocks::note())]; // see tick: no other generator stands in
     const char *st = framegen::status();
     if (!strcmp(st, "starting")) return @"starting";
-    if (*st && renderer::genFitNow() == -1) { fit::Limit l = framegen::limit(); return [NSString stringWithFormat:@"failed, too large for apple's interpolator, and no size it takes is near this picture's shape and at least half its size (it takes up to %d a side, %ld pixels)", l.dim, l.px]; } // genFit on, and no size found
+    if (*st && renderer::genFitNow() == -1) { fit::Limit l = framegen::limit(); return [NSString stringWithFormat:@"failed, too large for apple's interpolator, and no size it takes is near this picture's shape and at least half its size (it takes up to %d a side, %ld pixels%s)", l.dim, l.px, framegen::limitLearned() ? ", learned from its refusal" : ""]; } // genFit on, and no size found
+    if (*st && !gSet.genFit && !framegen::model() && framegen::limitLearned()) { // off: the size it refused stays refused (until off and on)
+        int w, h, fw, fh, up, sw, sh;
+        renderer::lastSize(w, h, fw, fh, up);
+        if (renderer::genSizeNow(sw, sh)) { w = sw; h = sh; }
+        fit::Limit l = framegen::limit();
+        if (w && !fit::within(w, h, l)) return [NSString stringWithFormat:@"failed, %d×%d is too large for apple's interpolator on this mac (it takes up to %ld pixels, learned from its refusal): turn on fit larger sources", w, h, l.px];
+    }
     if (*st) return [@"failed, " stringByAppendingString:@(st)];
     if (s.gen > 0) return nil;
     if (!s.in) return @"no picture";
@@ -4413,6 +4430,41 @@ static int selfTest() {
     }
     check("presets: the keys saved, read and reset are the same 53", [NSSet setWithArray:presetKeys()].count == 53 && [[NSSet setWithArray:presetKeys()] isEqualToSet:[NSSet setWithArray:presetNow().allKeys]]
           && [[NSSet setWithArray:presetKeys()] isEqualToSet:[NSSet setWithArray:presetBase().allKeys]]);
+    { // system capture's read-back: the device's layout alone (an elgato hd60 s+ on macos 26: yuvs asked, 420v run) is
+      // logged, not set again by default, and no "macos runs" hint; size or rate are
+      const double d5994 = 1001.0 / 60000;
+      capcheck::Fmt asked = {1920, 1080, 'yuvs', d5994, d5994}, run = asked;
+      run.cc = '420v';
+      int dl = capcheck::differs(asked, run);
+      bool ok = dl == capcheck::kLayout && capcheck::runsOther(dl) && !capcheck::mismatch(dl);
+      run = asked; run.w = 1280; run.h = 720; run.cc = '420v';
+      int ds = capcheck::differs(asked, run);
+      ok &= capcheck::mismatch(ds) && capcheck::runsOther(ds);
+      run = asked; run.minDur = run.maxDur = 1.0 / 30;
+      ok &= capcheck::mismatch(capcheck::differs(asked, run));
+      run = asked; run.maxDur = 1.0 / 5; // a camera's own lowest rate: only logged
+      int dm = capcheck::differs(asked, run);
+      ok &= dm == capcheck::kMaxDur && !capcheck::runsOther(dm) && !capcheck::mismatch(dm);
+      run = asked; run.minDur = run.maxDur = 1000.0 / 60000; // 59.94 against 60 is a rate
+      ok &= capcheck::mismatch(capcheck::differs(asked, run)) && !capcheck::differs(asked, asked) && !capcheck::differs(asked, capcheck::Fmt());
+      check("capture read-back: the layout alone differs but is no mismatch, size or rate are, the lowest rate alone neither", ok);
+      // what is set again, every combination of size, layout, rate and lowest rate x mode x the format it runs being
+      // the asked one x that format taking the asked rate: 0 nothing, 2 always the format, 1 never the format over the
+      // device's own layout (the hd60 s+: yuvs asked, 420v run at another rate: the rate alone where 420v takes it)
+      ok = true;
+      for (int dd = 0; dd < 16; dd++) for (int mode = 0; mode <= 2; mode++) for (int same = 0; same <= 1; same++) for (int takes = 0; takes <= 1; takes++) {
+          int r = capcheck::toSet(dd, mode, same, takes);
+          bool size = dd & capcheck::kSize, lay = dd & capcheck::kLayout, rate = dd & capcheck::kRate;
+          int want = mode == 0 ? capcheck::kSetNone : mode == 2 ? capcheck::kSetFormat : !size && !rate ? capcheck::kSetNone : size ? capcheck::kSetFormat
+                   : same ? capcheck::kSetDur : lay ? (takes ? capcheck::kSetDur : capcheck::kSetNone) : capcheck::kSetFormat;
+          ok &= r == want;
+          if (mode == 1 && lay && !size) ok &= r != capcheck::kSetFormat;
+      }
+      ok &= capcheck::toSet(capcheck::kLayout | capcheck::kRate, 1, false, true) == capcheck::kSetDur && capcheck::toSet(capcheck::kLayout | capcheck::kRate, 1, false, false) == capcheck::kSetNone
+            && capcheck::toSet(capcheck::kLayout, 1, false, true) == capcheck::kSetNone && capcheck::toSet(capcheck::kLayout, 2, false, true) == capcheck::kSetFormat
+            && capcheck::toSet(capcheck::kMaxDur, 1, true, true) == capcheck::kSetNone && capcheck::toSet(capcheck::kSize | capcheck::kLayout, 1, false, false) == capcheck::kSetFormat
+            && capcheck::toSet(capcheck::kRate, 1, true, true) == capcheck::kSetDur && capcheck::toSet(capcheck::kRate, 1, false, true) == capcheck::kSetFormat;
+      check("capture read-back, what is set again (16 differences x 3 modes x same format x takes the rate): the format over the device's own layout never by default, its rate only where it takes it", ok); }
     { // genFit: the fitted size and the gate, with the interpolator's no-padding check stood in for (32 grid, and 1920x1080)
       fit::Limit l = {1920, 1920L * 1080};
       auto ok32 = [](int w, int h) { return (w % 32 == 0 && h % 32 == 0) || (w == 1920 && h == 1080); };
@@ -4458,7 +4510,34 @@ static int selfTest() {
       ok &= g.how == 1 && g.sm == 2 && g.w == 1344 && g.h == 768; // 1.6 % off the shape: as at 1080p
       g = fit::gate(true, 0, 3, true, 2560, 1080, l, ok32);
       ok &= g.how == 1 && !g.sm && g.w == 1888 && g.h == 800; // 1536x864 is far off 21:9: the fitted size
-      check("fit gate: off and for metalfx or block matching exactly the old 1080p gate; on: 1440p at 1920x1080 or generate at's size, 4k and 21:9 at the fitted size, 8k none", ok); }
+      check("fit gate: off and for metalfx or block matching exactly the old 1080p gate; on: 1440p at 1920x1080 or generate at's size, 4k and 21:9 at the fitted size, 8k none", ok);
+      // a limit learned from a refusal (an m1 pro on macos 26: 921600 pixels). the size check stood in for both ways:
+      // the 32 grid walks 1080p down to 1248x704 and finds nothing for 1440p (half of it is 1280x720, off the grid)
+      fit::Limit lL = {1920, 921600};
+      ok = fit::pick(1920, 1080, lL, ok32, fw, fh) == fit::kFitted && fw == 1248 && fh == 704;
+      ok &= fit::pick(1920, 1080, lL, any, fw, fh) == fit::kFitted && fw == 1280 && fh == 720;
+      ok &= fit::pick(2560, 1440, lL, any, fw, fh) == fit::kFitted && fw == 1280 && fh == 720 && fit::pick(2560, 1440, lL, ok32, fw, fh) == fit::kNone;
+      ok &= fit::pick(1280, 720, lL, ok32, fw, fh) == fit::kWithin;
+      g = fit::gate(true, 0, 0, true, 1920, 1080, lL, ok32);
+      ok &= g.how == 1 && !g.sm && g.w == 1248 && g.h == 704;
+      g = fit::gate(true, 0, 3, true, 1920, 1080, lL, any); // generate at 1536x864 is over it: the fitted size
+      ok &= g.how == 1 && !g.sm && g.w == 1280 && g.h == 720;
+      g = fit::gate(true, 0, 1, true, 1920, 1080, lL, ok32);
+      ok &= !g.how && g.sm == 1 && g.w == 1280 && g.h == 720;
+      g = fit::gate(true, 0, 3, false, 1920, 1080, lL, ok32); // off: the old gate as it was
+      ok &= !g.how && g.sm == 3 && g.w == 1536;
+      g = fit::gate(true, 4, 1, true, 1920, 1080, lL, ok32); // the metalfx generator: not apple's interpolator
+      ok &= !g.how && g.sm == 1;
+      check("fit, a limit learned at 921600 pixels: 1080p to 1280x720 (1248x704 on the 32 grid), 1440p to 1280x720, generate at 864 and 768 fitted instead, 720 and off as before", ok);
+      const char *said = "Output resolution 1920x1080 is not supported, must not exceed 921600";
+      check("refusal: of every \"must not exceed\" the first number under the size asked and over any side; none without a number, for a side or for garbage",
+            fit::refusedPx(said, 1920L * 1080) == 921600 && !fit::refusedPx(said, 1280L * 720) && !fit::refusedPx(said, 921600)
+            && !fit::refusedPx("Output resolution 1920x1080 is not supported", 1920L * 1080) && !fit::refusedPx("must not exceed 4000000", 1920L * 1080)
+            && !fit::refusedPx("Output resolution 3840x2160 is not supported, must not exceed 1920", 3840L * 2160)
+            && fit::refusedPx("width must not exceed 1920, pixels must not exceed 921600", 1920L * 1080) == 921600
+            && fit::refusedPx("must not exceed 4000000, must not exceed 900000 here", 1920L * 1080) == 900000
+            && !fit::refusedPx("", 1920L * 1080) && !fit::refusedPx(nullptr, 1920L * 1080) && !fit::refusedPx("\x01must not exceed -5 }{must not exceed", 1920L * 1080)
+            && !fit::refusedPx("The operation couldn't be completed. (com.apple.VideoToolbox error -12902.)", 1920L * 1080)); }
     { // the built-ins: a key outside presetKeys would be written to the settings and never put back by the next preset.
       // and no switch a built-in turns on may sit idle by the settings alone (switches that cancel each other). its net
       // as applyPreset finds it among the shipped ones (loaded here: the self-test starts before the app loads them)

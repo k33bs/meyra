@@ -6,13 +6,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 #include "common.h"
 
 // the size apple's interpolator is handed, and the cpu shrink that makes the copy. header only: the renderer and the
 // command-line harnesses use the same code. genFit: a source over the interpolator's limit (macos 27 says 1920 a side,
-// 1920x1080 in pixels, on an m4 max) starts a session and then fails every call. fitted, it gets a shrunk copy that
-// fits, and the made frame is enlarged back like generate at's. real frames are never touched
+// 1920x1080 in pixels, on an m4 max; an m1 pro on macos 26 refuses over 1280x720 in pixels) starts a session and then
+// fails every call. fitted, it gets a shrunk copy that fits, and the made frame is enlarged back like generate at's.
+// real frames are never touched
 namespace fit {
 
 // the shrink, moved here unchanged from renderer.mm (genSmall's sizes in between):
@@ -72,6 +75,18 @@ static inline void shrink(Taps &ta, const uint8_t *y, size_t yrb, const uint8_t 
 // the interpolator's limit for a source frame: dim the most either side may be, px the most pixels
 struct Limit { int dim = 0; long px = 0; };
 inline bool within(int w, int h, Limit l) { return w <= l.dim && h <= l.dim && (long)w * h <= l.px; }
+// the pixels a session start refused at says the mac takes (macos 26 on an m1 pro, 1920x1080 asked: "Output
+// resolution 1920x1080 is not supported, must not exceed 921600"). of every "must not exceed" in the text, the first
+// number under the size asked and over any side (a side's limit is not taken for pixels). 0: none, the refusal is
+// not taken for a size limit
+inline long refusedPx(const char *err, long asked) {
+    static const char kSaid[] = "must not exceed";
+    for (const char *p = err ? strstr(err, kSaid) : nullptr; p; p = strstr(p + 1, kSaid)) {
+        long n = strtol(p + sizeof kSaid - 1, nullptr, 10);
+        if (n > 16384 && n < asked) return n;
+    }
+    return 0;
+}
 // the shrink above takes at most half each way, and a row of at most 4096 samples
 inline bool shrinkable(int W, int H, int w, int h) { return W <= 4096 && w > 0 && h > 0 && W <= 2 * w && H <= 2 * h; }
 // the copy at most 2 % off the source's shape (1344x768 of a 16:9 source is 1.6 %)
@@ -109,13 +124,15 @@ template <class Ok> int pick(int W, int H, Limit l, Ok ok, int &fw, int &fh) {
 // what apple's interpolator is handed, by the renderer's gate, pure (the self-test runs it). sm: genSmall's step at
 // work (gSmall), w, h: the copy's size, 0 = the source itself, how: fit's verdict (0 not asked or not needed, 1
 // fitted, -1 over the limit and no size found). without genFit, or for another generator, exactly the old gate:
-// genSmall's sizes on a 1920x1080 source only (the metalfx generator: 1280x720 only, its fast size). fitted:
+// genSmall's sizes on a 1920x1080 source only (the metalfx generator: 1280x720 only, its fast size); on, apple's
+// generator's size over a limit learned from a refusal (1536x864 where 1280x720 is the most) goes to the fit. fitted:
 // genSmall's size when it is smaller than the fitted one, near the source's shape (shapeOk) and the one shrink reaches
 // it, else the fitted size
 struct Gen { int sm = 0, w = 0, h = 0, how = 0; };
 template <class Ok> Gen gate(bool on, int gm, int gs, bool genFit, int pw, int ph, Limit l, Ok ok) {
     Gen g;
     g.sm = on && (!gm || (gm == 4 && gs == 1)) && pw == 1920 && ph == 1080 ? gs : 0; // the old gate
+    if (g.sm && !gm && genFit && !within(kGenSmallW[g.sm], kGenSmallH[g.sm], l)) g.sm = 0; // over a limit learned under it: fitted below
     if (g.sm) { g.w = kGenSmallW[g.sm]; g.h = kGenSmallH[g.sm]; return g; }
     if (!on || gm || !genFit || pw < 2 || ph < 2 || within(pw, ph, l)) return g;
     int fw, fh;

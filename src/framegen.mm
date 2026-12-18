@@ -116,9 +116,11 @@ bool ready(int w, int h, int model) {
     return gState == 2 && gReadyW == w && gReadyH == h && gReadyM == model;
 }
 
-// genFit's limit. the class queries are macos 27; the interpolator itself is 26, where the same is assumed
+// genFit's limit. the class queries are macos 27; the interpolator itself is 26, where the same is assumed. a session
+// start refused over a smaller pixel count lowers it for this run (learnLimit, the generator's thread; read anywhere)
 static fit::Limit gLimit;
 static bool gLimitAsked;
+static std::atomic<long> gLearnedPx{0}; // 0: none learned
 fit::Limit limit() {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -131,10 +133,28 @@ fit::Limit limit() {
             }
         }
     });
-    return gLimit;
+    fit::Limit l = gLimit;
+    long p = gLearnedPx.load();
+    if (p > 0 && p < l.px) l.px = p;
+    return l;
 }
-bool limitAsked() { limit(); return gLimitAsked; }
-void logLimit() { fit::Limit l = limit(); logLine("frame generation: apple's interpolator takes up to %d a side, %ld pixels (%s)", l.dim, l.px, gLimitAsked ? "asked" : "assumed: the system gave none"); }
+bool limitLearned() { return gLearnedPx.load() > 0; }
+const char *limitHow() { limit(); return limitLearned() ? "learned from its refusal" : gLimitAsked ? "asked" : "assumed: the system gave none"; }
+void logLimit() { fit::Limit l = limit(); logLine("frame generation: apple's interpolator takes up to %d a side, %ld pixels (%s)", l.dim, l.px, limitHow()); }
+// a session start at w x h refused with err: the pixel count it names (fit::refusedPx) becomes the limit, only ever
+// lower. true: it named one
+static bool learnLimit(NSError *err, int w, int h) {
+    fit::Limit was = limit();
+    long n = err ? fit::refusedPx(err.localizedDescription.UTF8String, (long)w * h) : 0;
+    if (!n) return false;
+    if (n < was.px) {
+        gLearnedPx = n;
+        fit::Limit l = limit();
+        logPin("frame generation: apple's interpolator refused %dx%d, takes up to %d a side, %ld pixels here (learned from its refusal), fit larger sources %s",
+               w, h, l.dim, l.px, gSet.genFit ? "fits to that" : "off");
+    }
+    return true;
+}
 // no padding asked at this size (measured on macos 27: multiples of 32, and 1920x1080). the render thread only,
 // once per size: a configuration is made and asked, no session
 bool sizeOk(int w, int h) {
@@ -745,6 +765,10 @@ static void loop() {
                 NSError *e = nil;
                 proc = [VTFrameProcessor new];
                 bool ok = cfg && [proc startSessionWithConfiguration:cfg error:&e];
+                // over this mac's limit (macos 26 says it only here, with a yes): not ready, and genFit fits to it
+                bool over = learnLimit(e, ww, wh);
+                if (over && ok) [proc endSession];
+                ok &= !over;
                 if (ok) {
                     NSMutableDictionary *a = [cfg.destinationPixelBufferAttributes mutableCopy];
                     a[(id)kCVPixelBufferWidthKey] = @(ww);
@@ -760,7 +784,7 @@ static void loop() {
                 if (!ok) proc = nil;
                 logLine("frame generation %s for %dx%d%s (%.0f ms)%s%s", ok ? "ready" : "unavailable", ww, wh, nf == 2 ? ", every in-between" : "", (nowSec() - t0) * 1000,
                         e ? ": " : "", e ? e.localizedDescription.UTF8String : "");
-                if (!ok && nf == 2) multiRefuse("its session did not start"); // the next turn starts the usual one
+                if (!ok && nf == 2 && !over) multiRefuse("its session did not start"); // the next turn starts the usual one
             }
             continue;
         }

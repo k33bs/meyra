@@ -1,5 +1,26 @@
 # changelog
 
+## v0.8.2
+
+released: 2026-12-18
+
+two fixes from one report (elgato hd60 s+, m1 pro, macos 26.5). nothing else changed.
+
+- system capture: where macos runs the chosen size and rate in another pixel layout of the device (yuvs asked, 420v
+  run), the format is no longer set again after the start. the hd60 s+ showed a picture for a split second and then
+  stayed black over that second call. the output converts the layout anyway; the log says "left as it is", no
+  "macos runs" hint comes up, and the report still shows what macos runs. over the device's own layout the format is
+  never set again: a rate that differs there is set alone where that layout takes it, else left with the hint. a
+  size that differs is set again as before, and if frames came and then stop for 2 s after that, capture starts once
+  more without it (once a start, logged). `-avfReapply always` still sets it every time.
+- frame generation on a mac whose interpolator takes less than the 1920×1080 assumed on macos 26: a refused size
+  ("must not exceed 921600") is no longer asked for again and again. the count it names becomes the limit for the
+  run, and fit larger sources makes a 1080p source 1280×720 (or a size near it) there, so apple's generator runs.
+  the log, the debug report and the overlay say the limit was learned from the refusal; with fit larger sources off
+  the overlay says to turn it on. generate at 1344×768 and 1536×864, over that limit, run at the fitted size. a mac
+  that takes 1080p is not affected.
+- neither was run on such a card or mac: tested by the self-test's rows only.
+
 ## v0.8.1
 
 released: 2026-12-14

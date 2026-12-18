@@ -27,7 +27,7 @@ struct CaptureCounts {
     int steps = 0;          // device timestamp steps measured: mean, median, 10th / 90th percentile, shortest, longest, seconds
     double stepMean = 0, stepMed = 0, stepLo = 0, stepHi = 0, stepMin = 0, stepMax = 0;
     double askedFps = 0, activeFps = 0, activeMinFps = 0; // read back from macos: the rate it runs, the lowest it may go to. 0 unknown
-    bool mismatch = false;  // macos runs another size, layout or rate than was asked
+    bool mismatch = false;  // macos runs another size or rate than was asked (the device's layout alone is not one: the output converts)
     std::string asked, active; // "2vuy 1920x1080 @ 60.00"
     int drops() const { return late + outOfBuffers + discontinuity + otherDrop; }
 };

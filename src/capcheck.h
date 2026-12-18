@@ -30,6 +30,25 @@ inline int differs(const Fmt &asked, const Fmt &now) {
     return d;
 }
 inline bool runsOther(int d) { return d & (kSize | kLayout | kRate); }
+// what the user is told about, and set again by default: size or rate. the device's own layout alone is neither, the
+// video output converts it to what it asks for, and setting the format again on the running device can stop its
+// stream (an elgato hd60 s+ on macos 26 runs 420v for a yuvs format and sends nothing more after it is set again)
+inline bool mismatch(int d) { return d & (kSize | kRate); }
+
+// what the read-back sets on the running device. mode 0: nothing. 2: the format and its rate, anyway. 1: a size that
+// differs: the format; the device's own layout is never set again (that call is what stops the hd60 s+), a rate off
+// on it only as durations, and only where the format it runs takes the asked rate (takes); the asked format itself
+// running (same) at another rate: the durations; same size and layout in another format: the format, as before
+enum { kSetNone = 0, kSetDur = 1, kSetFormat = 2 };
+inline int toSet(int d, int mode, bool same, bool takes) {
+    if (mode == 0) return kSetNone;
+    if (mode == 2) return kSetFormat;
+    if (!mismatch(d)) return kSetNone;
+    if (d & kSize) return kSetFormat;
+    if (same) return kSetDur;
+    if (d & kLayout) return takes ? kSetDur : kSetNone;
+    return kSetFormat;
+}
 
 // rates a source sends on its own: film, pal, ntsc, half of them
 inline bool signalRate(double fps) {

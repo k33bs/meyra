@@ -73,7 +73,7 @@ struct Settings {
     // 1080p: apple's interpolator gets frames shrunk to a size it is quicker at, the generated frame is enlarged again. softer the smaller.
     // 0 off, 1 1280x720 (its fast size, ~4 ms instead of ~11; what "on" was while this was a switch, so a saved yes still means it), 2 1344x768, 3 1536x864
     std::atomic<int> genSmall{0};
-    std::atomic<bool> genFit{true};      // a source larger than apple's interpolator takes (1440p, 4k): it gets a copy shrunk to fit and the made frame is enlarged back. fit.h. on by default: without it such a source makes no frames at all
+    std::atomic<bool> genFit{true};      // a source larger than apple's interpolator takes (1440p, 4k; 1080p where a refusal says less): it gets a copy shrunk to fit and the made frame is enlarged back. fit.h. on by default: without it such a source makes no frames at all
     std::atomic<bool> genDetail{false};  // genSmall 1: the generated frame is enlarged with the fine detail of the two real frames moved in along media engine vectors (detail.h). about 0.7 ms more than 720 alone, the slow few ~1
     std::atomic<bool> genTrust{false};   // genDetail: a second vector field the other way, a side whose vector does not come back gives no detail. measured no better
     std::atomic<int> genDeadline{0};     // early schedule, how long a generated frame is waited for: 0 by the slowest recent one (decaying peak + 2.5 ms, never under genFloor), 1 by the usual (95th percentile of the last 120 + a margin, no floor)

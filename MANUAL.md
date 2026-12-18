@@ -172,10 +172,16 @@ the card)". it clears after 2 s back at the rate.
 - cameras are not watched: they lower their rate in low light.
 - a card whose own timestamps come evenly at a rate games send (24, 25, 30, 48, 50 and their 1000/1001 kin) is passing
   the signal's own rate through: no hint, one line in the log says so. an even 20 of 60, or 60 with gaps, still counts.
-- what macos really runs is read back after the start and again a second later: size, pixel layout and rate. if it
-  is not what was asked, meyra sets it once more (up to three tries; a device that runs what was asked gets no second
-  call), and if it still differs the hint says "macos runs the card at ..., not the chosen ...: choose the format
-  again, and if it stays send help > copy debug report". the log has a line for each check.
+- what macos really runs is read back after the start and again a second later: size, pixel layout and rate. if the
+  size or rate is not what was asked, meyra sets it once more (up to three tries; a device that runs what was asked
+  gets no second call), and if it still differs the hint says "macos runs the card at ..., not the chosen ...: choose
+  the format again, and if it stays send help > copy debug report". the device's pixel layout alone (yuvs asked, 420v
+  run) is left as it is and gets no hint: the output converts it to what meyra asks for anyway, and some cards (an
+  elgato hd60 s+ on macos 26) send nothing more once the format is set again while they run. so the format is never
+  set again over the device's own layout: a rate that differs there is set alone, where that layout takes it, else
+  left with the hint. if frames came and then stop for 2 s after the format was set again (a size that differed),
+  capture is started once more without it, once a start; no frame at all is no signal and left alone. the log has a
+  line for each check, and the report shows what macos runs.
 - every second the log gets a `capture` line: frames from the device, the spacing of its own timestamps, what
   avfoundation dropped and why (late, out of buffers, discontinuity, other), buffers without a picture, and the format
   macos runs. the overlay's now column shows "macos runs ..., asked ..." and "dropped ..." only when there is
@@ -606,7 +612,11 @@ and a guess needs watching.
   864, 24.9 at 768, 22.6 at 720 (28.8 at 720 by the slowest).
   - **fit larger sources** (on): apple's interpolator has a size limit. macos 27 tells it (on an m4 max: 1920 a side
     and 1920×1080 in pixels; macos 26 has no query, and where macos 27's answers 0 the same is assumed), and the run log and the debug report say
-    what it told. a larger source (2560×1440, 3840×2160) starts a session and then fails every call ("not working
+    what it told. a mac can take less: where a session start is refused with a smaller pixel count (one m1 pro on macos
+    26: "must not exceed 921600", 1280×720), that count holds for the rest of the run, the log and the report say
+    "learned from its refusal", and a 1080p source is fitted too (1280×720, or a size near it the interpolator takes
+    without padding; generate at 1344×768 and 1536×864 are over it there and run at the fitted size). with this off
+    such a source makes no frames, and the overlay says to turn it on. a larger source (2560×1440, 3840×2160) starts a session and then fails every call ("not working
     for this picture"). with this on, such a source gets a copy shrunk to a size near its shape that the
     interpolator takes without padding (1440p and 4k: 1920×1080; 2560×1600: 1792×1120; 3440×1440: 1920×800;
     3840×1080: 1920×544), by
@@ -1393,7 +1403,7 @@ without asking ten questions first.
 
 - **machine**: meyra's version and build, macos, the mac's model, chip, memory, cores, gpu, thermal state, low power mode,
   and, when bring back detail is on but this mac refuses it, why; the same for every in-between; the size apple's
-  interpolator takes (asked of macos, or assumed) and whether fit larger sources is on.
+  interpolator takes (asked of macos, assumed, or learned from its refusal) and whether fit larger sources is on.
 - **displays**: each screen's size in points and pixels, scale, refresh, its top rate and variable refresh range, which
   one is built in, main, and has the window.
 - **access**: camera and microphone permission as macos has it (read only, never asks; from terminal they are the
@@ -1696,7 +1706,9 @@ for system capture, as launch arguments or with `defaults write` (none set: the 
 show under changed settings and on a "test switches" line in the report): `-avfEarly YES` (format and rate set right
 after the input is added, before the output), `-avfKeepLock YES` (the device stays locked from the format set until
 after the start, as ffmpeg does; apple documents lock, set, unlock), `-avfReapply always` (format and rate set again
-after the start even when they match) or `-avfReapply NO` (only look), `-avfOut 420v|420f|native` (what the output
+after the start even when they match or only the layout differs, also over the device's own layout, never started
+again over it) or `-avfReapply NO` (only
+look, nothing set after the start), `-avfOut 420v|420f|native` (what the output
 asks for; 420v also prefers the device's own 420v format at that size and rate; native only where it is 2vuy, 420v or
 420f, else 2vuy and the log says so), `-avfAll YES` (early, keep lock, reapply always and 420v together). with 420v or
 420f the picture runs, but frame generation, the output rate and the noise filter take 2vuy only and stay idle.

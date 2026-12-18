@@ -574,7 +574,7 @@ std::string machine() {
     if (framegen::multiParked()) v.push_back("every in-between: " + std::to_string(framegen::multiParked()) + " calls given up on, still running");
     if (framegen::available()) { // genFit: the limit a larger source is fitted to. numbers only
         fit::Limit l = framegen::limit();
-        v.push_back("apple's interpolator takes up to " + std::to_string(l.dim) + " a side, " + std::to_string(l.px) + " pixels (" + (framegen::limitAsked() ? "asked" : "assumed: the system gave none")
+        v.push_back("apple's interpolator takes up to " + std::to_string(l.dim) + " a side, " + std::to_string(l.px) + " pixels (" + framegen::limitHow()
                     + "), fit larger sources " + (gSet.genFit ? "on" : "off"));
     }
     return join(v);
