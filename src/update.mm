@@ -268,6 +268,12 @@ static std::string validate(NSURL *nu, const Release &r, NSURL *app) {
         return "The downloaded app is version " + bundleVersion(nu) + ", not the announced " + versionString(r.version) + ".";
     parseVersion(bundleVersion(app), cur);
     if (compareVersions(v, cur) <= 0) return "The downloaded app (" + versionString(v) + ") is not newer than this one (" + versionString(cur) + ").";
+    // macos would refuse to open it, and the way back is in meyra's own menu. no such key, or not a version: nothing to go by
+    NSString *min = info[@"LSMinimumSystemVersion"];
+    NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+    std::vector<int> need, has = {(int)os.majorVersion, (int)os.minorVersion, (int)os.patchVersion};
+    if ([min isKindOfClass:NSString.class] && parseVersion(min.UTF8String, need) && compareVersions(need, has) > 0)
+        return std::string("The downloaded app needs macOS ") + min.UTF8String + " or later, this Mac has " + std::to_string(has[0]) + "." + std::to_string(has[1]) + ".";
     std::string why;
     if (runTool(@"/usr/bin/codesign", @[@"--verify", @"--deep", @"--strict", nu.path], &why) != 0) return "The downloaded app's code signature is not valid: " + why;
     // signed with a developer id: the new one must chain to apple and carry the same team. reading the team name out
@@ -285,8 +291,9 @@ NSURL *unpack(NSURL *zip, const Release &r, NSURL *app, std::string &err) {
     std::string list;
     if (runTool(@"/usr/bin/unzip", @[@"-Z1", zip.path], &list) != 0) { err = "The download is not a zip archive."; return nil; }
     for (NSString *line in [ns(list) componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
-        if (!line.length || [line hasPrefix:@"__MACOSX/"]) continue;
-        if (![line hasPrefix:@"Meyra.app/"] || [line rangeOfString:@".."].location != NSNotFound) { err = "The download contains files outside Meyra.app."; return nil; }
+        if (!line.length) continue;
+        bool extra = [line hasPrefix:@"__MACOSX/"]; // finder's own, may sit beside the app. no way up for them either
+        if ((!extra && ![line hasPrefix:@"Meyra.app/"]) || [line rangeOfString:@".."].location != NSNotFound) { err = "The download contains files outside Meyra.app."; return nil; }
     }
     // the long listing: no links (one pointing out of the bundle gets written through while unpacking; the app has
     // none of its own), and a limit on what it says it unpacks to.

@@ -743,6 +743,8 @@ int settingsTest() {
     check("settings: audioFollow on is a change, off is not", !atDefault(@"audioFollow", @YES, reg) && atDefault(@"audioFollow", @NO, reg));
     check("settings: audioCushion 2 is a change, 0 is not", !atDefault(@"audioCushion", @2, reg) && atDefault(@"audioCushion", @0, reg));
     check("settings: rtCapture on is a change, off is not", !atDefault(@"rtCapture", @YES, reg) && atDefault(@"rtCapture", @NO, reg));
+    check("settings: chromaReal and chromaLuma on are changes, off are not", !atDefault(@"chromaReal", @YES, reg) && !atDefault(@"chromaLuma", @YES, reg) &&
+          atDefault(@"chromaReal", @NO, reg) && atDefault(@"chromaLuma", @NO, reg));
     check("settings: a dictionary is listed", !atDefault(@"formats", @{@"avf:x": @"1"}, reg));
     check("settings: two sources with the same short id get two labels",
           entryLabel("audioInputs", "avf:4F2B8D10-3A6C-4E97-B5D1-8C0E6A29F347") != entryLabel("audioInputs", "avf:5A3E9C21-7B40-4D8E-A1F6-3C9B0E7D2A15"));
@@ -771,13 +773,14 @@ std::string settings() {
     NSString *bid = NSBundle.mainBundle.bundleIdentifier;
     NSDictionary *saved = bid ? [d persistentDomainForName:bid] : nil;
     NSDictionary *reg = [d volatileDomainForName:NSRegistrationDomain];
-    NSArray *idDicts = @[@"formats", @"audioInputs", @"layouts"];
+    NSArray *idDicts = @[@"formats", @"audioInputs", @"layouts", @"chromaSites"];
     if (!saved) v.push_back("(no saved settings)");
     else {
         for (NSString *k in [saved.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
             id o = saved[k];
             if (skipKey(k) || atDefault(k, o, reg)) continue;
             if ([k isEqual:@"muteOutput"] || [k isEqual:@"frameLog"]) continue; // saved by 0.6.0, no effect since: command line only
+            if ([k isEqual:@"chromaCb"] || [k isEqual:@"chromaCr"]) continue; // not read when saved: colour position is per source (chromaSites)
             std::string key = str(k);
             if ([k hasPrefix:@"customPreset"]) v.push_back(key + " = (saved)");
             else if ([idDicts containsObject:k] && [o isKindOfClass:NSDictionary.class]) {

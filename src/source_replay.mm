@@ -71,7 +71,7 @@ private:
         int W = 0, H = 0;
         for (int i = 0; !quit_; i++) {
             @autoreleasepool {
-                NSData *d = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%s_f%03d.uyvy", prefix.c_str(), i] options:NSDataReadingMappedIfSafe error:nil];
+                NSData *d = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%@_f%03d.uyvy", @(prefix.c_str()), i] options:NSDataReadingMappedIfSafe error:nil];
                 if (!d) break;
                 if (!W) { // raw frames carry no header: tell the size from the length
                     const int sizes[][2] = {{1920, 1080}, {1280, 720}, {3840, 2160}, {2560, 1440}};

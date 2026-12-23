@@ -22,6 +22,7 @@
 #include "probe.h"
 #include "record.h"
 #include "sidefill.h"
+#include "sitemeasure.h"
 #include "superres.h"
 #include "waits.h"
 #include <algorithm>
@@ -37,6 +38,15 @@ namespace renderer {
 
 static id<MTLDevice> gDev;
 static id<MTLCommandQueue> gQueue;
+// the conversions from the shaders built again with switches set, each set the first time it is wanted, off the render
+// thread (xlib): bits 1 MEYRA_CFL (chromaLuma), 2 MEYRA_C422 (chromaReal's fix pass of made frames), 4 MEYRA_SITE
+// (chromaCb / chromaCr / chromaExact, the two numbers baked in: new numbers are a new build). p: fsYuv fsNv fsNvFix
+// fsNvFixLock fsNvFixHud fsNvFixLockHud fsBackC fsYuvExact (the last only with 4). ok: 0 not asked for yet, 2 being
+// built, 1 ready, -1 failed. the list is the render thread's; a build fills its own entry and publishes it by ok
+struct XLib { int k = 0; float cb = 0, cr = 0; std::atomic<int> ok{0}; id<MTLRenderPipelineState> p[8]; };
+static std::vector<XLib *> gXLib;
+static std::atomic<int> gCflSt{0}, gFixSt{0}; // for the overlay: colour from brightness's build and made frames' one, as last asked for
+static NSString *gShaderSrc;
 static id<MTLRenderPipelineState> gPipeYuv, gPipeNv, gPipeNvFix, gPipeOut, gPipeDeband, gPipeHud, gPipeEasu, gPipeSgsr, gPipeDown, gPipeTiles, gPipeTileY, gPipeTileC, gPipeBackY, gPipeBackC, gPipeLock, gPipeNvFixLock, gPipeNvFixHud, gPipeNvFixLockHud, gPipeLook, gPipeCut;
 static id<MTLRenderPipelineState> gPipeBox, gPipeKeepAdd, gPipeKeepUse, gPipeHold; // the experimental switches
 static id<MTLRenderPipelineState> gPipeOutWarp; // the stretch's last pass, sidefill.mm's own: made the first time it is wanted
@@ -108,7 +118,7 @@ static std::atomic<double> gLevelsFrom{0}; // no verdict before this time
 // the signal's format changed: a new verdict, and not from the changeover itself. an xbox going to 720p sent ~6 s
 // with samples at 1 and then a video range picture, which stuck on "full" and looked washed out. 15 s is how long
 // its "keep this resolution?" question can stand
-void signalChanged() { gFullSeen = false; gDarkFrames = 0; gLevelsFrom = nowSec() + 15; }
+void signalChanged() { sitemeasure::signalChanged(); gFullSeen = false; gDarkFrames = 0; gLevelsFrom = nowSec() + 15; }
 bool fullRange() { return gSet.levels == 2 || (gSet.levels == 0 && gFullSeen); }
 
 // render thread only
@@ -144,6 +154,20 @@ static int gNvW, gNvH;
 // attachment; the generated frame comes back small and fsNvFix enlarges it. real frames are shown from the full copy
 static const int kSmW = 1280, kSmH = 720;
 static const CFStringRef kSmallKey = CFSTR("meyra.small");
+// chromaReal: real frames are shown from 420v while frames are made, which halves the source's 4:2:2 chroma
+// down. toNV also keeps its chroma rows as they came, half width and full height (2C08, cb cr), on the 420v frame
+// under kFullKey, and real frames and the real pixels made frames take are drawn with that. made frames stay 4:2:0
+static const CFStringRef kFullKey = CFSTR("meyra.full");
+static CVPixelBufferPoolRef gFullPool;
+static int gFullW, gFullH;
+static std::atomic<int> gChromaReal{0}; // what the last real frame was drawn from, see chromaRealNow
+static std::atomic<int> gCmpOrig{0};    // the compare view's original half: 1 copied from the picture as converted, 2 drawn from the raw frame the plain way
+static std::atomic<double> gCflNoView{0}; // chromaLuma: when a 2vuy frame last took no rgba8 view (its plain read was used)
+int chromaRealNow() { return gChromaReal; }
+int cflState() { return gCflSt; }
+int chromaFixState() { return gFixSt; }
+bool cflNoView() { double t = gCflNoView; return t > 0 && nowSec() - t < 1; }
+int compareOrigNow() { return gCmpOrig; }
 static CVPixelBufferPoolRef gSmPool;
 static int gSmPoolW, gSmPoolH;          // the size its buffers are made for
 static std::atomic<int> gSmall{0};      // the step in use now (gSet.genSmall's numbers), 0 = full size. written by the render thread
@@ -163,6 +187,15 @@ static CVPixelBufferRef held(CVPixelBufferRef nv, CFStringRef key) { // nv holds
     CVPixelBufferRef s = (CVPixelBufferRef)CVBufferCopyAttachment(nv, key, NULL);
     if (s) CFRelease(s);
     return s;
+}
+static CVPixelBufferRef c422Of(CVPixelBufferRef nv) { return gSet.chromaReal ? held(nv, kFullKey) : NULL; }
+// the chroma a 420v frame is drawn with: its own 4:2:0 (w/2 x h/2), or with chromaReal the 4:2:2 copy (w/2 x h)
+static CVMetalTextureRef chromaTex(CVMetalTextureCacheRef cache, CVPixelBufferRef nv, CVPixelBufferRef c422) {
+    CVMetalTextureRef t = NULL;
+    size_t w = CVPixelBufferGetWidth(nv), h = CVPixelBufferGetHeight(nv);
+    if (c422) CVMetalTextureCacheCreateTextureFromImage(NULL, cache, c422, NULL, MTLPixelFormatRG8Unorm, w / 2, h, 0, &t);
+    else CVMetalTextureCacheCreateTextureFromImage(NULL, cache, nv, NULL, MTLPixelFormatRG8Unorm, w / 2, h / 2, 1, &t);
+    return t;
 }
 static CVPixelBufferRef genIn(CVPixelBufferRef nv) { // what the interpolator gets for this real frame
     CVPixelBufferRef s = held(nv, kSmallKey);
@@ -467,7 +500,8 @@ static void stSample(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> pipe, M
     StCtx *c = gStCtx.get();
     if (!c || c->n >= kStPasses) return;
     c->st[c->n] = gStInStab ? kStStab : pipe == gPipeDeband ? kStDither : pipe == gPipeOut || pipe == gPipeOutWarp || pipe == gPipeLook ? kStSharpen : pipe == gPipeHud || pipe == gPipeCut ? kStOverlay : pipe == gPipeDown ? kStShrink
-                : pipe == gPipeYuv || pipe == gPipeNv || pipe == gPipeNvFix || pipe == gPipeNvFixLock || pipe == gPipeNvFixHud || pipe == gPipeNvFixLockHud || pipe == gPipeBackY || pipe == gPipeBackC ? kStConvert : kStUpscale; // easu, sgsr, apple's tiles
+                : pipe == gPipeYuv || pipe == gPipeNv || pipe == gPipeNvFix || pipe == gPipeNvFixLock || pipe == gPipeNvFixHud || pipe == gPipeNvFixLockHud || pipe == gPipeBackY || pipe == gPipeBackC
+                  || std::any_of(gXLib.begin(), gXLib.end(), [&](XLib *x) { return x->ok.load(std::memory_order_acquire) == 1 && std::find(x->p, x->p + 8, pipe) != x->p + 8; }) ? kStConvert : kStUpscale; // easu, sgsr, apple's tiles
     MTLRenderPassSampleBufferAttachmentDescriptor *a = rp.sampleBufferAttachments[0];
     a.sampleBuffer = c->buf;
     a.startOfFragmentSampleIndex = 2 * c->n; a.endOfFragmentSampleIndex = 2 * c->n + 1;
@@ -1023,6 +1057,85 @@ static id<MTLTexture> stabilise(id<MTLCommandBuffer> cb, id<MTLTexture> src, CVP
     return gStabH[n];
 }
 
+// the shaders again with the switches of k (1 MEYRA_CFL, 2 MEYRA_C422, 4 MEYRA_SITE with cb cr), built the first time
+// they are asked for, on a queue of their own (about 0.4 s): frames go another way until they are ready (show()).
+// failed: logged once, that build off for the session. render thread only
+static XLib *xlib(int k, float cb, float cr) {
+    if (!(k & 4)) cb = cr = 0;
+    for (XLib *x : gXLib) if (x->k == k && x->cb == cb && x->cr == cr) return x;
+    XLib *x = new XLib;
+    x->k = k; x->cb = cb; x->cr = cr; x->ok = 2;
+    gXLib.push_back(x);
+    id<MTLDevice> dev = gDev;
+    NSString *src = gShaderSrc;
+    std::string what = std::string(k & 1 ? "colour from brightness" : "") + (k & 2 ? (k & 1 ? ", " : "") + std::string("real frames' colour for made frames") : "")
+                     + (k & 4 ? ((k & 3) ? ", " : "") + std::string("colour position / read once") : "");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        double t = nowSec();
+        NSError *e = nil;
+        NSString *def = [NSString stringWithFormat:@"%@%@", k & 1 ? @"#define MEYRA_CFL 1\n" : @"", k & 2 ? @"#define MEYRA_C422 1\n" : @""];
+        MTLCompileOptions *o = nil;
+        if (k & 4) {
+            o = [MTLCompileOptions new];
+            o.preprocessorMacros = @{@"MEYRA_SITE": @"1", @"MEYRA_SITE_CB": [NSString stringWithFormat:@"%.4f", cb], @"MEYRA_SITE_CR": [NSString stringWithFormat:@"%.4f", cr]};
+        }
+        id<MTLLibrary> lib = src ? [dev newLibraryWithSource:[def stringByAppendingString:src] options:o error:&e] : nil;
+        if (!lib) { logLine("%s: shaders did not compile, off for this session: %s", what.c_str(), e.localizedDescription.UTF8String ?: "?"); x->ok = -1; return; }
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"];
+        NSString *n[] = {@"fsYuv", @"fsNv", @"fsNvFix", @"fsNvFixLock", @"fsNvFixHud", @"fsNvFixLockHud", @"fsBackC", @"fsYuvExact"};
+        for (int i = 0; i < (k & 4 ? 8 : 7); i++) {
+            pd.colorAttachments[0].pixelFormat = i == 6 ? MTLPixelFormatRG8Unorm : MTLPixelFormatBGRA8Unorm; // fsBackC writes a 420v chroma plane
+            pd.fragmentFunction = [lib newFunctionWithName:n[i]];
+            if (!(x->p[i] = [dev newRenderPipelineStateWithDescriptor:pd error:&e])) { logLine("%s: no pipeline %s, off for this session", what.c_str(), n[i].UTF8String); x->ok = -1; return; }
+        }
+        if (k & 4) logLine("%s: cb %+.2f cr %+.2f, shaders ready in %.0f ms", what.c_str(), cb, cr, (nowSec() - t) * 1000);
+        else logLine("%s: shaders ready in %.0f ms", what.c_str(), (nowSec() - t) * 1000);
+        x->ok.store(1, std::memory_order_release); // the render thread reads the pipelines only after it sees this
+    });
+    return x;
+}
+static XLib *xready(int k, float cb, float cr) { XLib *x = xlib(k, cb, cr); return x->ok.load(std::memory_order_acquire) == 1 ? x : NULL; }
+// a build already made and ready, none started (the fallbacks)
+static XLib *xmade(int k, float cb, float cr) {
+    if (!(k & 4)) cb = cr = 0;
+    for (XLib *x : gXLib) if (x->k == k && x->cb == cb && x->cr == cr) return x->ok.load(std::memory_order_acquire) == 1 ? x : NULL;
+    return NULL;
+}
+// the build that draws a frame wanting k: k's, started if it is not yet (the only compile a frame starts); until it is
+// ready one already made, giving up first C422 (made frames' real pixels from 4:2:0), then colour from brightness, then
+// position, else none (the plain passes). k comes back as what is used. the position goes in once or, for those
+// frames, not at all, never twice
+static XLib *pickBuild(int &k, float cb, float cr) {
+    if (!k) return NULL;
+    if (XLib *x = xready(k, cb, cr)) return x;
+    for (int f : {k & ~2, k & ~3, k & ~6}) if (f && f != k) if (XLib *x = xmade(f, cb, cr)) { k = f; return x; }
+    k = 0;
+    return NULL;
+}
+// colour position applies to the source's own 4:2:2 only (setSiteSource, submit): not to an rgb signal converted here
+// (its colour is sited as the standard has it), a source that sends 4:2:0, a replayed clip unless told (-chromaReplay)
+static std::atomic<int> gSiteKind{0}; // 0 a capture device, 1 replay, 2 replay told to apply the position
+static std::atomic<int> gSiteSrc{0};  // the last frame in: 0 the device's own 4:2:2, 1 rgb converted here, 2 4:2:0, 3 replay, 4 macos converted
+static const CFStringRef kNotOwnKey = CFSTR("meyra.notown");
+void setSiteSource(int kind) { gSiteKind = kind; }
+void markNotOwn(CVPixelBufferRef pb, int why) { CVBufferSetAttachment(pb, kNotOwnKey, (__bridge CFNumberRef)@(why), kCVAttachmentMode_ShouldNotPropagate); }
+// pure, for the self-test: what colour position does with a frame of this kind, format and mark (0 applies)
+int siteSrcOf(int kind, OSType fmt, int mark) { return kind == 1 ? 3 : fmt != kCVPixelFormatType_422YpCbCr8 ? 2 : mark; }
+static std::atomic<int> gPosSt{0}, gExactSt{0}; // for the overlay and the menu, see sitePosState / readOnceState
+int sitePosState() { return gPosSt; }
+int readOnceState() { return gExactSt; }
+// the position this frame gets: the setting, or none while it is idle for this source
+static void siteNums(float &cb, float &cr) {
+    cb = gSet.chromaCb; cr = gSet.chromaCr;
+    if (gSiteSrc != 0 || gSet.passthrough) cb = cr = 0;
+}
+// colour position and the exact 4:2:2 read (MEYRA_SITE): wanted while either acts
+static bool siteWanted() { float cb, cr; siteNums(cb, cr); return !gSet.passthrough && (cb != 0 || cr != 0 || gSet.chromaExact); }
+// the conversions that put colour position in and take it out again, as a pair (preGen, the compare view's original
+// half): the MEYRA_SITE build alone while it is wanted and ready, else the plain ones
+static XLib *siteOnly() { float cb, cr; siteNums(cb, cr); return siteWanted() ? xready(4, cb, cr) : NULL; }
+
 static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NULL, CVPixelBufferRef prevReal = NULL, bool onlyScale = false, bool onlyNet = false) {
     // freeze: whatever is due, the same real frame goes through the chain and up. the source and the timing run on
     if (gSet.freeze) {
@@ -1060,15 +1173,60 @@ static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NU
     CVPixelBufferRef fixA = real, fixB = prevReal;
     if ((gSlot.kind == 'm' || gSlot.kind == 'M') && gSlot.t < 0.5f && real && prevReal) std::swap(fixA, fixB);
     if (real && prevReal) CVMetalTextureCacheCreateTextureFromImage(NULL, gCache, fixB, NULL, MTLPixelFormatR8Unorm, W, H, 0, &p0);
+    // chromaReal: a real frame, and the real pixels a made frame takes, from the 4:2:2 chroma toNV kept (a filtered
+    // picture has none, it stays as it is). chromaLuma: 2vuy read as rgba8 at half width, each sample as it is
+    // x: which build of the shaders draws this frame, 0 the plain one. a made frame whose real frame has the copy needs
+    // C422 (its collapse rules read the copy on the 4:2:0 grid); not built yet, its real pixels come from 4:2:0 meanwhile
+    // colour position (chromaCb / chromaCr) and read once (chromaExact): the MEYRA_SITE build, its numbers read once a
+    // frame. while a build is being made the frame is drawn by one that is ready, giving up first C422 (made frames'
+    // real pixels from 4:2:0), then colour from brightness, then position: the position goes in once or, for those
+    // frames, not at all, never twice
+    CVPixelBufferRef c422 = c422Of(real ? fixA : pb);
+    bool cfl = gSet.chromaLuma && !gSet.passthrough, site = siteWanted();
+    float scb, scr;
+    siteNums(scb, scr);
+    int want = (cfl ? 1 : 0) | (real && c422 ? 2 : 0) | (site ? 4 : 0), x = want;
+    XLib *xl = pickBuild(x, scb, scr), *wl = want ? xlib(want, scb, scr) : NULL; // wl: made by pickBuild, no compile here
+    if (cfl && !real) gCflSt = wl->ok.load();
+    if (want & 2) gFixSt = wl->ok.load();
+    if (!(x & 2)) c422 = real ? NULL : c422; // a made frame's real pixels from 4:2:0 until C422 is ready
+    cfl = x & 1;
+    // chromaReal's state: 1 drawn from the copy, 2 a 2vuy frame shown as it came, 3 a filtered picture, 4 the source's own
+    // 4:2:0 (or a frame converted before the switch went on), 5 apple super resolution's tiles (set further down)
+    if (gSet.chromaReal && !real && !onlyNet) gChromaReal = !nv ? 2 : c422 ? 1 : pb != raw ? 3 : 4;
     if (real) {
         CVMetalTextureCacheCreateTextureFromImage(NULL, gCache, fixA, NULL, MTLPixelFormatR8Unorm, W, H, 0, &r0);
-        CVMetalTextureCacheCreateTextureFromImage(NULL, gCache, fixA, NULL, MTLPixelFormatRG8Unorm, W / 2, H / 2, 1, &r1);
+        r1 = chromaTex(gCache, fixA, c422);
     }
     if (nv) {
         CVMetalTextureCacheCreateTextureFromImage(NULL, gCache, pb, NULL, MTLPixelFormatR8Unorm, gw, gh, 0, &t0);
-        CVMetalTextureCacheCreateTextureFromImage(NULL, gCache, pb, NULL, MTLPixelFormatRG8Unorm, gw / 2, gh / 2, 1, &t1);
+        t1 = chromaTex(gCache, pb, real ? NULL : c422);
     } else {
-        CVMetalTextureCacheCreateTextureFromImage(NULL, gCache, pb, NULL, MTLPixelFormatBGRG422, W, H, 0, &t0);
+        if (cfl && CVMetalTextureCacheCreateTextureFromImage(NULL, gCache, pb, NULL, MTLPixelFormatRGBA8Unorm, W / 2, H, 0, &t0) != kCVReturnSuccess) { // the plain read for it
+            cfl = false; x &= ~1;
+            int k = x; // what the frame needs now: its build started if it is not yet, else one made or none
+            xl = pickBuild(x, scb, scr);
+            if (k & 4) wl = xlib(k, scb, scr); // the rows: the state of that build
+            static bool said;
+            if (!said) { said = true; logLine("colour from brightness: this source's frames (%s) take no rgba8 view, those shown as they came are read the plain way", fourcc(fmt).c_str()); }
+            gCflNoView = nowSec();
+        }
+        if (!cfl) CVMetalTextureCacheCreateTextureFromImage(NULL, gCache, pb, NULL, MTLPixelFormatBGRG422, W, H, 0, &t0);
+    }
+    // chromaExact: the same 2vuy as rgba8 at half width too, each chroma sample as sent. a buffer that takes no such
+    // view: the plain read for that frame. with colour from brightness not used: that reads each sample as sent itself
+    bool exact = !nv && !cfl && gSet.chromaExact && (x & 4) && CVMetalTextureCacheCreateTextureFromImage(NULL, gCache, pb, NULL, MTLPixelFormatRGBA8Unorm, gw / 2, gh, 0, &t1) == kCVReturnSuccess;
+    // the overlay's colour position and read once rows (a frame shown as it is, not a made one): 1 on, 2 setting up,
+    // -1 could not be set up. position, idle: 3 an rgb signal converted here, 4 the source sends 4:2:0, 5 replay,
+    // 6 passthrough, 8 macos converted. read once, idle: 3 colour from brightness reads each sample itself, 4 frames go
+    // through 4:2:0 (frame generation, the noise filter, a 4:2:0 source), 6 passthrough, 7 this source's frames take no
+    // rgba8 view
+    if (!real && !onlyNet) {
+        int ws = (want & 4) ? wl->ok.load() : 0, src = gSiteSrc;
+        if (gSet.chromaCb != 0 || gSet.chromaCr != 0)
+            gPosSt = gSet.passthrough ? 6 : src == 1 ? 3 : src == 2 ? 4 : src == 3 ? 5 : src == 4 ? 8 : (x & 4) ? 1 : ws < 0 ? -1 : 2;
+        if (gSet.chromaExact)
+            gExactSt = exact ? 1 : gSet.passthrough ? 6 : cfl && !nv ? 3 : nv ? 4 : ws < 0 ? -1 : !(x & 4) ? 2 : 7;
     }
     auto drop = [&] { if (t0) CFRelease(t0); if (t1) CFRelease(t1); if (r0) CFRelease(r0); if (r1) CFRelease(r1); if (p0) CFRelease(p0); };
     if (!t0 || (nv && !t1)) { drop(); return; }
@@ -1169,23 +1327,26 @@ static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NU
         ha[4 * i] = x; ha[4 * i + 1] = y; ha[4 * i + 2] = x + gSet.hudRect[4 * i + 2]; ha[4 * i + 3] = y + gSet.hudRect[4 * i + 3];
     }
     ha[32] = (float)hn; ha[33] = 3; // soft edge, pixels of the real frame
-    if (nv && r0 && r1) pass(cb, hn ? (lk ? gPipeNvFixLockHud : gPipeNvFixHud) : lk ? gPipeNvFixLock : gPipeNvFix, CVMetalTextureGetTexture(t0), CVMetalTextureGetTexture(t1), gRgb, full, lv, false, CVMetalTextureGetTexture(r0), CVMetalTextureGetTexture(r1), p0 ? CVMetalTextureGetTexture(p0) : CVMetalTextureGetTexture(r0), lk,
+    if (nv && r0 && r1) pass(cb, xl ? xl->p[2 + (lk ? 1 : 0) + (hn ? 2 : 0)] : hn ? (lk ? gPipeNvFixLockHud : gPipeNvFixHud) : lk ? gPipeNvFixLock : gPipeNvFix, CVMetalTextureGetTexture(t0), CVMetalTextureGetTexture(t1), gRgb, full, lv, false, CVMetalTextureGetTexture(r0), CVMetalTextureGetTexture(r1), p0 ? CVMetalTextureGetTexture(p0) : CVMetalTextureGetTexture(r0), lk,
                             hn ? ha : NULL, sizeof ha);
-    else if (nv) pass(cb, gPipeNv, CVMetalTextureGetTexture(t0), CVMetalTextureGetTexture(t1), gRgb, full, lv);
-    else pass(cb, gPipeYuv, CVMetalTextureGetTexture(t0), nil, gRgb, full, lv);
+    else if (nv) pass(cb, xl ? xl->p[1] : gPipeNv, CVMetalTextureGetTexture(t0), CVMetalTextureGetTexture(t1), gRgb, full, lv);
+    else if (exact) pass(cb, xl->p[7], CVMetalTextureGetTexture(t0), CVMetalTextureGetTexture(t1), gRgb, full, lv);
+    else pass(cb, xl ? xl->p[0] : gPipeYuv, CVMetalTextureGetTexture(t0), nil, gRgb, full, lv);
     src = gRgb;
     cmp.push_back({"as it came", src});
     if (cut && !real && !onlyNet) {
         id<MTLTexture> __strong &o = onlyScale ? origAhead : orig;
         if (!o || o.width != (NSUInteger)W || o.height != (NSUInteger)H) o = makeTex(W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
         float ou[4] = {1.0f / W, 1.0f / H, 0, 0};
+        if (o) gCmpOrig = raw == pb ? 1 : 2; // 1: with chromaReal / chromaLuma as the picture has them, 2: without
         if (o && raw == pb) pass(cb, gPipeOut, src, nil, o, full, ou);
         else if (o) { // the picture here is filtered already
             CVMetalTextureRef q0 = NULL, q1 = NULL;
             bool rnv = CVPixelBufferIsPlanar(raw);
             CVMetalTextureCacheCreateTextureFromImage(NULL, gCache, raw, NULL, rnv ? MTLPixelFormatR8Unorm : MTLPixelFormatBGRG422, W, H, 0, &q0);
             if (rnv) CVMetalTextureCacheCreateTextureFromImage(NULL, gCache, raw, NULL, MTLPixelFormatRG8Unorm, W / 2, H / 2, 1, &q1);
-            if (q0 && (!rnv || q1)) pass(cb, rnv ? gPipeNv : gPipeYuv, CVMetalTextureGetTexture(q0), q1 ? CVMetalTextureGetTexture(q1) : nil, o, full, lv);
+            XLib *so = siteOnly();
+            if (q0 && (!rnv || q1)) pass(cb, so ? so->p[rnv ? 1 : 0] : rnv ? gPipeNv : gPipeYuv, CVMetalTextureGetTexture(q0), q1 ? CVMetalTextureGetTexture(q1) : nil, o, full, lv);
             CFRetain(raw); // its memory must outlive the gpu work
             [cb addCompletedHandler:^(id<MTLCommandBuffer>) { if (q0) CFRelease(q0); if (q1) CFRelease(q1); CFRelease(raw); }];
         }
@@ -1220,6 +1381,7 @@ static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NU
     if (gSrCan && superScale(cb, src, W, fw, fh)) { src = gSrOut; ran = 2; }
     }
     }
+    if (gSet.chromaReal && !real && !onlyNet && ran == 2 && gChromaReal == 1) gChromaReal = 5; // the scaler's tiles are 4:2:0 again
     // for the overlay's order line: what this frame has been through (renderer.h). a frame scaled ahead of its turn
     // went through the first part then
     static unsigned didAhead;
@@ -1663,6 +1825,32 @@ static CVPixelBufferRef toNV(CVPixelBufferRef src) {
         uint8_t *cr = c + r * crb;
         for (int x = 0; x < W; x++) cr[x] = (uint8_t)((s0[2 * x] + s1[2 * x] + 1) >> 1); // u v u v, rows averaged in pairs
     }
+    CVPixelBufferRef fc = NULL; // chromaReal: every row's chroma as it came, see kFullKey
+    if (gSet.chromaReal) {
+        if (!gFullPool || gFullW != W || gFullH != H) {
+            if (gFullPool) CVPixelBufferPoolRelease(gFullPool);
+            gFullPool = NULL;
+            NSDictionary *a = @{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_TwoComponent8), (id)kCVPixelBufferWidthKey: @(W / 2), (id)kCVPixelBufferHeightKey: @(H),
+                                (id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES};
+            CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)a, &gFullPool);
+            gFullW = W; gFullH = H;
+        }
+        if (gFullPool && CVPixelBufferPoolCreatePixelBuffer(NULL, gFullPool, &fc) == kCVReturnSuccess) {
+            CVPixelBufferLockBaseAddress(fc, 0);
+            uint8_t *f = (uint8_t *)CVPixelBufferGetBaseAddress(fc);
+            size_t frb = CVPixelBufferGetBytesPerRow(fc);
+            for (int r = 0; r < H; r++) {
+                const uint8_t *s0 = s + r * srb;
+                uint8_t *o = f + r * frb;
+                for (int x = 0; x < W; x++) o[x] = s0[2 * x];
+            }
+            CVPixelBufferUnlockBaseAddress(fc, 0);
+            CVBufferSetAttachment(nv, kFullKey, fc, kCVAttachmentMode_ShouldNotPropagate);
+            CFRelease(fc);
+        }
+    }
+    if (!fc) CVBufferRemoveAttachment(nv, kFullKey); // the pool hands buffers out again
+    if (!gSet.chromaReal && gFullPool) { CVPixelBufferPoolRelease(gFullPool); gFullPool = NULL; gFullW = gFullH = 0; } // off: its buffers go with the frames holding them
     // genSmall: the 1280x720 copy, made while the frame is in the cache. every 3x3 pixels
     // become 2x2 by area (7282 / 65536 = 1/9). chroma: three rows averaged, across placed on the left luma sample
     // of each small pair like the source has it
@@ -1780,7 +1968,8 @@ static void preGen(CVPixelBufferRef nv) {
     id<MTLCommandBuffer> cb = [gQueue commandBuffer];
     MTLViewport full = {0, 0, (double)W, (double)H, 0, 1};
     float lv[4] = {fullRange() ? 1.0f : 0.0f, 0, 0, gSd ? 1.0f : 0.0f};
-    pass(cb, gPipeNv, CVMetalTextureGetTexture(p[0]), CVMetalTextureGetTexture(p[1]), gPreRgb, full, lv);
+    XLib *so = siteOnly(); // there and back with the same build: colour position in, then out again for the 420v it makes
+    pass(cb, so ? so->p[1] : gPipeNv, CVMetalTextureGetTexture(p[0]), CVMetalTextureGetTexture(p[1]), gPreRgb, full, lv);
     id<MTLTexture> src = gPreRgb, net = nil;
     if (D) {
         float db[4] = {1.0f / W, 1.0f / H, gDebandT / 255, 0};
@@ -1796,7 +1985,7 @@ static void preGen(CVPixelBufferRef nv) {
     }
     gPreNet = net ? en : 0;
     pass(cb, gPipeBackY, src, nil, CVMetalTextureGetTexture(p[2]), full, lv);
-    pass(cb, gPipeBackC, src, nil, CVMetalTextureGetTexture(p[3]), (MTLViewport){0, 0, W / 2.0, H / 2.0, 0, 1}, lv);
+    pass(cb, so ? so->p[6] : gPipeBackC, src, nil, CVMetalTextureGetTexture(p[3]), (MTLViewport){0, 0, W / 2.0, H / 2.0, 0, 1}, lv);
     CFRetain(nv);
     [cb addCompletedHandler:^(id<MTLCommandBuffer>) { for (auto x : p) CFRelease(x); CFRelease(nv); }];
     timed(cb);
@@ -2872,6 +3061,12 @@ bool assuming30() {
 static cadence::PtsClock gClock; // ptsTime. capture thread only
 
 void submit(CVPixelBufferRef pb, double arrival, double captured, bool late, double pts) {
+    { // colour position: is this the device's own 4:2:2
+        CFTypeRef m = CVBufferCopyAttachment(pb, kNotOwnKey, NULL);
+        gSiteSrc = siteSrcOf(gSiteKind, CVPixelBufferGetPixelFormatType(pb), m ? [(__bridge NSNumber *)m intValue] : 0);
+        if (sitemeasure::running()) sitemeasure::offer(pb, siteSrcOf(0, CVPixelBufferGetPixelFormatType(pb), m ? [(__bridge NSNumber *)m intValue] : 0)); // kind 0: a replayed clip is measured too
+        if (m) CFRelease(m);
+    }
     if (waits::on()) waits::seen(waits::kRoleCapture); // presentStats: the capture callback's thread and spacing
     if (waits::gStalling[waits::kCapture]) waits::stall(waits::kCapture); // -injectStall capture: the callback late
     Luma l;
@@ -2966,7 +3161,7 @@ void submit(CVPixelBufferRef pb, double arrival, double captured, bool late, dou
     dispatch_semaphore_signal(gWake);
 }
 
-void noSignalFrame() { bump(&Stats::nosignal); }
+void noSignalFrame() { sitemeasure::signalChanged(); bump(&Stats::nosignal); } // no picture: the next one may be another console's
 
 void beginSource(double frameDur, bool sameSource) {
     gGenNow = false; // the old source's answer: the new one's first tick sets it
@@ -3126,6 +3321,7 @@ bool init(NSString *shaderSource, std::string &err) {
     NSError *e = nil;
     id<MTLLibrary> lib = [gDev newLibraryWithSource:shaderSource options:nil error:&e];
     if (!lib) { err = std::string("shaders: ") + (e.localizedDescription.UTF8String ?: "?"); return false; }
+    gShaderSrc = shaderSource; // chromaLuma, chromaReal, colour position and read once build it again (xlib)
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.vertexFunction = [lib newFunctionWithName:@"vs"];
     pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -3220,6 +3416,488 @@ bool init(NSString *shaderSource, std::string &err) {
     gLayer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
     applyColour();
     return true;
+}
+
+// --self-test: colour position and the exact read on made-up frames, with their own device (nothing of the
+// renderer's touched). 64x4, luma flat at 100; chroma 128 but one cb sample (k 10) at 168 and one cr sample (k 20)
+// at 88, the same in every row; as 2vuy and as 420v. full range, nothing clips: toRgb's inverse gives the levels back
+int siteSelfTest(NSString *shaderSource) {
+    int bad = 0;
+    auto check = [&](const char *what, bool ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; };
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev || !shaderSource) { printf("note colour position: no metal device or no shaders, its test skipped\n"); return 0; }
+    auto build = [&](float cb, float cr) {
+        MTLCompileOptions *o = [MTLCompileOptions new];
+        o.preprocessorMacros = @{@"MEYRA_SITE": @"1", @"MEYRA_SITE_CB": [NSString stringWithFormat:@"%.4f", cb], @"MEYRA_SITE_CR": [NSString stringWithFormat:@"%.4f", cr]};
+        return [dev newLibraryWithSource:shaderSource options:o error:nil];
+    };
+    id<MTLLibrary> plain = [dev newLibraryWithSource:shaderSource options:nil error:nil], zero = build(0, 0), meas = build(-1, 1), frac = build(-0.25f, 0.75f);
+    check("colour position: the second build of the shaders compiles (0 0, -1 +1, -0.25 +0.75)", plain && zero && meas && frac);
+    if (!plain || !zero || !meas || !frac) return bad;
+    const int W = 64, H = 4;
+    NSDictionary *io = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES};
+    CVPixelBufferRef nv = NULL, yv = NULL, back = NULL;
+    CVPixelBufferCreate(NULL, W, H, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, (__bridge CFDictionaryRef)io, &nv);
+    CVPixelBufferCreate(NULL, W, H, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, (__bridge CFDictionaryRef)io, &back);
+    CVPixelBufferCreate(NULL, W, H, kCVPixelFormatType_422YpCbCr8, (__bridge CFDictionaryRef)io, &yv);
+    if (!nv || !yv || !back) { check("colour position: test buffers", false); return bad; }
+    auto Cb = [](int k) { return k == 10 ? 168 : 128; };
+    auto Cr = [](int k) { return k == 20 ? 88 : 128; };
+    CVPixelBufferLockBaseAddress(nv, 0); CVPixelBufferLockBaseAddress(yv, 0);
+    uint8_t *ny = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(nv, 0), *nc = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(nv, 1), *pk = (uint8_t *)CVPixelBufferGetBaseAddress(yv);
+    size_t nyr = CVPixelBufferGetBytesPerRowOfPlane(nv, 0), ncr = CVPixelBufferGetBytesPerRowOfPlane(nv, 1), pkr = CVPixelBufferGetBytesPerRow(yv);
+    for (int r = 0; r < H; r++)
+        for (int k = 0; k < W / 2; k++) {
+            ny[r * nyr + 2 * k] = ny[r * nyr + 2 * k + 1] = 100;
+            if (r < H / 2) { nc[r * ncr + 2 * k] = Cb(k); nc[r * ncr + 2 * k + 1] = Cr(k); }
+            uint8_t *q = pk + r * pkr + 4 * k; q[0] = Cb(k); q[1] = 100; q[2] = Cr(k); q[3] = 100;
+        }
+    CVPixelBufferUnlockBaseAddress(nv, 0); CVPixelBufferUnlockBaseAddress(yv, 0);
+    CVMetalTextureCacheRef cache = NULL;
+    CVMetalTextureCacheCreate(NULL, NULL, dev, NULL, &cache);
+    CVMetalTextureRef t[7] = {};
+    CVMetalTextureCacheCreateTextureFromImage(NULL, cache, nv, NULL, MTLPixelFormatR8Unorm, W, H, 0, &t[0]);
+    CVMetalTextureCacheCreateTextureFromImage(NULL, cache, nv, NULL, MTLPixelFormatRG8Unorm, W / 2, H / 2, 1, &t[1]);
+    CVMetalTextureCacheCreateTextureFromImage(NULL, cache, yv, NULL, MTLPixelFormatBGRG422, W, H, 0, &t[2]);
+    CVMetalTextureCacheCreateTextureFromImage(NULL, cache, yv, NULL, MTLPixelFormatRGBA8Unorm, W / 2, H, 0, &t[3]);
+    CVMetalTextureCacheCreateTextureFromImage(NULL, cache, back, NULL, MTLPixelFormatRG8Unorm, W / 2, H / 2, 1, &t[4]);
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:W height:H mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> out = [dev newTextureWithDescriptor:d], rgb = [dev newTextureWithDescriptor:d];
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    auto run = [&](id<MTLLibrary> lib, NSString *fn, id<MTLTexture> dst, id<MTLTexture> a, id<MTLTexture> b) {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = [lib newFunctionWithName:fn];
+        pd.colorAttachments[0].pixelFormat = dst.pixelFormat;
+        id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:pd error:nil];
+        if (!p || !a) return false;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = dst; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+        [en setRenderPipelineState:p];
+        [en setViewport:(MTLViewport){0, 0, (double)dst.width, (double)dst.height, 0, 1}];
+        float lv[4] = {1, 0, 0, 0};
+        [en setFragmentBytes:lv length:16 atIndex:0];
+        [en setFragmentTexture:a atIndex:0];
+        if (b) [en setFragmentTexture:b atIndex:1];
+        [en drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [en endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        return true;
+    };
+    // one row of the picture as y cb cr levels: toRgb (full range, bt.709) undone
+    auto draw = [&](id<MTLLibrary> lib, NSString *fn, id<MTLTexture> a, id<MTLTexture> b, std::vector<float> &v) {
+        if (!run(lib, fn, out, a, b)) return false;
+        std::vector<float> f(W * H * 4);
+        [out getBytes:f.data() bytesPerRow:W * 16 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        v.assign(3 * W, 0);
+        for (int x = 0; x < W; x++) {
+            const float *p = &f[4 * (W + x)];
+            float y = 0.2126f * p[0] + 0.7152f * p[1] + 0.0722f * p[2];
+            v[3 * x] = y * 255; v[3 * x + 1] = (p[2] - y) / 1.8556f * 255 + 128; v[3 * x + 2] = (p[0] - y) / 1.5748f * 255 + 128;
+        }
+        return true;
+    };
+    id<MTLTexture> ty = CVMetalTextureGetTexture(t[0]), tc = CVMetalTextureGetTexture(t[1]), tp = CVMetalTextureGetTexture(t[2]), th = CVMetalTextureGetTexture(t[3]);
+    std::vector<float> pNv, pYuv, zNv, zYuv, zEx, mNv, mYuv, mEx, fNv;
+    bool ran = draw(plain, @"fsNv", ty, tc, pNv) && draw(plain, @"fsYuv", tp, nil, pYuv) && draw(zero, @"fsNv", ty, tc, zNv) && draw(zero, @"fsYuv", tp, nil, zYuv) && draw(zero, @"fsYuvExact", tp, th, zEx)
+               && draw(meas, @"fsNv", ty, tc, mNv) && draw(meas, @"fsYuv", tp, nil, mYuv) && draw(meas, @"fsYuvExact", tp, th, mEx) && draw(frac, @"fsNv", ty, tc, fNv);
+    check("colour position: its passes run on 420v, 2vuy and 2vuy as rgba8", ran);
+    if (ran) {
+        float same = 0;
+        for (int i = 0; i < 3 * W; i++) same = fmaxf(same, fmaxf(fabsf(zNv[i] - pNv[i]), fabsf(zYuv[i] - pYuv[i])));
+        check("colour position 0 0: fsNv and fsYuv give what the plain build gives", same < 1e-3f);
+        // where an impulse lands: the luma pixel with most of it, and the amounts around it
+        auto peak = [&](const std::vector<float> &v, int c, float base) { int b = 0; for (int x = 1; x < W; x++) if (fabsf(v[3 * x + c] - base) > fabsf(v[3 * b + c] - base)) b = x; return b; };
+        auto at = [&](const std::vector<float> &v, int c, int x, float base, float amp) { return (v[3 * x + c] - base) / amp; };
+        bool lands = true;
+        for (auto *v : {&mNv, &mYuv, &mEx}) lands &= peak(*v, 1, 128) == 19 && peak(*v, 2, 128) == 41;
+        lands &= peak(pNv, 1, 128) == 20 && peak(pNv, 2, 128) == 40;
+        printf("note colour position: cb impulse (sample 10) peaks at luma %d / %d / %d, cr (sample 20) at %d / %d / %d (fsNv, fsYuv, exact) with -1 +1; at %d and %d plain\n",
+               peak(mNv, 1, 128), peak(mYuv, 1, 128), peak(mEx, 1, 128), peak(mNv, 2, 128), peak(mYuv, 2, 128), peak(mEx, 2, 128), peak(pNv, 1, 128), peak(pNv, 2, 128));
+        check("colour position -1 +1: a cb sample lands on luma 2k - 1, a cr sample on 2k + 1 (fsNv, fsYuv, the exact read); plain on 2k", lands);
+        // a quarter: cb at 2k - 0.25: between luma 19 and 20, 0.25 / 0.75 of the way, so 20 gets 0.875 and 19 0.625
+        float q19 = at(fNv, 1, 19, 128, 40), q20 = at(fNv, 1, 20, 128, 40), r21 = at(fNv, 2, 41, 128, -40), r20 = at(fNv, 2, 40, 128, -40);
+        check("colour position -0.25 +0.75: sub-pixel, linear between the samples (cb 0.625 0.875 at luma 19 20, cr 0.625 0.875 at 40 41)",
+              fabsf(q19 - 0.625f) < 0.02f && fabsf(q20 - 0.875f) < 0.02f && fabsf(r20 - 0.625f) < 0.02f && fabsf(r21 - 0.875f) < 0.02f);
+        // the exact read against the bgrg422 one, both at 0 0
+        float e[5], y[5];
+        for (int i = 0; i < 5; i++) { e[i] = at(zEx, 1, 18 + i, 128, 40); y[i] = at(zYuv, 1, 18 + i, 128, 40); }
+        printf("note colour read once: cb impulse at luma 18..22: %.3f %.3f %.3f %.3f %.3f (plain read %.3f %.3f %.3f %.3f %.3f)\n", e[0], e[1], e[2], e[3], e[4], y[0], y[1], y[2], y[3], y[4]);
+        check("colour read once: an impulse comes out 0 0.5 1 0.5 0 (the plain 2vuy read 0.125 0.5 0.75 0.5 0.125)",
+              fabsf(e[0]) < 0.01f && fabsf(e[1] - 0.5f) < 0.01f && fabsf(e[2] - 1) < 0.01f && fabsf(e[3] - 0.5f) < 0.01f && fabsf(e[4]) < 0.01f
+              && fabsf(y[0] - 0.125f) < 0.01f && fabsf(y[2] - 0.75f) < 0.01f);
+        float luma = 0;
+        for (auto *v : {&mNv, &mYuv, &mEx, &zEx}) for (int x = 0; x < W; x++) luma = fmaxf(luma, fabsf((*v)[3 * x] - 100));
+        check("colour position: luma untouched (within 0.6 of a level after rgb)", luma < 0.6f);
+        // the trip a filtered real frame makes (preGen): 420v to rgb by fsNv, back by fsBackC. with -1 +1 both sited
+        // builds put every sample back where it was; the plain fsBackC after the sited fsNv would not
+        bool trip = run(meas, @"fsNv", rgb, ty, tc) && run(meas, @"fsBackC", CVMetalTextureGetTexture(t[4]), rgb, nil);
+        float off = 0, mixed = 0;
+        if (trip) {
+            CVPixelBufferLockBaseAddress(back, kCVPixelBufferLock_ReadOnly);
+            const uint8_t *bc = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(back, 1);
+            size_t bcr = CVPixelBufferGetBytesPerRowOfPlane(back, 1);
+            for (int k = 1; k < W / 2 - 1; k++) off = fmaxf(off, (float)std::max(abs(bc[bcr + 2 * k] - Cb(k)), abs(bc[bcr + 2 * k + 1] - Cr(k))));
+            CVPixelBufferUnlockBaseAddress(back, kCVPixelBufferLock_ReadOnly);
+            trip = run(plain, @"fsBackC", CVMetalTextureGetTexture(t[4]), rgb, nil);
+            CVPixelBufferLockBaseAddress(back, kCVPixelBufferLock_ReadOnly);
+            for (int k = 1; k < W / 2 - 1; k++) mixed = fmaxf(mixed, (float)abs(bc[bcr + 2 * k] - Cb(k)));
+            CVPixelBufferUnlockBaseAddress(back, kCVPixelBufferLock_ReadOnly);
+        }
+        printf("note colour position: 420v -> rgb -> 420v with -1 +1, off by %.0f levels at most (with the plain way back %.0f)\n", off, mixed);
+        check("colour position: a frame through rgb and back (noise filter, pre chain) keeps its samples where they were, within a level", trip && off <= 1 && mixed >= 10);
+    }
+    for (auto x : t) if (x) CFRelease(x);
+    CFRelease(nv); CFRelease(yv); CFRelease(back);
+    if (cache) CFRelease(cache);
+    return bad;
+}
+
+// --self-test: show()'s choice of build, pickBuild, with real builds (its own device if the renderer has none): a
+// build not made yet gives the plain passes and starts only that build (a combined one without the smaller ones); one
+// wanted while another is ready gives the ready one (position kept, colour from brightness given up) and starts only
+// the wanted one; once it arrives it is used. numbers no setting uses, so the builds are fresh
+int buildSelfTest(NSString *shaderSource) {
+    int bad = 0;
+    auto check = [&](const char *what, bool ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; };
+    id<MTLDevice> wasDev = gDev;
+    NSString *wasSrc = gShaderSrc;
+    if (!gDev) gDev = MTLCreateSystemDefaultDevice();
+    if (!gDev || !shaderSource.length) { gDev = wasDev; printf("note colour builds: no metal device or no shaders, its test skipped\n"); return 0; }
+    gShaderSrc = shaderSource;
+    const float cb = -0.375f, cr = 0.625f, cb2 = -0.625f, cr2 = 0.375f;
+    auto wait = [&](int k, float b, float r) { XLib *x = xlib(k, b, r); for (int i = 0; i < 400 && x->ok.load() == 2; i++) usleep(25000); return x->ok.load() == 1; };
+    size_t n0 = gXLib.size();
+    int k = 6;
+    XLib *a = pickBuild(k, cb2, cr2);
+    bool alone = !a && k == 0 && gXLib.size() == n0 + 1 && gXLib.back()->k == 6; // 6 wanted, nothing made: the plain passes, 6 started and not 4 with it
+    k = 4;
+    a = pickBuild(k, cb, cr);
+    bool plain = !a && k == 0 && gXLib.size() == n0 + 2; // nothing ready: the plain passes, the one build started
+    bool four = wait(4, cb, cr);
+    k = 5;
+    a = pickBuild(k, cb, cr);
+    bool fell = a && k == 4 && a == xmade(4, cb, cr) && gXLib.size() == n0 + 3; // 5 not ready: 4, only 5 started
+    bool five = wait(5, cb, cr) && wait(6, cb2, cr2);
+    k = 5;
+    a = pickBuild(k, cb, cr);
+    bool came = five && a && k == 5 && a->p[1] && a->p[7] && gXLib.size() == n0 + 3;
+    printf("note colour builds: 6 wanted alone -> plain, only 6 started %d, not ready -> plain %d, 4 ready %d, 5 wanted -> 4 %d, 5 arrived and used %d, builds started %zu\n",
+           alone, plain, four, fell, came, gXLib.size() - n0);
+    check("colour builds: a frame takes the plain passes until its build is ready, or one already made, starts no build but its own (not the smaller ones with it), and takes it once it comes",
+          alone && plain && four && fell && came);
+    gDev = wasDev;
+    gShaderSrc = wasSrc;
+    const OSType v = kCVPixelFormatType_422YpCbCr8, n = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    check("colour position: applies to a capture device's own 4:2:2 only, not to an rgb signal converted here, 2vuy macos made from another layout, a 4:2:0 source or replay unless told",
+          siteSrcOf(0, v, 0) == 0 && siteSrcOf(0, v, 1) == 1 && siteSrcOf(0, v, 4) == 4 && siteSrcOf(0, n, 0) == 2 && siteSrcOf(1, v, 0) == 3 && siteSrcOf(2, v, 0) == 0 && siteSrcOf(2, n, 0) == 2);
+    return bad;
+}
+
+// --self-test: the colour switches together (colour from brightness with colour position, on 4:2:0, the 4:2:2 copy
+// chromaReal keeps, 2vuy, and a made frame's fix pass taking its real pixels from that copy), their own device. 64x8: a
+// luma step at x 32 (60 to 170, flat either side); the picture's cb steps 110 -> 150 there and its cr 150 -> 110, but
+// the source carries cb sample k from around luma 2k - 1 and cr from around 2k + 1 ([1 2 1], as measured on the xbox
+// recordings). drawn with the position -1 +1 the colour edges should land on the luma edge
+int comboSelfTest(NSString *shaderSource) {
+    int bad = 0;
+    auto check = [&](const char *what, bool ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; };
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev || !shaderSource.length) { printf("note colour switches together: no metal device or no shaders, its test skipped\n"); return 0; }
+    auto build = [&](bool cfl, bool c422, bool site, float cb, float cr) {
+        MTLCompileOptions *o = nil;
+        if (site) {
+            o = [MTLCompileOptions new];
+            o.preprocessorMacros = @{@"MEYRA_SITE": @"1", @"MEYRA_SITE_CB": [NSString stringWithFormat:@"%.4f", cb], @"MEYRA_SITE_CR": [NSString stringWithFormat:@"%.4f", cr]};
+        }
+        NSString *def = [NSString stringWithFormat:@"%@%@", cfl ? @"#define MEYRA_CFL 1\n" : @"", c422 ? @"#define MEYRA_C422 1\n" : @""];
+        return [dev newLibraryWithSource:[def stringByAppendingString:shaderSource] options:o error:nil];
+    };
+    id<MTLLibrary> cs = build(true, false, true, -1, 1), ccs = build(true, true, true, -1, 1), c0 = build(true, false, false, 0, 0), cc0 = build(true, true, false, 0, 0),
+                   cz = build(true, false, true, 0, 0), ccz = build(true, true, true, 0, 0), s1 = build(false, false, true, -1, 1);
+    check("colour switches together: the shaders build with colour from brightness, real frames' colour and colour position at once", cs && ccs && c0 && cc0 && cz && ccz && s1);
+    if (!cs || !ccs || !c0 || !cc0 || !cz || !ccz || !s1) return bad;
+    const int W = 64, H = 8;
+    NSDictionary *io = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES};
+    auto mk = [&](int w, int h, OSType f) { CVPixelBufferRef b = NULL; CVPixelBufferCreate(NULL, w, h, f, (__bridge CFDictionaryRef)io, &b); return b; };
+    CVPixelBufferRef nv = mk(W, H, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange), c2 = mk(W / 2, H, kCVPixelFormatType_TwoComponent8), yv = mk(W, H, kCVPixelFormatType_422YpCbCr8);
+    if (!nv || !c2 || !yv) { check("colour switches together: test buffers", false); return bad; }
+    auto Y = [](int x) { return x < 32 ? 60 : 170; };
+    auto Tb = [](int x) { return x < 32 ? 110.0f : 150.0f; };
+    auto Tr = [](int x) { return x < 32 ? 150.0f : 110.0f; };
+    auto at = [](float (*f)(int), int x) { return 0.25f * f(std::max(x - 1, 0)) + 0.5f * f(std::max(x, 0)) + 0.25f * f(x + 1); }; // [1 2 1] around x
+    auto Cb = [&](int k) { return (uint8_t)lroundf(at(+[](int x) { return x < 32 ? 110.0f : 150.0f; }, 2 * k - 1)); };
+    auto Cr = [&](int k) { return (uint8_t)lroundf(at(+[](int x) { return x < 32 ? 150.0f : 110.0f; }, 2 * k + 1)); };
+    CVPixelBufferRef all[] = {nv, c2, yv};
+    for (CVPixelBufferRef b : all) CVPixelBufferLockBaseAddress(b, 0);
+    auto P = [](CVPixelBufferRef b, int p, int r) { return (uint8_t *)(CVPixelBufferIsPlanar(b) ? CVPixelBufferGetBaseAddressOfPlane(b, p) : CVPixelBufferGetBaseAddress(b)) + r * (CVPixelBufferIsPlanar(b) ? CVPixelBufferGetBytesPerRowOfPlane(b, p) : CVPixelBufferGetBytesPerRow(b)); };
+    for (int r = 0; r < H; r++)
+        for (int k = 0; k < W / 2; k++) {
+            P(nv, 0, r)[2 * k] = Y(2 * k); P(nv, 0, r)[2 * k + 1] = Y(2 * k + 1);
+            P(c2, 0, r)[2 * k] = Cb(k); P(c2, 0, r)[2 * k + 1] = Cr(k);
+            if (r < H / 2) { P(nv, 1, r)[2 * k] = Cb(k); P(nv, 1, r)[2 * k + 1] = Cr(k); }
+            uint8_t *q = P(yv, 0, r) + 4 * k; q[0] = Cb(k); q[1] = Y(2 * k); q[2] = Cr(k); q[3] = Y(2 * k + 1);
+        }
+    for (CVPixelBufferRef b : all) CVPixelBufferUnlockBaseAddress(b, 0);
+    CVMetalTextureCacheRef cache = NULL;
+    CVMetalTextureCacheCreate(NULL, NULL, dev, NULL, &cache);
+    std::vector<CVMetalTextureRef> keep;
+    auto tx = [&](CVPixelBufferRef b, MTLPixelFormat f, int w, int h, int pl) -> id<MTLTexture> {
+        CVMetalTextureRef t = NULL;
+        CVMetalTextureCacheCreateTextureFromImage(NULL, cache, b, NULL, f, w, h, pl, &t);
+        if (!t) return nil;
+        keep.push_back(t);
+        return CVMetalTextureGetTexture(t);
+    };
+    id<MTLTexture> nY = tx(nv, MTLPixelFormatR8Unorm, W, H, 0), nC = tx(nv, MTLPixelFormatRG8Unorm, W / 2, H / 2, 1), cC = tx(c2, MTLPixelFormatRG8Unorm, W / 2, H, 0),
+                   pk = tx(yv, MTLPixelFormatRGBA8Unorm, W / 2, H, 0);
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:W height:H mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget; d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> out = [dev newTextureWithDescriptor:d];
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    // y cb cr in levels (full range, bt.709, toRgb undone). still: the hard still-area rule, so a made frame equal to its
+    // real frames takes the real frame's pixels, here from the 4:2:2 copy
+    auto draw = [&](id<MTLLibrary> L, NSString *fn, std::vector<id<MTLTexture>> t, bool still, std::vector<float> &v) {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [L newFunctionWithName:@"vs"]; pd.fragmentFunction = [L newFunctionWithName:fn];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+        id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:pd error:nil];
+        for (id<MTLTexture> x : t) if (!x) return false;
+        if (!p) return false;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = out; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+        [en setRenderPipelineState:p];
+        [en setViewport:(MTLViewport){0, 0, (double)W, (double)H, 0, 1}];
+        float lv[4] = {1, still ? 1.0f : 0.0f, 1.5f / 255, 0};
+        [en setFragmentBytes:lv length:16 atIndex:0];
+        for (size_t i = 0; i < t.size(); i++) [en setFragmentTexture:t[i] atIndex:i];
+        [en drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [en endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        v.resize(W * H * 4);
+        [out getBytes:v.data() bytesPerRow:W * 16 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        for (int i = 0; i < W * H; i++) {
+            float R = v[4 * i], G = v[4 * i + 1], B = v[4 * i + 2], y = 0.2126f * R + 0.7152f * G + 0.0722f * B;
+            v[4 * i] = y * 255; v[4 * i + 1] = (B - y) / 1.8556f * 255 + 128; v[4 * i + 2] = (R - y) / 1.5748f * 255 + 128;
+        }
+        return true;
+    };
+    // the largest error of cb and cr against the picture's own, luma 26 .. 38 of row 4
+    auto err = [&](const std::vector<float> &v) { float m = 0; for (int x = 26; x <= 38; x++) { const float *p = &v[4 * (4 * W + x)]; m = fmaxf(m, fmaxf(fabsf(p[1] - Tb(x)), fabsf(p[2] - Tr(x)))); } return m; };
+    auto same = [&](const std::vector<float> &a, const std::vector<float> &b) { for (size_t i = 0; i < a.size(); i++) if (a[i] != b[i]) return false; return true; };
+    std::vector<float> n420, n422, pkd, fix, pos, cfl, z[3], o[3];
+    bool ran = draw(cs, @"fsNv", {nY, nC}, false, n420) && draw(cs, @"fsNv", {nY, cC}, false, n422) && draw(cs, @"fsYuv", {pk}, false, pkd)
+               && draw(ccs, @"fsNvFix", {nY, nC, nY, cC, nY}, true, fix) && draw(s1, @"fsNv", {nY, cC}, false, pos) && draw(c0, @"fsNv", {nY, cC}, false, cfl)
+               && draw(cz, @"fsNv", {nY, cC}, false, z[0]) && draw(c0, @"fsNv", {nY, cC}, false, o[0]) && draw(cz, @"fsYuv", {pk}, false, z[1]) && draw(c0, @"fsYuv", {pk}, false, o[1])
+               && draw(ccz, @"fsNvFix", {nY, nC, nY, cC, nY}, true, z[2]) && draw(cc0, @"fsNvFix", {nY, nC, nY, cC, nY}, true, o[2]);
+    if (!ran) { check("colour switches together: the passes run", false); }
+    else {
+        float e1 = err(n420), e2 = err(n422), e3 = err(pkd), e4 = err(fix), ep = err(pos), ec = err(cfl), worst = fmaxf(fmaxf(e1, e2), fmaxf(e3, e4));
+        printf("note colour switches together: colour edge against the luma edge, levels off at most: from brightness + position %.1f (4:2:0) %.1f (4:2:2 copy) %.1f (2vuy) %.1f (made frame's fix pass, real pixels from the copy); position alone %.1f, from brightness alone %.1f\n",
+               e1, e2, e3, e4, ep, ec);
+        check("colour switches together: with colour position -1 +1, colour from brightness puts a colour step on its luma step (4:2:0, the 4:2:2 copy, 2vuy, the fix pass with the copy), closer than either alone", worst < 6 && ep > 2 * worst && ec > 2 * worst);
+        check("colour switches together: colour from brightness with colour position 0 0 draws what it draws alone (fsNv, fsYuv, the fix pass with the copy)", same(z[0], o[0]) && same(z[1], o[1]) && same(z[2], o[2]));
+    }
+    for (auto t : keep) CFRelease(t);
+    for (CVPixelBufferRef b : all) CFRelease(b);
+    if (cache) CFRelease(cache);
+    return bad;
+}
+
+// --self-test: colour from brightness and real frames' colour on made-up planes (their own device and texture cache,
+// nothing of the renderer's touched), and toNV's 4:2:2 copy. 64x8, luma: a step at x 32 (to 180), texture left of it.
+// cb: flat over the texture, a step with the luma one (115 to 145). cr: a ramp down the rows (120 + 2 per row), so every
+// row differs and 4:2:0 (pairs averaged) and 4:2:2 (each row) differ. nothing clips in rgb, so the readback is exact
+int chromaSelfTest(NSString *shaderSource) {
+    int bad = 0;
+    auto check = [&](const char *what, bool ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; };
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev || !shaderSource.length) { printf("note colour from brightness: no metal device or no shaders, its test skipped\n"); return 0; }
+    NSError *e = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:[@"#define MEYRA_CFL 1\n" stringByAppendingString:shaderSource] options:nil error:&e], plain = [dev newLibraryWithSource:shaderSource options:nil error:&e],
+                   c422 = [dev newLibraryWithSource:[@"#define MEYRA_C422 1\n" stringByAppendingString:shaderSource] options:nil error:&e],
+                   both = [dev newLibraryWithSource:[@"#define MEYRA_CFL 1\n#define MEYRA_C422 1\n" stringByAppendingString:shaderSource] options:nil error:&e];
+    check("colour from brightness, real frames' colour: the shaders build with MEYRA_CFL, MEYRA_C422 and both", lib && plain && c422 && both);
+    if (!lib || !plain || !c422 || !both) return bad;
+    const int W = 64, H = 8;
+    NSDictionary *io = @{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES};
+    auto mk = [&](int w, int h, OSType f) { CVPixelBufferRef b = NULL; CVPixelBufferCreate(NULL, w, h, f, (__bridge CFDictionaryRef)io, &b); return b; };
+    // nv: 4:2:0 of it, c2: its 4:2:2 chroma (as toNV keeps it), yv: the 2vuy frame. for the collapse rule: gm a made frame
+    // whose rows 3..7 are pure green (4:2:0, so pair 2-3 holds the mean), g2 the same rows as 4:2:2, gr real luma 30 up
+    CVPixelBufferRef nv = mk(W, H, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange), c2 = mk(W / 2, H, kCVPixelFormatType_TwoComponent8), yv = mk(W, H, kCVPixelFormatType_422YpCbCr8),
+                     gm = mk(W, H, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange), g2 = mk(W / 2, H, kCVPixelFormatType_TwoComponent8), gr = mk(W, H, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    if (!nv || !c2 || !yv || !gm || !g2 || !gr) { check("colour from brightness: test buffers", false); return bad; }
+    auto Y = [](int x, int r) { return x < 32 ? 40 + ((x * 7 + r * 3) % 5) * 12 : 180; };
+    auto Cb = [](int k) { return k < 16 ? 115 : 145; };
+    auto Cr = [](int r) { return 120 + 2 * r; };
+    auto Gb = [](int r) { return r < 3 ? 128 : 42; };
+    auto Gr = [](int r) { return r < 3 ? 128 : 26; };
+    CVPixelBufferRef all[] = {nv, c2, yv, gm, g2, gr};
+    for (CVPixelBufferRef b : all) CVPixelBufferLockBaseAddress(b, 0);
+    auto P = [](CVPixelBufferRef b, int p, int r) { return (uint8_t *)(CVPixelBufferIsPlanar(b) ? CVPixelBufferGetBaseAddressOfPlane(b, p) : CVPixelBufferGetBaseAddress(b)) + r * (CVPixelBufferIsPlanar(b) ? CVPixelBufferGetBytesPerRowOfPlane(b, p) : CVPixelBufferGetBytesPerRow(b)); };
+    for (int r = 0; r < H; r++)
+        for (int k = 0; k < W / 2; k++) {
+            for (int i = 0; i < 2; i++) { P(nv, 0, r)[2 * k + i] = P(gm, 0, r)[2 * k + i] = Y(2 * k + i, r); P(gr, 0, r)[2 * k + i] = Y(2 * k + i, r) + 30; }
+            P(c2, 0, r)[2 * k] = Cb(k); P(c2, 0, r)[2 * k + 1] = Cr(r);
+            P(g2, 0, r)[2 * k] = Gb(r); P(g2, 0, r)[2 * k + 1] = Gr(r);
+            if (r < H / 2) {
+                P(nv, 1, r)[2 * k] = Cb(k); P(nv, 1, r)[2 * k + 1] = (Cr(2 * r) + Cr(2 * r + 1) + 1) >> 1;
+                P(gm, 1, r)[2 * k] = (Gb(2 * r) + Gb(2 * r + 1) + 1) >> 1; P(gm, 1, r)[2 * k + 1] = (Gr(2 * r) + Gr(2 * r + 1) + 1) >> 1;
+                P(gr, 1, r)[2 * k] = P(gr, 1, r)[2 * k + 1] = 128;
+            }
+            uint8_t *q = P(yv, 0, r) + 4 * k; q[0] = Cb(k); q[1] = Y(2 * k, r); q[2] = Cr(r); q[3] = Y(2 * k + 1, r);
+        }
+    for (CVPixelBufferRef b : all) CVPixelBufferUnlockBaseAddress(b, 0);
+    CVMetalTextureCacheRef cache = NULL;
+    CVMetalTextureCacheCreate(NULL, NULL, dev, NULL, &cache);
+    std::vector<CVMetalTextureRef> keep;
+    auto tx = [&](CVPixelBufferRef b, MTLPixelFormat f, int w, int h, int p) -> id<MTLTexture> {
+        CVMetalTextureRef t = NULL;
+        CVMetalTextureCacheCreateTextureFromImage(NULL, cache, b, NULL, f, w, h, p, &t);
+        if (!t) return nil;
+        keep.push_back(t);
+        return CVMetalTextureGetTexture(t);
+    };
+    id<MTLTexture> nY = tx(nv, MTLPixelFormatR8Unorm, W, H, 0), nC = tx(nv, MTLPixelFormatRG8Unorm, W / 2, H / 2, 1), cC = tx(c2, MTLPixelFormatRG8Unorm, W / 2, H, 0),
+                   pk = tx(yv, MTLPixelFormatRGBA8Unorm, W / 2, H, 0), mY = tx(gm, MTLPixelFormatR8Unorm, W, H, 0), mC = tx(gm, MTLPixelFormatRG8Unorm, W / 2, H / 2, 1),
+                   gC = tx(g2, MTLPixelFormatRG8Unorm, W / 2, H, 0), rY = tx(gr, MTLPixelFormatR8Unorm, W, H, 0);
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:W height:H mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget; d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> out = [dev newTextureWithDescriptor:d];
+    d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:W height:H mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead; d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> lk = [dev newTextureWithDescriptor:d]; // a hud lock state of nothing locked
+    std::vector<uint16_t> zero(W * H * 2, 0);
+    [lk replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:zero.data() bytesPerRow:W * 4];
+    float ha[36] = {0.5f, 0, 1, 1}; // one hud area over the right half, 3 px soft edge
+    ha[32] = 1; ha[33] = 3;
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    // y cb cr in levels as the pass hands them to toRgb (full range, bt.709), read back by toRgb's inverse
+    auto draw = [&](id<MTLLibrary> L, NSString *fn, std::vector<id<MTLTexture>> t, bool hud, std::vector<float> &v) {
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = [L newFunctionWithName:@"vs"]; pd.fragmentFunction = [L newFunctionWithName:fn];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+        id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:pd error:nil];
+        for (id<MTLTexture> x : t) if (!x) return false;
+        if (!p) return false;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = out; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+        [en setRenderPipelineState:p];
+        [en setViewport:(MTLViewport){0, 0, (double)W, (double)H, 0, 1}];
+        float lv[4] = {1, 0, 0, 0};
+        [en setFragmentBytes:lv length:16 atIndex:0];
+        if (hud) [en setFragmentBytes:ha length:sizeof ha atIndex:1];
+        for (size_t i = 0; i < t.size(); i++) [en setFragmentTexture:t[i] atIndex:i];
+        [en drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [en endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        v.resize(W * H * 4);
+        [out getBytes:v.data() bytesPerRow:W * 16 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        for (int i = 0; i < W * H; i++) {
+            float R = v[4 * i], G = v[4 * i + 1], B = v[4 * i + 2], y = 0.2126f * R + 0.7152f * G + 0.0722f * B;
+            v[4 * i] = y * 255; v[4 * i + 1] = (B - y) / 1.8556f * 255 + 128; v[4 * i + 2] = (R - y) / 1.5748f * 255 + 128;
+        }
+        return true;
+    };
+    auto diff = [&](const std::vector<float> &a, const std::vector<float> &b) { float m = 0; for (size_t i = 0; i < a.size(); i++) if (i % 4 != 3) m = fmaxf(m, fabsf(a[i] - b[i])); return m; };
+    std::vector<float> a420, a422, apk;
+    bool ran = draw(lib, @"fsNv", {nY, nC}, false, a420) && draw(lib, @"fsNv", {nY, cC}, false, a422) && draw(lib, @"fsYuv", {pk}, false, apk);
+    check("colour from brightness: its passes run on 4:2:0, the 4:2:2 copy and 2vuy", ran);
+    if (ran) {
+        float lum = 0, flat = 0, edge[3] = {}, same = 0, vert[3] = {};
+        for (int r = 0; r < H; r++)
+            for (int x = 0; x < W; x++) {
+                int i = r * W + x, k = 0;
+                for (auto *v : {&a420, &a422, &apk}) {
+                    lum = fmaxf(lum, fabsf((*v)[4 * i] - Y(x, r)));
+                    if (x >= 4 && x < 24 && r > 0 && r < H - 1) flat = fmaxf(flat, fabsf((*v)[4 * i + 1] - 115));
+                    if (x >= 40 && x < 60 && r > 0 && r < H - 1) vert[k] = fmaxf(vert[k], fabsf((*v)[4 * i + 2] - Cr(r)));
+                    k++;
+                }
+                same = fmaxf(same, fmaxf(fabsf(a422[4 * i + 1] - apk[4 * i + 1]), fabsf(a422[4 * i + 2] - apk[4 * i + 2])));
+            }
+        // the luma step sits between x 31 and 32: bilinear puts half the colour step on x 31 (15 levels off), the fit puts it on the luma one
+        for (int k = 0; k < 3; k++) { const std::vector<float> &v = k == 0 ? a420 : k == 1 ? a422 : apk; edge[k] = fabsf(v[4 * (3 * W + 31) + 1] - 115) + fabsf(v[4 * (3 * W + 32) + 1] - 145); }
+        printf("note colour from brightness: off the colour step at the luma step by %.1f (4:2:0), %.1f (4:2:2 copy), %.1f (2vuy) levels, bilinear 15; the row ramp by %.2f / %.2f / %.2f; luma %.2f, flat colour %.2f\n",
+               edge[0], edge[1], edge[2], vert[0], vert[1], vert[2], lum, flat);
+        check("colour from brightness: luma through untouched (within 0.6 of a level after rgb), flat colour over textured luma stays flat (1.5)", lum < 0.6f && flat < 1.5f);
+        check("colour from brightness: a colour step on a luma step lands on it (under 6 levels off, bilinear 15), the 4:2:2 copy and 2vuy alike", edge[0] < 6 && edge[1] < 6 && edge[2] < 6 && same < 0.5f);
+        check("colour from brightness: rows sited as each path has them: a ramp down the rows comes back row for row from 4:2:2 (own rows) and 4:2:0 (pairs at their middle), 0.6 of a level", vert[0] < 0.6f && vert[1] < 0.6f && vert[2] < 0.6f);
+        // the four fix passes, made frame = real frame, nothing locked, one hud area: each the plain picture
+        std::vector<float> f[4];
+        bool fr = draw(lib, @"fsNvFix", {nY, nC, nY, nC, nY}, false, f[0]) && draw(lib, @"fsNvFixLock", {nY, nC, nY, nC, nY, lk}, false, f[1])
+                  && draw(lib, @"fsNvFixHud", {nY, nC, nY, nC, nY}, true, f[2]) && draw(lib, @"fsNvFixLockHud", {nY, nC, nY, nC, nY, lk}, true, f[3]);
+        check("colour from brightness: the four fix passes of made frames run and give the real picture when the made frame is it (0.5 of a level)",
+              fr && diff(f[0], a420) < 0.5f && diff(f[1], a420) < 0.5f && diff(f[2], a420) < 0.5f && diff(f[3], a420) < 0.5f);
+    }
+    // chromaReal and the collapse rule (MEYRA_C422's fix pass): a green edge between the two rows of a pair in the 4:2:2
+    // copy is no collapse, the made frame stays as made. taken, the real luma (30 up) would show: the plain build, which
+    // reads rc per row, takes it (the case is a real one)
+    {
+        std::vector<float> m, fx, fp;
+        bool r = draw(plain, @"fsNv", {mY, mC}, false, m) && draw(c422, @"fsNvFix", {mY, mC, rY, gC, rY}, false, fx) && draw(plain, @"fsNvFix", {mY, mC, rY, gC, rY}, false, fp);
+        check("real frames keep the source's colour: a colour edge inside a row pair of the 4:2:2 copy takes no real pixel into a made frame (the build that reads it per row takes one)",
+              r && diff(m, fx) < 0.5f && diff(m, fp) > 5);
+        std::vector<float> c3;
+        r = ran && draw(both, @"fsNvFix", {nY, nC, nY, cC, nY}, false, c3);
+        check("real frames' colour with colour from brightness: the fix pass of both builds gives the real picture when the made frame is it (0.5 of a level)", r && diff(c3, a420) < 0.5f);
+    }
+    for (auto x : keep) CFRelease(x);
+    keep.clear();
+    // toNV: on, every row's chroma beside the 4:2:0 copy, and that is what a real frame is drawn with; off, neither,
+    // and the copy's planes the same either way
+    bool was = gSet.chromaReal;
+    auto planes = [](CVPixelBufferRef b) {
+        std::vector<uint8_t> v;
+        CVPixelBufferLockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
+        for (int p = 0; p < 2; p++) {
+            const uint8_t *s = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(b, p);
+            for (size_t r = 0; r < CVPixelBufferGetHeightOfPlane(b, p); r++) v.insert(v.end(), s + r * CVPixelBufferGetBytesPerRowOfPlane(b, p), s + r * CVPixelBufferGetBytesPerRowOfPlane(b, p) + CVPixelBufferGetWidthOfPlane(b, p) * (p + 1));
+        }
+        CVPixelBufferUnlockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
+        return v;
+    };
+    gSet.chromaReal = true;
+    CVPixelBufferRef on = toNV(yv);
+    CVMetalTextureRef ton = on ? chromaTex(cache, on, c422Of(on)) : NULL;
+    gSet.chromaReal = false;
+    CVPixelBufferRef off = toNV(yv);
+    CVMetalTextureRef toff = off ? chromaTex(cache, off, c422Of(off)) : NULL;
+    gSet.chromaReal = was;
+    bool kept = false, none = off && !held(off, kFullKey);
+    if (CVPixelBufferRef f = on ? held(on, kFullKey) : NULL) {
+        kept = CVPixelBufferGetWidth(f) == W / 2 && CVPixelBufferGetHeight(f) == H;
+        CVPixelBufferLockBaseAddress(f, kCVPixelBufferLock_ReadOnly);
+        const uint8_t *fb = (const uint8_t *)CVPixelBufferGetBaseAddress(f);
+        for (int r = 0; r < H && kept; r++)
+            for (int k = 0; k < W / 2 && kept; k++) kept = fb[r * CVPixelBufferGetBytesPerRow(f) + 2 * k] == Cb(k) && fb[r * CVPixelBufferGetBytesPerRow(f) + 2 * k + 1] == Cr(r);
+        CVPixelBufferUnlockBaseAddress(f, kCVPixelBufferLock_ReadOnly);
+    }
+    check("real frames keep the source's colour: toNV keeps every row's chroma when on (each row its own), nothing when off, the 4:2:0 copy the same either way", kept && none && on && off && planes(on) == planes(off));
+    bool bound = false;
+    if (ton && toff) {
+        id<MTLTexture> a = CVMetalTextureGetTexture(ton), b = CVMetalTextureGetTexture(toff);
+        std::vector<uint8_t> v(W * H);
+        if (a.width == (NSUInteger)W / 2 && a.height == (NSUInteger)H && b.width == (NSUInteger)W / 2 && b.height == (NSUInteger)H / 2) {
+            [a getBytes:v.data() bytesPerRow:W fromRegion:MTLRegionMake2D(0, 0, W / 2, H) mipmapLevel:0];
+            bound = true;
+            for (int r = 0; r < H; r++) bound &= v[r * W + 1] == Cr(r) && v[r * W + 2 * 20] == Cb(20);
+        }
+    }
+    check("real frames keep the source's colour: the chroma a real frame is drawn with is the 4:2:2 copy (32x8, every row) when on, the 4:2:0 plane (32x4) when off", bound);
+    if (ton) CFRelease(ton);
+    if (toff) CFRelease(toff);
+    if (on) CFRelease(on);
+    if (off) CFRelease(off);
+    CFRelease(cache);
+    for (CVPixelBufferRef b : all) CFRelease(b);
+    return bad;
 }
 
 }

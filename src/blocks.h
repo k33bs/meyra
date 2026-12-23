@@ -6,7 +6,7 @@
 
 // the third frame generator (genModel 3): block matching on the gpu, no weights, no files. vectors are searched
 // coarse to fine on the frame in between (each one says where a piece of it was in prev and will be in cur), so every
-// output pixel has one and nothing is left to fill. gSet.genShift and gSet.genDoubt are read on every frame
+// output pixel has one and nothing is left to fill. gSet.genShift, genShiftFade and genDoubt are read on every frame
 namespace blocks {
 
 // generator thread only. start: textures and pipelines for this picture size, one run on blank frames
@@ -47,6 +47,7 @@ bool frame(float t, CVPixelBufferRef dst, int how = 0);
 bool frames(const float *t, CVPixelBufferRef const *dst, int n, int how = 0);
 double lastGpuMs();   // gpu time of the last frame, for tests
 float lastUnfit();    // kWhole: the share of the picture the last solve found unfit, negative while given up (tests)
+int shiftFadeState(); // genShiftFade's kernel: 0 not asked, 1 being made (in the background on first use; until then shift first keeps its plain cost), 2 there, 3 failed
 float erasedShare();  // kErase: the share of the picture the last solve took out, -1 when it took nothing out (off). any thread
 int selfTest();       // --self-test: kErase on made-up frames (a gpu round, skipped without metal). prints, returns failures
 

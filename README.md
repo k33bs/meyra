@@ -48,8 +48,8 @@ this page is the short and simple one. every detail and every number is in the [
 >   please don't expect that from it.
 >
 > ¹ *from a frame's arrival to handing it to the screen, on an m4 max with apple's generator at 720 lines, the early
-> schedule and the deadline by the usual. the standard preset takes about 31. the capture card and the screen add
-> their own.*
+> schedule and the deadline by the usual. the settings of a new install take about 31. the capture card and the screen
+> add their own.*
 
 | off | on |
 |---|---|
@@ -106,8 +106,9 @@ the game is now in a window. the keys below work while the picture is the active
 after every key, one line on the picture says what is set now.
 
 > [!TIP]
-> if the picture looks wrong after trying things, press <kbd>1</kbd>. that brings the standard picture and motion
-> settings back.
+> if the picture looks wrong after trying things, press <kbd>2</kbd>: the picture as the console sends it (levels and
+> colour stay as you set them). from there pick any other preset. <kbd>3</kbd>, <kbd>G</kbd>, then <kbd>]</kbd> three times
+> sets what presets cover to what a new install starts with (with the built-in 3, not one of your own saved on it).
 
 more: [the first five minutes](MANUAL.md#the-first-five-minutes) in the manual.
 
@@ -117,7 +118,7 @@ a preset sets many picture and motion settings at once. there are ten, on the nu
 
 | key | name | when to pick it |
 |---|---|---|
-| <kbd>1</kbd> | standard | the normal choice. start here |
+| <kbd>1</kbd> | standard | you play gta vi: a net for it, finer upscaling, the middle look, steadier huds |
 | <kbd>2</kbd> | untouched | you want the picture exactly as the console sends it |
 | <kbd>3</kbd> | fastest | fast games where the least delay matters. no generated frames |
 | <kbd>4</kbd> | smooth | the game's map, score or text shimmers when the picture moves |
@@ -129,7 +130,7 @@ a preset sets many picture and motion settings at once. there are ten, on the nu
 | <kbd>0</kbd> | GTA6 everything | you play gta vi and want to try most experiments at once |
 
 > [!WARNING]
-> presets 8, 9 and 0 use a net that was trained on gta vi and on nothing else. on other games it may well do worse.
+> presets 1, 8, 9 and 0 use a net that was trained on gta vi and on nothing else. on other games it may well do worse.
 
 <kbd>shift</kbd> + a number key of the number row (<kbd>⇧</kbd><kbd>1</kbd> … <kbd>⇧</kbd><kbd>0</kbd>) saves your settings, as they are now, on that key. the built-in presets turn the
 output rate off and put the newer motion switches back to their defaults; the side bars stay as you set them. more:
@@ -191,6 +192,11 @@ more in the manual: [capture devices and vendor drivers](MANUAL.md#capture-devic
 |---|---|---|
 | levels | <kbd>R</kbd> | fixes blacks that look grey or shadows that are too dark |
 | colour | <kbd>C</kbd> | the video standard, the computer standard, or the strongest colours |
+| colour > real frames keep the source's colour detail | | experimental. with frame generation on, real frames keep the colour rows the interpolator's copy halves |
+| colour > colour from brightness | | experimental. sharper coloured edges and text: the colour follows the brightness where the two agree |
+| colour > colour read once (sharper) | | experimental. sharper colour edges while frame generation and the noise filter are off |
+| colour > colour position | | experimental. fixes colour fringes on a capture chain that puts the colour a pixel off its brightness; measured on one xbox and recorder, kept per source |
+| colour > colour position: measure this source | | experimental. tries to find out where this source has it, in ten seconds or more of play, or says it is not sure. a result is offered in the menu, to flip against standard. changes nothing by itself |
 | noise filter | <kbd>D</kbd> | removes flicker in grainy games. adds delay |
 | stabilise | | experimental. meant to make edges steadier. small effect |
 | enhance real frames only | <kbd>O</kbd> | experimental. the net runs on real frames only |
@@ -235,6 +241,7 @@ more in the manual: [picture basics](MANUAL.md#picture-basics), [upscaling](MANU
 | frame generator: download | <kbd>return</kbd> | gets the second generator's files, when it is chosen |
 | frame generator: metalfx with motion vectors | <kbd>I</kbd> | experimental. macos 26: apple's metalfx interpolator on the gpu, led by motion the media engine measures. as close to the real frames as apple's or closer, except on fades (32.6 against 31.2 db on nine test clips, about equal on real footage, 4 to 8 db worse on a fade), about 8 ms a frame against apple's 11, a cut or a very fast turn usually shows the real frame. tears on whips; at the left and right edge of fast pans the motion is taken from further in, a soft smear and some torn pieces stay. up to 2560×1440 |
 | find the whole picture's shift first | | experimental. block matching only: for when the whole picture moves fast |
+| find the shift through fades and flashes | | experimental. with find the whole picture's shift first: on made-up fast fades and brightness jumps the whole made frame no longer slides; a cross-fade of more than about half a pair still does, and with show a real frame across a cut on it changes nothing on fades. not looked at on a screen |
 | take one side where the frames disagree | | experimental. block matching only: fewer double images |
 | find small fast things | | experimental. block matching only: a fast character or ball is followed instead of smeared |
 | go soft where the match is bad | | experimental. block matching with an output rate: soft instead of torn edges |
@@ -322,7 +329,7 @@ more in the manual: [window, overlay and comparing](MANUAL.md#window-overlay-and
 | setting | key | what it does |
 |---|---|---|
 | keyboard shortcuts | | shows the list of keys |
-| copy debug report | | puts a text about your mac, screens, capture card and settings on the clipboard, to paste into a bug report. no names or serial numbers |
+| copy debug report | | puts a text about your mac, screens, capture card and settings on the clipboard, to paste into a bug report. serial numbers and the owner names it recognises are left out; read it before you paste it |
 | common problems and fixes | | opens the [help](#help) below in the browser |
 | discord | | opens meyra's discord: questions, problems, ideas |
 
@@ -334,8 +341,8 @@ more in the manual: [keys](MANUAL.md#keys), [debug report](MANUAL.md#debug-repor
 
 the usual gotchas and what to do about them. menu paths are written menu > item, keys work while the picture is
 the active window. press <kbd>H</kbd> first: most answers start with a line in the status overlay. if things got
-in a state, <kbd>1</kbd> brings the standard picture and motion back. also in the app: help > common problems and
-fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
+in a state, <kbd>2</kbd> shows the picture as the console sends it (levels and colour stay as you set them), and any other
+preset key sets the switches afresh. also in the app: help > common problems and fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
 
 ### it won't start, or the window stays black
 
@@ -421,9 +428,9 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
   <kbd>H</kbd> again for "gpu ms per stage", which names the step that costs.
 - **turn off in this order until it fits**:
   1. enhance: picture > enhance > off (<kbd>N</kbd>), or a lighter net. 4x8 is light, 6x16 middle (presets
-     <kbd>8</kbd>, <kbd>9</kbd> and <kbd>0</kbd> use it), 8x24 and 12x32 are heavy, "realesr-general-x4v3" is for
+     <kbd>1</kbd>, <kbd>8</kbd>, <kbd>9</kbd> and <kbd>0</kbd> use it), 8x24 and 12x32 are heavy, "realesr-general-x4v3" is for
      still pictures only. picture > enhance > half precision makes some nets a little faster.
-  2. supersample (<kbd>U</kbd>), more gpu work. preset <kbd>0</kbd> turns it on.
+  2. supersample (<kbd>U</kbd>), more gpu work. presets <kbd>1</kbd> and <kbd>0</kbd> turn it on.
   3. output rate > enhance the made frames too, if on. heavy.
   4. the second generator or metalfx: back to apple's interpolator (<kbd>I</kbd>), which works on the neural engine, not
      the gpu.
@@ -438,7 +445,8 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
 - **meyra > keep the gpu awake** makes the net and the second generator about one and a half times quicker on an idle
   gpu, and keeps it awake for block matching, metalfx and bring back detail too (not measured there). uses power. leave it off when another app
   has the gpu busy.
-- the numbers in these docs come from an m4 max. a smaller mac wants lighter settings: start at <kbd>1</kbd>.
+- the numbers in these docs come from an m4 max. a smaller mac wants lighter settings: start at <kbd>3</kbd>, not at
+  <kbd>1</kbd>, which runs a net and supersample.
 
 ### frame generation does nothing
 
@@ -560,8 +568,8 @@ fixes. stuck: ask on [discord](https://discord.gg/UpgbaZEUj4).
 
 ### send a useful report
 
-help > copy debug report puts your mac, screens, card, formats and settings on the clipboard, without names or serial
-numbers. read it, then paste it into [discord](https://discord.gg/UpgbaZEUj4) or a
+help > copy debug report puts your mac, screens, card, formats and settings on the clipboard, without serial numbers and
+without the owner names it recognises. read it, then paste it into [discord](https://discord.gg/UpgbaZEUj4) or a
 [github issue](https://github.com/k33bs/meyra/issues), with what you see and what you tried. more:
 [debug report](MANUAL.md#debug-report) and [known limits](MANUAL.md#known-limits) in the manual.
 

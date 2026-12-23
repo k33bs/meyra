@@ -12,6 +12,7 @@
 #include "common.h"
 #include "renderer.h"
 #include "rtcap.h"
+#include "sitemeasure.h"
 #include <atomic>
 #include <memory>
 
@@ -228,6 +229,7 @@ public:
             if (!*alive || mode != mode_) return; // stopped, or the format changed again meanwhile
             BMDPixelFormat pix = pix_;
             in_->StopStreams();
+            sitemeasure::signalChanged(); // again: frames in the old mode could still come until here
             in_->DisableVideoInput();
             HRESULT e = in_->EnableVideoInput(mode, pix, detect_ ? bmdVideoInputEnableFormatDetection : 0);
             HRESULT s = e == S_OK ? in_->StartStreams() : E_FAIL;
@@ -262,25 +264,33 @@ public:
             return S_OK;
         }
         IDeckLinkMacVideoBuffer *mb = nullptr;
-        if (fr->QueryInterface(IID_IDeckLinkMacVideoBuffer, (void **)&mb) != S_OK) return S_OK;
+        if (fr->QueryInterface(IID_IDeckLinkMacVideoBuffer, (void **)&mb) != S_OK) { unread(now); return S_OK; }
         void *p = nullptr;
         if (mb->CreateCVPixelBufferRef(&p) == S_OK && p) {
             CVPixelBufferRef pb = (CVPixelBufferRef)p;
-            if (CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_422YpCbCr8) { CVPixelBufferRef y = toYuv(pb); CFRelease(pb); pb = y; }
+            if (CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_422YpCbCr8) { CVPixelBufferRef y = toYuv(pb); CFRelease(pb); pb = y; if (pb) renderer::markNotOwn(pb, 1); } // colour position: idle for it
             if (pb) {
                 setState(SourceState::Running, signal_.empty() ? std::string("1920x1080 @ 59.94") : signal_);
                 // when the card's hardware took the frame in, on its own clock, for the capture clock (ptsTime)
                 BMDTimeValue ht = 0, hd = 0;
                 double pts = fr->GetHardwareReferenceTimestamp(1000000, &ht, &hd) == S_OK ? ht / 1e6 : -1;
                 renderer::submit(pb, now, now, late, pts);
-            }
-        }
+            } else unread(now);
+        } else unread(now);
         mb->Release();
         return S_OK;
     }
 
 private:
     int chans_ = 2;
+    int unread_ = 0; double unreadAt_ = -1; // capture thread only
+    // a frame that could not be read is not shown: counted, and said at most once a second
+    void unread(double now) {
+        unread_++;
+        if (unreadAt_ >= 0 && now - unreadAt_ < 1) return;
+        unreadAt_ = now;
+        logLine("decklink: a frame could not be read and is not shown (%d since the start)", unread_);
+    }
     std::atomic<BMDPixelFormat> pix_{bmdFormat8BitYUV};
     CVPixelBufferPoolRef pool_ = NULL; // capture thread only
     int poolW_ = 0, poolH_ = 0;

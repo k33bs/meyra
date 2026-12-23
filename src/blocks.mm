@@ -20,6 +20,7 @@
 #include <cstring>
 #include <os/lock.h>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace blocks {
@@ -36,6 +37,9 @@ constexpr sampler tween(address::clamp_to_edge, coord::pixel, filter::linear); /
 constant int kCell = 8;      // a cell, in pixels of its level
 constant int kWin = 12;      // a cell is judged over this: itself and 2 px of the cells around
 constant float kOut = 0.01f; // search: a tap that reads outside the picture costs this (an edge that slid in or out)
+#ifndef PLAIN
+#define PLAIN 0 // 1: nothing known is skipped (pick, sharp). the self-test only, which wants the same bytes from both
+#endif
 // slots, every kernel: what it writes first, then what it reads (prev before cur, frames before fields), its
 // constants in buffer 7
 
@@ -261,9 +265,14 @@ kernel void pick(texture2d<float, access::write> vec [[texture(0)]], texture2d<f
     float2 holder = n.blend;
     float held = patchCost(prev, cur, q, holder);
     if (isfinite(held)) {
-        float2 challenger[4] = {n.own, n.side, n.updown, 0};
+        // inside one motion most of the five are the same vector: a repeat takes the cost found before, and the choice
+        // goes on as ever (not left out: with kStill zero can win where the same vector as a cell did not)
+        float2 v[5] = {n.blend, n.own, n.side, n.updown, 0};
+        float found[5] = {held};
         for (int i = 0; i < 4; i++) {
-            float c = patchCost(prev, cur, q, challenger[i]);
+            int j = 0;
+            while (j <= i && (PLAIN || any(v[j] != v[i + 1]))) j++;
+            float c = found[i + 1] = j <= i ? found[j] : patchCost(prev, cur, q, v[i + 1]);
             // still (kStill): a narrow still thing over a fast pan fits the pan too, both sides of it land on ground.
             // where zero fits about as well and the place has texture, zero takes it
             if (i == 3 && p.zTie > 0 && c < p.zTie && c <= held + p.zGap) {
@@ -273,7 +282,7 @@ kernel void pick(texture2d<float, access::write> vec [[texture(0)]], texture2d<f
                 for (int k = 0; k < 16; k++) d += fabs(prev.read(uint2(clamp(int2(q) + int2(k % 4 - 2, k / 4 - 2), int2(0), hi))).r - m) / 16;
                 if (d > p.zTex) { holder = 0; held = c; continue; }
             }
-            if (c < held * (i < 3 ? p.cellShare : p.zeroShare)) { holder = challenger[i]; held = c; }
+            if (c < held * (i < 3 ? p.cellShare : p.zeroShare)) { holder = v[i + 1]; held = c; }
         }
     }
     vec.write(float4(holder, 0, 0), gid);
@@ -376,9 +385,12 @@ kernel void sideSmooth(texture2d<float, access::write> dst [[texture(0)]], textu
 // near (kNear, with kFallback): the fallback takes the nearer real frame as it is instead of the time blend, the two
 // meeting in a short cross-fade around t 0.5
 struct MP { float sw, sh, sig, floor, t; int doubt, relook, still, fall; float lo, hi; int sides, near, crisp, detail, mean; };
-// catmull-rom, 4x4 reads, edges held: the warped luma keeps its fine detail where bilinear would soften it
-static float sharp(texture2d<float> t, float2 s) {
+// catmull-rom, 4x4 reads, edges held: the warped luma keeps its fine detail where bilinear would soften it. one: a
+// whole pixel off both ways 15 of the 16 weights are zero, so one read. the shape of this (the flag, the test in here,
+// not around it) was picked by the bytes: written otherwise the compiler rounded single pixels the other way
+static float sharp(texture2d<float> t, float2 s, bool one) {
     float2 q = s - 0.5f, i = floor(q), f = q - i;
+    if (!PLAIN && one && all(f == 0.0f)) return t.read(uint2(clamp(int2(i), int2(0), int2(t.get_width() - 1, t.get_height() - 1)))).r;
     float4 wx = float4(((-0.5f * f.x + 1.0f) * f.x - 0.5f) * f.x, (1.5f * f.x - 2.5f) * f.x * f.x + 1.0f,
                        ((-1.5f * f.x + 2.0f) * f.x + 0.5f) * f.x, (0.5f * f.x - 0.5f) * f.x * f.x);
     float4 wy = float4(((-0.5f * f.y + 1.0f) * f.y - 0.5f) * f.y, (1.5f * f.y - 2.5f) * f.y * f.y + 1.0f,
@@ -423,7 +435,7 @@ kernel void mixer(texture2d<float, access::write> outY [[texture(0)]], texture2d
     if (!p.fall || p.still) {
         for (int i = 0; i < 4; i++) {
             float2 s = lq + float2(float(i % 2) - 0.5f, float(i / 2) - 0.5f);
-            outY.write(float4(saturate(mix(sharp(prevY, s - back), sharp(curY, s + ahead), toCur))), gid * 2 + uint2(i % 2, i / 2));
+            outY.write(float4(saturate(mix(sharp(prevY, s - back, true), sharp(curY, s + ahead, true), toCur))), gid * 2 + uint2(i % 2, i / 2));
         }
         outC.write(float4(mix(prevC.sample(tween, cq - backC).rg, curC.sample(tween, cq + aheadC).rg, toCur), 0, 0), gid);
         return;
@@ -431,7 +443,7 @@ kernel void mixer(texture2d<float, access::write> outY [[texture(0)]], texture2d
     float a[4], b[4], apart = 0;
     for (int i = 0; i < 4; i++) {
         float2 s = lq + float2(float(i % 2) - 0.5f, float(i / 2) - 0.5f);
-        a[i] = sharp(prevY, s - back); b[i] = sharp(curY, s + ahead);
+        a[i] = sharp(prevY, s - back, false); b[i] = sharp(curY, s + ahead, false); // one read here was a level off in places
         apart += fabs(a[i] - b[i]) * 0.25f;
     }
     // near t 0 or 1 the far side hardly counts and the near one is almost right: less of the blend there
@@ -454,7 +466,7 @@ kernel void mixer(texture2d<float, access::write> outY [[texture(0)]], texture2d
 static float k1(float x, float a) { return ((a + 2) * x - (a + 3)) * x * x + 1; }
 static float k2(float x, float a) { return ((a * x - 5 * a) * x + 8 * a) * x - 4 * a; }
 static float look(texture2d<float> t, float2 s, int crisp) {
-    if (!crisp) return sharp(t, s);
+    if (!crisp) return sharp(t, s, true);
     const float a = -0.75f;
     float2 q = s - 0.5f, i = floor(q), f = q - i;
     float4 wx = float4(k2(1 + f.x, a), k1(f.x, a), k1(1 - f.x, a), k2(2 - f.x, a));
@@ -582,6 +594,78 @@ kernel void fallCount(device atomic_uint *n [[buffer(0)]], texture2d<float> prev
     float w = smoothstep(p.lo, p.hi, apart) * inside(lq - back, size) * inside(lq + ahead, size) * 4.0f * p.t * (1.0f - p.t);
     uint fell = simd_sum(w > 0.5f ? 1u : 0u);
     if (simd_is_first()) atomic_fetch_add_explicit(n, fell, memory_order_relaxed);
+}
+)M";
+
+// genShiftFade: shiftCost with the mean difference over the overlap taken out first, as cellCost does. a fade or a
+// flash changes brightness, not where things are, but in a plain sum the darker half of the picture under a far shift
+// beat the right one (a 30 % fade a pair: +512 px, 34.4 -> 17.8 db). the mean-free cost still failed from 60-65 %
+// of a fade or an offset in one pair, so no shift is trusted (zero wins, as with shift first off) where one whole
+// picture keeps less than kFlat of the other's contrast (mean |difference from its mean|: a deep fade) or their means
+// are more than kFlash of the range apart (a flash, a deep offset). bars (rows and columns from the edges, flat and at
+// the same level in both frames, black or not: a grey or coloured frame round a 4:3 picture too) are left out of all of
+// it: they do not fade, and they diluted the mean (pillarbox, a 50 % fade: 26.6 db against 35.6 with shift first off).
+// a library of its own, made on first use in the background (about
+// 0.1 s off this thread; with the whole source it took 0.3 s on it)
+static NSString *const kFadeSrc = @R"M(
+#include <metal_stdlib>
+using namespace metal;
+struct GP { int range; float scale; }; // as above
+constant float kFlat = 0.45f, kFlash = 0.3f;
+constant float kBarFlat = 0.01f; // a bar: within this from end to end in each frame, and the two frames' within this of each other (any level)
+// the picture inside the bars, x0 x1 y0 y1: one simdgroup, a line at a time from each edge, at most 2/5 of the way in
+static bool flat(texture2d<float, access::read> a, texture2d<float, access::read> b, int at, bool row, uint lane) {
+    int n = row ? int(a.get_width()) : int(a.get_height());
+    float4 m = float4(-1, -1, 2, 2); // max a, max b, min a, min b
+    for (int i = int(lane); i < n; i += 32) {
+        uint2 q = row ? uint2(i, at) : uint2(at, i);
+        float u = a.read(q).r, v = b.read(q).r;
+        m = float4(max(m.xy, float2(u, v)), min(m.zw, float2(u, v)));
+    }
+    m = float4(simd_max(m.x), simd_max(m.y), simd_min(m.z), simd_min(m.w));
+    return m.x - m.z < kBarFlat && m.y - m.w < kBarFlat && abs(m.x - m.y) < kBarFlat && abs(m.z - m.w) < kBarFlat;
+}
+kernel void fadeBars(device int4 *bars [[buffer(0)]], texture2d<float, access::read> prev [[texture(0)]],
+                     texture2d<float, access::read> cur [[texture(1)]], uint lane [[thread_index_in_simdgroup]]) {
+    int w = int(prev.get_width()), h = int(prev.get_height());
+    int4 b = int4(0, w, 0, h);
+    while (b.z < h * 2 / 5 && flat(prev, cur, b.z, true, lane)) b.z++;
+    while (b.w > h * 3 / 5 && flat(prev, cur, b.w - 1, true, lane)) b.w--;
+    while (b.x < w * 2 / 5 && flat(prev, cur, b.x, false, lane)) b.x++;
+    while (b.y > w * 3 / 5 && flat(prev, cur, b.y - 1, false, lane)) b.y--;
+    if (lane == 0) bars[0] = b;
+}
+kernel void shiftFade(device float *cost [[buffer(0)]], device const int4 *bars [[buffer(1)]],
+                      texture2d<float, access::read> prev [[texture(0)]], texture2d<float, access::read> cur [[texture(1)]],
+                      constant GP &p [[buffer(7)]], uint2 tg [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float3 part[2];
+    int2 d = int2(tg) - p.range;
+    int4 b = bars[0];
+    int x0 = max(b.x, b.x - d.x), x1 = min(b.y, b.y - d.x), y0 = max(b.z, b.z - d.y), y1 = min(b.w, b.w - d.y);
+    float3 s = 0; // prev, cur, taps
+    for (int y = y0 + int(t / 32) * 2; y < y1; y += 4)
+        for (int x = x0 + int(t % 32) * 2; x < x1; x += 64)
+            s += float3(prev.read(uint2(x, y)).r, cur.read(uint2(x + d.x, y + d.y)).r, 1.0f);
+    s = simd_sum(s);
+    if (lane == 0) part[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    s = part[0] + part[1];
+    float2 mean = s.xy / max(s.z, 1.0f);
+    float3 a = 0; // the mismatch less the mean difference; each one's contrast
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int y = y0 + int(t / 32) * 2; y < y1; y += 4)
+        for (int x = x0 + int(t % 32) * 2; x < x1; x += 64) {
+            float u = prev.read(uint2(x, y)).r - mean.x, v = cur.read(uint2(x + d.x, y + d.y)).r - mean.y;
+            a += float3(fabs(u - v), fabs(u), fabs(v));
+        }
+    a = simd_sum(a);
+    if (lane == 0) part[sg] = a;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t != 0) return;
+    a = part[0] + part[1];
+    bool enough = x1 > x0 && y1 > y0 && (x1 - x0) * (y1 - y0) * 2 >= (b.y - b.x) * (b.w - b.z);
+    cost[tg.y * (2 * p.range + 1) + tg.x] = all(d == 0) && (min(a.y, a.z) < kFlat * max(a.y, a.z) || fabs(mean.x - mean.y) > kFlash) ? 0 : enough && s.z > 0 ? a.x / s.z : INFINITY;
 }
 )M";
 
@@ -846,6 +930,8 @@ static struct {
     bool sides = false;                    // gS.side is this pair's (solved with kSides)
     // measure: its two kernels (kept over stop(), as the others), the buffers read back, what was read
     id<MTLComputePipelineState> probe, fallCount;
+    id<MTLComputePipelineState> shiftFade, fadeBars; // genShiftFade: its kernels, first use, kept over stop() as these
+    id<MTLBuffer> bars;                                // and where the picture's black bars end, 4 ints
     // genHudErase: its library and kernels (first use), the still state (two in turns) and cur's level 1 luma (the same),
     // the lock, its 8x8 blocks, the mask before and after the grow, the fill's two pyramids, the erased planes
     id<MTLLibrary> eLib;
@@ -951,6 +1037,7 @@ static bool fits(CVPixelBufferRef pb) {
 
 // the motion for a pair: pyramids, the picture's shift, the search level by level, the fill, the pick into gS.vec
 static void encodeErase(id<MTLComputeCommandEncoder> e, id<MTLTexture> prevY, id<MTLTexture> curY, id<MTLTexture> prevC, id<MTLTexture> curC, bool again);
+static bool fadeUp();
 static void encodeSolve(id<MTLComputeCommandEncoder> e, id<MTLTexture> prevY, id<MTLTexture> curY, bool shift, int how,
                         id<MTLTexture> prevC = nil, id<MTLTexture> curC = nil, bool again = false) {
     bool small = how & kSmall, sides = how & kSides;
@@ -967,8 +1054,15 @@ static void encodeSolve(id<MTLComputeCommandEncoder> e, id<MTLTexture> prevY, id
     }
     if (shift) {
         GP gp = {kShiftRange, (float)(2 << top)};
-        [e setComputePipelineState:gS.shiftCost];
+        bool fade = gSet.genShiftFade && fadeUp();
         [e setTexture:gS.pa[top] atIndex:0]; [e setTexture:gS.pb[top] atIndex:1];
+        if (fade) {
+            [e setComputePipelineState:gS.fadeBars];
+            [e setBuffer:gS.bars offset:0 atIndex:0];
+            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [e setBuffer:gS.bars offset:0 atIndex:1];
+        }
+        [e setComputePipelineState:fade ? gS.shiftFade : gS.shiftCost];
         [e setBuffer:gS.cost offset:0 atIndex:0];
         [e setBytes:&gp length:sizeof gp atIndex:7];
         [e dispatchThreadgroups:MTLSizeMake(2 * kShiftRange + 1, 2 * kShiftRange + 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -1374,6 +1468,27 @@ static bool measureUp() {
     return gS.probeOut && gS.fallN;
 }
 
+// genShiftFade: its kernel, compiled once in the background (a pair or two keep the plain cost meanwhile, never a
+// wait on this thread). a failure is logged once and shift first goes on with the plain cost
+static std::atomic<int> gFadeAt{0}; // 0 not asked, 1 compiling, 2 there, 3 failed
+static bool fadeUp() {
+    int at = gFadeAt;
+    if (at != 0) return at == 2;
+    gFadeAt = 1;
+    gS.bars = [gS.dev newBufferWithLength:4 * sizeof(int32_t) options:MTLResourceStorageModePrivate];
+    [gS.dev newLibraryWithSource:kFadeSrc options:nil completionHandler:^(id<MTLLibrary> lib, NSError *err) {
+        id<MTLFunction> f = [lib newFunctionWithName:@"shiftFade"], g = [lib newFunctionWithName:@"fadeBars"];
+        id<MTLComputePipelineState> p = f ? [lib.device newComputePipelineStateWithFunction:f error:nil] : nil;
+        id<MTLComputePipelineState> q = g ? [lib.device newComputePipelineStateWithFunction:g error:nil] : nil;
+        if (p && q && gS.bars) { gS.shiftFade = p; gS.fadeBars = q; gFadeAt = 2; return; }
+        logLine("block generator: shift through fades could not be set up, shift first uses its plain cost: %s", err ? err.localizedDescription.UTF8String : "a kernel could not be set up");
+        gFadeAt = 3;
+    }];
+    return false;
+}
+int shiftFadeState() { return gFadeAt; }
+static void fadeWait() { for (int i = 0; i < 2000 && gFadeAt == 1; i++) usleep(1000); } // start and the self-test only
+
 static id<MTLTexture> image(int w, int h, MTLPixelFormat f, MTLStorageMode m = MTLStorageModePrivate) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor new];
     d.width = w; d.height = h; d.pixelFormat = f;
@@ -1455,6 +1570,7 @@ bool start(int w, int h) {
         if (!ran) return refuse("the first frame did not come out");
         // switches already on: their kernels and memory now too, not on the first real pair
         ready((gSet.genSides ? kSides : 0) | (gSet.genOutline ? kBand : 0) | (gSet.genCutGuard ? kWhole : 0) | (gSet.genFallback ? kMean : 0) | (gSet.genSharp ? kCrisp | kDetail : 0) | (gSet.genHudErase ? kErase : 0));
+        if (gSet.genShift && gSet.genShiftFade) { fadeUp(); fadeWait(); } // while starting, not on the first pair
     }
     return true;
 }
@@ -1504,36 +1620,40 @@ static std::vector<uint8_t> planesOf(CVPixelBufferRef pb) { // both planes, for 
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     return v;
 }
-// the gated mask of the last solve (level 1), read back
-static bool maskOf(std::vector<float> &m) {
-    if (!gS.elock) return false;
-    int w = (int)gS.elock.width, h = (int)gS.elock.height;
-    id<MTLBuffer> b = [gS.dev newBufferWithLength:(size_t)w * h * 2 options:MTLResourceStorageModeShared];
+// a texture's bytes, read back (px: bytes a pixel). empty when it did not come
+static std::vector<uint8_t> bytesOf(id<MTLTexture> t, size_t px) {
+    if (!t) return {};
+    size_t w = t.width, h = t.height;
+    id<MTLBuffer> b = [gS.dev newBufferWithLength:w * h * px options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = [gS.queue commandBuffer];
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-    [bl copyFromTexture:gS.elock sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-               toBuffer:b destinationOffset:0 destinationBytesPerRow:(size_t)w * 2 destinationBytesPerImage:(size_t)w * h * 2];
+    [bl copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+               toBuffer:b destinationOffset:0 destinationBytesPerRow:w * px destinationBytesPerImage:w * h * px];
     [bl endEncoding];
     [cb commit]; [cb waitUntilCompleted];
-    if (cb.status != MTLCommandBufferStatusCompleted) return false;
-    const _Float16 *s = (const _Float16 *)b.contents;
-    m.resize((size_t)w * h);
-    for (size_t i = 0; i < m.size(); i++) m[i] = (float)s[i];
-    return true;
+    if (cb.status != MTLCommandBufferStatusCompleted) return {};
+    return std::vector<uint8_t>((const uint8_t *)b.contents, (const uint8_t *)b.contents + w * h * px);
+}
+// the gated mask of the last solve (level 1), read back
+static bool maskOf(std::vector<float> &m) {
+    std::vector<uint8_t> b = bytesOf(gS.elock, 2);
+    const _Float16 *s = (const _Float16 *)b.data();
+    m.assign(s, s + b.size() / 2);
+    return !m.empty();
 }
 
 int selfTest() {
     int bad = 0;
     auto check = [&](const char *what, bool ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; };
     const int W = 640, H = 360, L = W / 2;
-    bool was = gSet.genHudErase, shift = gSet.genShift, doubt = gSet.genDoubt;
+    bool was = gSet.genHudErase, shift = gSet.genShift, doubt = gSet.genDoubt, fadeWas = gSet.genShiftFade;
     int hn = gSet.hudN;
     float hr[4] = {gSet.hudRect[0], gSet.hudRect[1], gSet.hudRect[2], gSet.hudRect[3]};
-    gSet.genHudErase = false; gSet.genShift = false; gSet.genDoubt = false; gSet.hudN = 0;
+    gSet.genHudErase = false; gSet.genShift = false; gSet.genDoubt = false; gSet.genShiftFade = false; gSet.hudN = 0;
     retry();
     if (!start(W, H)) {
         printf("skip block generator, still things out: %s\n", note());
-        gSet.genHudErase = was; gSet.genShift = shift; gSet.genDoubt = doubt; gSet.hudN = hn; retry();
+        gSet.genHudErase = was; gSet.genShift = shift; gSet.genDoubt = doubt; gSet.genShiftFade = fadeWas; gSet.hudN = hn; retry();
         return 0;
     }
     std::vector<CVPixelBufferRef> f;
@@ -1642,11 +1762,141 @@ int selfTest() {
             gSet.genHudErase = false;
         }
     }
+    if (made) { // known work skipped (a repeated vector's cost, the reads of a whole pixel offset) against the same source with
+      // nothing skipped: the vectors, their costs and the frames, for the switches whose passes differ, at
+      // t 1/2, 1/3 and 1/4, both paths. two pairs: random ground panned 12 px (whole offsets at each t) and 7, 5 (hardly
+      // any), on it a still checked box and one that goes the other way. and that there was something to skip
+        auto scene = [&](int i, int px, int py) {
+            CVPixelBufferRef pb = blank(W, H);
+            if (!pb) return pb;
+            auto rnd = [](int x, int y) { unsigned n = (unsigned)(x + 4096) * 73856093u ^ (unsigned)(y + 4096) * 19349663u; n ^= n >> 13; n *= 0x5bd1e995u; return (int)((n ^ n >> 15) & 0xffff); };
+            CVPixelBufferLockBaseAddress(pb, 0);
+            uint8_t *y = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0), *c = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+            size_t ry = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), rc = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+            for (int r = 0; r < H; r++)
+                for (int x = 0; x < W; x++) {
+                    int gx = x + i * px, gy = r + i * py, bx = x - i * 16 - 380, by = r - 200;
+                    int v = 50 + rnd((gx + 512) / 9, (gy + 512) / 9) % 120 + rnd(gx, gy) % 13;
+                    if (x >= 60 && x < 180 && r >= 60 && r < 130) v = ((x / 5 + r / 5) & 1) ? 190 : 60;
+                    else if (bx >= 0 && bx < 90 && by >= 0 && by < 90) v = 70 + rnd(bx / 6, by / 6 + 900) % 140;
+                    y[r * ry + x] = (uint8_t)v;
+                }
+            for (int r = 0; r < H / 2; r++) for (int x = 0; x < W; x++) c[r * rc + x] = 100 + rnd((x / 2 + i * px / 2 + 512) / 7, (r + 512) / 7 + (x & 1) * 700) % 56;
+            CVPixelBufferUnlockBaseAddress(pb, 0);
+            return pb;
+        };
+        CVPixelBufferRef s[4] = {scene(0, 12, 0), scene(1, 12, 0), scene(0, 7, 5), scene(1, 7, 5)};
+        const int hows[5] = {0, kStill | kBand | kBorder, kFallback | kMean, kFallback, kCrisp | kDetail};
+        int whole = 0, sides = 0;
+        auto all = [&](std::vector<std::vector<uint8_t>> &o) {
+            for (int k : {0, 2})
+                for (int how : hows) {
+                    if (!solve(s[k], s[k + 1], false, false, true, how)) return false;
+                    o.push_back(bytesOf(gS.vec, 8)); o.push_back(bytesOf(gS.pickCost, 2));
+                    if (o.back().empty() || o[o.size() - 2].empty()) return false;
+                    const float *v = (const float *)o[o.size() - 2].data();
+                    for (int i = 0; i < L * H / 2; i++) { whole += v[2 * i] * 0.5f == floorf(v[2 * i] * 0.5f) && v[2 * i + 1] * 0.5f == floorf(v[2 * i + 1] * 0.5f); sides++; }
+                    for (float t : {0.5f, 1 / 3.0f, 0.25f}) { if (!frame(t, dst, how)) return false; o.push_back(planesOf(dst)); }
+                    if (!generate(s[k], s[k + 1], dst, false, false, how)) return false;
+                    o.push_back(planesOf(dst));
+                }
+            return true;
+        };
+        std::vector<std::vector<uint8_t>> quick, plain;
+        MTLCompileOptions *op = [MTLCompileOptions new];
+        op.preprocessorMacros = @{@"PLAIN": @1};
+        bool ok = s[0] && s[1] && s[2] && s[3] && start(W, H) && all(quick);
+        id<MTLLibrary> lib = [gS.dev newLibraryWithSource:kKernels options:op error:nil];
+        auto ps = [&](NSString *n) -> id<MTLComputePipelineState> { id<MTLFunction> k = [lib newFunctionWithName:n]; return k ? [gS.dev newComputePipelineStateWithFunction:k error:nil] : nil; };
+        id<MTLComputePipelineState> old[3] = {gS.pick, gS.mixer, gS.mixerX}, now[3] = {ps(@"pick"), ps(@"mixer"), ps(@"mixerX")};
+        ok = ok && old[2] && now[0] && now[1] && now[2];
+        if (ok) { gS.pick = now[0]; gS.mixer = now[1]; gS.mixerX = now[2]; ok = all(plain); gS.pick = old[0]; gS.mixer = old[1]; gS.mixerX = old[2]; }
+        // each solve gives its vectors, their costs and four frames. the first two must be the same bytes. another gpu or
+        // shader compiler may round a pixel of a frame the other way: a level off is let through, and said, in up to 16
+        // bytes of a frame's 345600. one read in the fallback branch too is also only a level off, in some 100
+        int fields = 0, frames = 0, off = 0, most = 0, worst = 0; size_t bytes = 0;
+        ok = ok && quick.size() == plain.size();
+        for (size_t i = 0; ok && i < quick.size(); i++) {
+            if (i % 6 < 2) { fields += quick[i] != plain[i]; continue; }
+            int n = 0;
+            for (size_t b = 0; b < quick[i].size(); b++) if (int d = abs(quick[i][b] - plain[i][b])) { n++; worst = std::max(worst, d); }
+            frames += n > 0; off += n; most = std::max(most, n); bytes += quick[i].size();
+        }
+        if (off) printf("note block generator: known work skipped: %d of %zu bytes in %d of the made frames differ, by %d at most, %d in one frame%s\n", off, bytes, frames, worst, most, worst <= 1 && most <= 16 ? ": this gpu's rounding" : "");
+        char t[260];
+        snprintf(t, sizeof t, "block generator: known work skipped, the same vectors, costs and frames as with nothing skipped (%d fields differ, %d bytes of the frames, %.0f %% of the picture a whole pixel off at t 1/2)", fields, off, 100.0 * whole / std::max(sides, 1));
+        check(t, ok && !fields && worst <= 1 && most <= 16 && whole > sides / 4 && whole < sides);
+        for (auto p : s) if (p) CFRelease(p);
+    }
+    { // genShiftFade, ground brighter to one side panned 100 px a pair (past the search's reach at this size, about 40
+      // px). a 30 % fade: the plain cost took a far shift, through fades finds the pan. each rule alone: a fade to grey
+      // (contrast down to 0.3, the mean kept) and an offset up of 0.35 of the range (contrast kept) trust no shift, the
+      // bytes of shift first off. a pillarboxed pan with 10 % less light finds the pan (the bars left out; with them in,
+      // the fixed bars held the shift at zero). the same with grey bars (128): bars of any level, as long as they stay.
+      // off again: the bytes from before
+        auto ground = [&](int pan, float gain, float add, float mid, int bar, int barY = 16) {
+            CVPixelBufferRef pb = blank(W, H);
+            if (!pb) return pb;
+            CVPixelBufferLockBaseAddress(pb, 0);
+            uint8_t *y = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0), *c = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+            size_t ry = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), rc = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+            for (int r = 0; r < H; r++)
+                for (int x = 0; x < W; x++) {
+                    int gx = x + pan;
+                    unsigned n = (unsigned)(gx * 73856093u) ^ (unsigned)(r * 19349663u);
+                    float v = 50 + 130 * (0.5f + 0.5f * sinf(gx * 0.006f)) + 20 * sinf(gx * 0.21f + r * 0.13f) + (float)(n % 17) - 8;
+                    y[r * ry + x] = x < bar || x >= W - bar ? (uint8_t)barY : (uint8_t)fminf(235, fmaxf(16, mid + (v - mid) * gain + add));
+                }
+            for (int r = 0; r < H / 2; r++) for (int x = 0; x < W; x++) c[r * rc + x] = 128;
+            CVPixelBufferUnlockBaseAddress(pb, 0);
+            return pb;
+        };
+        auto psnrOf = [&](std::vector<uint8_t> m, std::vector<uint8_t> t, int bar) { // inside 64 px of the edges (and the bars), what both frames show
+            double se = 0, n = 0;
+            for (int r = 64; r < H - 64; r++) for (int x = 64 + bar; x < W - 114 - bar; x++) { double d = m[r * W + x] - t[r * W + x]; se += d * d; n++; }
+            return se <= 0 ? 99.0 : 10 * log10(255.0 * 255 * n / se);
+        };
+        CVPixelBufferRef a = ground(0, 1, 0, 16, 0), b = ground(100, 0.7f, 0, 16, 0), mid = ground(50, 0.85f, 0, 16, 0);
+        CVPixelBufferRef grey = ground(100, 0.3f, 0, 115, 0), lowA = ground(0, 0.4f, 0, 115, 0), lowB = ground(100, 0.4f, 0.35f * 255, 115, 0);
+        CVPixelBufferRef pa = ground(0, 1, 0, 16, 80), pb = ground(100, 0.9f, 0, 16, 80), pmid = ground(50, 0.95f, 0, 16, 80);
+        CVPixelBufferRef ga = ground(0, 1, 0, 16, 80, 128), gb = ground(100, 0.9f, 0, 16, 80, 128), gmid = ground(50, 0.95f, 0, 16, 80, 128);
+        bool ok = a && b && mid && grey && lowA && lowB && pa && pb && pmid && ga && gb && gmid && dst && start(W, H);
+        auto out = [&](CVPixelBufferRef p, CVPixelBufferRef q) { ok = ok && generate(p, q, dst, false, false); return planesOf(dst); };
+        std::vector<uint8_t> offGrey, offLow, plainOut, onGrey, onLow;
+        double plain = 0, fade = 0, boxPlain = 0, boxFade = 0, greyPlain = 0, greyFade = 0;
+        if (ok) {
+            offGrey = out(a, grey); offLow = out(lowA, lowB);
+            gSet.genShift = true;
+            plainOut = out(a, b); plain = psnrOf(lumaOf(dst), lumaOf(mid), 0);
+            out(pa, pb); boxPlain = psnrOf(lumaOf(dst), lumaOf(pmid), 80);
+            out(ga, gb); greyPlain = psnrOf(lumaOf(dst), lumaOf(gmid), 80);
+            gSet.genShiftFade = true;
+            out(a, b); fadeUp(); fadeWait(); // the first pair asks for the kernel, it comes in the background
+            out(a, b); fade = psnrOf(lumaOf(dst), lumaOf(mid), 0);
+            onGrey = out(a, grey); onLow = out(lowA, lowB);
+            out(pa, pb); boxFade = psnrOf(lumaOf(dst), lumaOf(pmid), 80);
+            out(ga, gb); greyFade = psnrOf(lumaOf(dst), lumaOf(gmid), 80);
+            gSet.genShiftFade = false;
+            ok = ok && out(a, b) == plainOut;
+            gSet.genShift = false;
+        }
+        char t[220];
+        snprintf(t, sizeof t, "block generator, shift through fades: a 100 px pan with 30 %% less light comes out %.1f db (%.1f with the plain cost)", fade, plain);
+        check(t, ok && fade > 27 && fade > plain + 6); // the same pan without the fade is exact: the rest is the pick's plain cost on a fade
+        check("block generator, shift through fades: a fade to grey (contrast to 0.3, the mean kept) trusts no shift", ok && onGrey == offGrey);
+        check("block generator, shift through fades: an offset of 0.35 of the range (contrast kept) trusts no shift", ok && onLow == offLow);
+        snprintf(t, sizeof t, "block generator, shift through fades: a pillarboxed pan with 10 %% less light finds the pan, the bars left out (%.1f db, %.1f plain)", boxFade, boxPlain);
+        check(t, ok && boxFade > 27 && boxFade > boxPlain + 6);
+        snprintf(t, sizeof t, "block generator, shift through fades: the same with grey bars (128), the bars left out too (%.1f db, %.1f plain)", greyFade, greyPlain);
+        check(t, ok && greyFade > 27 && greyFade > greyPlain + 6);
+        check("block generator, shift through fades: off again, the bytes from before", ok);
+        for (CVPixelBufferRef p : {a, b, mid, grey, lowA, lowB, pa, pb, pmid, ga, gb, gmid}) if (p) CFRelease(p);
+    }
     for (auto p : f) if (p) CFRelease(p);
     if (dst) CFRelease(dst);
     if (dst2) CFRelease(dst2);
     stop();
-    gSet.genHudErase = was; gSet.genShift = shift; gSet.genDoubt = doubt;
+    gSet.genHudErase = was; gSet.genShift = shift; gSet.genDoubt = doubt; gSet.genShiftFade = fadeWas;
     for (int k = 0; k < 4; k++) gSet.hudRect[k] = hr[k];
     gSet.hudN = hn;
     return bad;

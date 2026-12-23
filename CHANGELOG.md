@@ -1,5 +1,106 @@
 # changelog
 
+## v0.9.0
+
+released: 2026-12-23
+
+five experimental switches, all off by default; a sixth experimental thing, a menu item that measures colour position
+and does nothing until it is picked; a block matcher that skips work it did twice; and other settings on key 1,
+standard (what is set stays as it is until the key is pressed). with all five off, nothing measured and the same
+settings as in v0.8.2 the picture is v0.8.2's: the same bytes from every colour conversion pass and from the block
+matcher on recorded clips, checked (the block matcher's on one mac, see its entry; the live path by reading). every
+figure below is from made-up or recorded frames measured offline.
+real frames keep the source's colour detail and colour from brightness have had one look on one screen (an xbox
+through a blackmagic recorder), and key 1's settings were picked by eye on that screen; colour read once, colour
+position, the fades switch, the measure item and the quicker block matcher have had none.
+
+- motion > frame generator > find the shift through fades and flashes (block matching, with find the whole picture's
+  shift first): the shifts are compared with the brightness difference taken out, and no shift is trusted where a
+  fade or a flash goes deep in one pair. a made-up 30 % fade a pair: 34.34 db against 17.80 with shift first alone
+  (34.36 with it off). made-up fades and level jumps of any speed (a flash here is a jump in brightness, not one
+  white frame between two others) within 0.11 db of shift first off;
+  ordinary motion the same to 0.01 db; 0.05 to 0.16 ms more a pair. bars round the picture that stay as they are
+  are left out, black or any level: with grey or light bars 21 of 72 made-up fades came out worse than shift first
+  off, now 4, by 0.10 db at most. still wrong: a cross-fade of more than about half in one pair (4 to 7 db
+  under shift first off), and a 30 % fade inside a pillarbox on a picture 640 px wide (20.4 db; the same at 1080p is
+  fine).
+- picture > colour > real frames keep the source's colour detail: with frame generation on, real frames are drawn from
+  the source's 4:2:2 colour instead of the 4:2:0 copy made for the interpolator. on recorded clips made 4:4:4 at half
+  size, real frames' colour 1.7 to 3.9 db closer to the truth. made frames stay 4:2:0, so coloured edges change
+  between real and made frames, at half the shown rate (more than 6 of 255 on 63 to 87 % of the pixels along saturated
+  coloured edges). 0.06 to 0.2 ms of cpu a frame, made frames 0.12 ms more on the gpu.
+- picture > colour > colour from brightness: colour brought to full size guided by the brightness (chroma from luma
+  prediction), on every frame. test clips 1.6 to 3.7 db closer in colour, the xbox recordings +0.25 / +0.09 db over
+  real frames keep the source's colour detail, made frames 0.8 to 1.3, a made-up card of coloured text 2 to 12 db.
+  0.15 to 0.2 ms a real frame at 1080p with the gpu busy, 0.7 with it idling; about twice that with colour position.
+  its shaders are built in the background the first time (about 0.4 s).
+- picture > colour > colour read once (sharper): without frame generation and the noise filter, the source's 4:2:2
+  colour is blended once instead of twice: a colour impulse comes out 0 0.5 1 0.5 0 instead of 0.125 0.5 0.75 0.5
+  0.125, 0.8 to 1.2 db closer in colour on recorded clips. with colour from brightness on it is not used (that reads
+  each sample as sent itself).
+- picture > colour > colour position: blue left, red right: on seven recordings from one xbox through one
+  blackmagic recorder (one game) the blue-difference channel sits 1 pixel left of where the standard puts it and the
+  red-difference 1 pixel right. read there, colour edges land on their brightness edges (measured lag 1.00 -> 0.00
+  pixels, the fringe beside sharp edges down 25 to 30 %; +3.4 db in colour without frame generation, +2.2 to 2.6
+  with it, on frames with that offset put in). on a source that follows the standard it costs 2.5 to 3.5 db, so it is
+  kept per source, standard unless set, and idle (the overlay says why) on an rgb signal converted by meyra, a 4:2:0
+  source and a replayed clip. other numbers as launch arguments for the session: `-chromaCb ' -1' -chromaCr 1` (a
+  negative number needs the space in front, or macos takes it for a switch). with colour from brightness each
+  channel is fitted where its samples sit: 46.6 / 49.0 db on the xbox recordings against 45.1 / 47.7 with the position
+  alone. apple's interpolator, metalfx, the second generator and the noise filter were checked with colour impulses
+  and the offset pattern: apple's moves colour right by 0 to 0.6 pixel by place (the two channels within 0.2 of each
+  other on the offset pattern, 0.21 apart on a still colour step), the others by under 0.05 (in a test harness, not
+  in meyra's own pipeline); none moves the channels apart as the source does, so made frames keep the correction.
+- the overlay has a row for each of the colour switches while it is on, saying on, or why it is idle (setting up,
+  could not be set up, the source, frame generation). a colour position build that failed unticks its menu item; the
+  other switches stay ticked, their row says it could not be set up.
+- picture > colour > colour position: measure this source: finds where the source's two colour channels sit against its
+  brightness from its own 4:2:2 frames, instead of the fixed preset, or says that it is not sure. it takes ten seconds
+  or more, up to a minute, shows its progress in the overlay and changes nothing. a sure result becomes an entry of its
+  own in the menu, to flip against the standard and the preset; picked, it is kept for that source, to a tenth of a
+  pixel. another signal while it runs starts it again where it can be seen (not on a card that sends one size without a
+  break), but does not put off the end: without a sure result a minute after the start it ends as not sure.
+  measured offline: six of seven xbox recordings (10 s each) come out at blue -1.0, red +0.9 to +1.0 after 10 s, the
+  same six with the colour moved to where the standard has it at blue 0.0, red -0.1 to 0.0; the seventh has too few
+  different pictures with colour and stays not sure, with the same numbers as the others. its limits were set on these
+  same recordings, all from one xbox, one recorder and one game, so this is no test on new material. made-up cards with
+  known places: within 0.01 pixel, soft half size frames within 0.11, before the rounding to a tenth. it is sure up to
+  about 1.25 pixels either way (1.4 and 1.5 on two recordings).
+  not sure: a made-up outward shift of the colour, as some games draw it, of 0.5 to 4 pixels at the sides, an almost
+  grey picture, a still one, colour that has nothing to do with the brightness, fewer than 19 different pictures. a
+  made-up shift of 0.25 pixel, or of 6 and more, can pass on sharp made-up cards, with numbers at most 0.1 off. no real
+  game with such a shift was tried. idle, with the reason: a 4:2:0 source, an rgb signal, frames macos converts. about
+  0.3 to 2 ms of cpu a second while it runs, none otherwise. it never ran on a live source.
+- a colour position picked while a replayed clip plays is not saved. the line after picking one says what is set, and on
+  a replay that the clip is not changed.
+- key 1, standard, holds other settings: a net trained on gta vi (enhance > gta6 look 6x16 perc) on real frames only,
+  supersample, look middle, the soft still rule and hud lock, and no dither removal; metalfx, medium sharpening and
+  apple's frame generation on the tick as before. it held dither removal, metalfx, medium sharpening and apple's frame
+  generation with every experiment off. a new install still starts with those (by hand: 3, G, then ] three times, with the
+  built-in 3 and not one of your own saved on it), and key 2 is still the picture as the source sends it. on games
+  other than gta vi the net may do worse. the delay with the new settings was not measured.
+- block matching does less work for the same made frames: a pixel that is offered the same vector twice tests it once,
+  and a side that sits a whole pixel off is read once, not 16 times. the same bytes as before in all 270,000 made frames
+  and 76,000 vector fields compared (recorded and made-up clips, every switch, 640x360 to 2560x1440). that was measured
+  on one mac (m4 max, macos 27.3): another gpu, or another macos' shader compiler, could round a pixel by one level (the
+  self-test allows that and says so). gpu time for a pair and its middle frame there, at a 30 fps game's pace and the
+  gpu otherwise idle, so at a low clock: 1080p almost still 2.99 -> 2.41 ms, a slow pan 3.11 -> 2.75, fast motion
+  3.34 -> 3.20 (one job after the other 1.25 -> 0.93, 0.68 -> 0.61, 0.72 -> 0.70); scaled up to 1440p, at the game's pace,
+  4.91 -> 3.91, 5.14 -> 4.52, 5.46 -> 5.24. a middle frame alone at 1080p 0.66 -> 0.28 to 0.61 ms, less gained away from
+  the middle in fast motion. with made frames as sharp as real ones only the search gains.
+- the app carries the licence texts it has to: `LICENSE`, `THIRD_PARTY_NOTICES.md` and flyhigh engine's licence and
+  notice are in its resources folder (the zip had none of them), and about meyra shows the copyright and licence line.
+  the readme and the tooltip no longer say the debug report has no names: it leaves out serial numbers, folders and the
+  owner names it recognises, and the manual lists what it misses.
+- small fixes from a read through the whole code. an update that needs a newer macos than this one is refused before
+  anything is replaced, no entry of its zip may point outside the folder it is unpacked to, and only one install runs at
+  a time. copy debug report no longer fails on very long device names. a replay folder with letters like ö in its path
+  plays. a late message of the source before no longer lands on the new one, and a capture device that goes away in the
+  same instant as a source change no longer touches freed memory (tried with a made-up device, not a real one). a
+  blackmagic frame that could not be read is counted in the log. a colour position measurement whose picture came late
+  gives that as the reason instead of blaming the picture. three references in the notices point at the right place
+  again.
+
 ## v0.8.2
 
 released: 2026-12-18

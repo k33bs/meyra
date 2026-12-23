@@ -274,6 +274,15 @@ void settingsLoad() {
     gSet.srPad = [d boolForKey:@"srPad"];
     gSet.vsync = [d boolForKey:@"vsync"];
     gSet.colour = (int)((([d integerForKey:@"colour"] % 3) + 3) % 3);
+    gSet.chromaReal = [d boolForKey:@"chromaReal"];
+    gSet.chromaLuma = [d boolForKey:@"chromaLuma"];
+    // colour position is the source's (app.mm applySite): only launch arguments set it here, so a preset keeps the
+    // source's and an old global key is never read
+    if (NSDictionary *ad = [d volatileDomainForName:NSArgumentDomain]; ad[@"chromaCb"] || ad[@"chromaCr"]) {
+        gSet.chromaCb = (float)fmin(2, fmax(-2, [[ad[@"chromaCb"] description] doubleValue]));
+        gSet.chromaCr = (float)fmin(2, fmax(-2, [[ad[@"chromaCr"] description] doubleValue]));
+    }
+    gSet.chromaExact = [d boolForKey:@"chromaExact"];
     gSet.keepRes = [d boolForKey:@"keepRes"];
     gSet.denoise = [d boolForKey:@"denoise"];
     gSet.hudLock = [d boolForKey:@"hudLock"];
@@ -285,6 +294,7 @@ void settingsLoad() {
     gSet.enhanceHold = [d boolForKey:@"enhanceHold"];
     gSet.superSample = [d boolForKey:@"superSample"];
     gSet.genShift = [d boolForKey:@"genShift"];
+    gSet.genShiftFade = [d boolForKey:@"genShiftFade"];
     gSet.genDoubt = [d boolForKey:@"genDoubt"];
     gSet.genSmallFast = [d boolForKey:@"genSmallFast"];
     gSet.genDetail = [d boolForKey:@"genDetail"];
@@ -351,6 +361,11 @@ id settingsValue(const char *key) {
     if ([k isEqual:@"srPad"]) return @((BOOL)(gSet.srPad));
     if ([k isEqual:@"vsync"]) return @((BOOL)(gSet.vsync));
     if ([k isEqual:@"colour"]) return @((NSInteger)(gSet.colour));
+    if ([k isEqual:@"chromaReal"]) return @((BOOL)(gSet.chromaReal));
+    if ([k isEqual:@"chromaLuma"]) return @((BOOL)(gSet.chromaLuma));
+    if ([k isEqual:@"chromaCb"]) return @((double)(gSet.chromaCb));
+    if ([k isEqual:@"chromaCr"]) return @((double)(gSet.chromaCr));
+    if ([k isEqual:@"chromaExact"]) return @((BOOL)(gSet.chromaExact));
     if ([k isEqual:@"keepRes"]) return @((BOOL)(gSet.keepRes));
     if ([k isEqual:@"srWithGen"]) return @((BOOL)(gSet.srWithGen));
     if ([k isEqual:@"upscale"]) return @((NSInteger)(gSet.upscale));
@@ -376,6 +391,7 @@ id settingsValue(const char *key) {
     if ([k isEqual:@"enhanceHold"]) return @((BOOL)(gSet.enhanceHold));
     if ([k isEqual:@"superSample"]) return @((BOOL)(gSet.superSample));
     if ([k isEqual:@"genShift"]) return @((BOOL)(gSet.genShift));
+    if ([k isEqual:@"genShiftFade"]) return @((BOOL)(gSet.genShiftFade));
     if ([k isEqual:@"genDoubt"]) return @((BOOL)(gSet.genDoubt));
     if ([k isEqual:@"genSmallFast"]) return @((BOOL)(gSet.genSmallFast));
     if ([k isEqual:@"genDetail"]) return @((BOOL)(gSet.genDetail));

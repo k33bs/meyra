@@ -89,7 +89,7 @@ work while the picture has focus. you do not have to read any further than this 
 | key | what it does | why you want it |
 |---|---|---|
 | H | status overlay: compact, with the switches, off | says what is running, how late it is, and which key changes what |
-| 1 … 9, 0 | presets | a whole set of picture and motion switches at once. 1 is standard, which is also how meyra starts out |
+| 1 … 9, 0 | presets | a whole set of picture and motion switches at once. 2 is the picture as it comes in. meyra starts out plainer than 1, see [presets](#presets) |
 | / | compare | the original against the finished picture, so you can see whether any of this does something |
 | Z | plain passthrough | all processing off, for when you just want the signal |
 | G | frame generation | off for games where reaction time matters most. 3 is the preset for that |
@@ -109,7 +109,7 @@ then, as the mood takes you:
 - 30 fps game, hud shimmers in motion: try preset 4 (smooth), or see [huds and still things](#huds-and-still-things).
 - every ms counts: preset 3 (fastest), full screen on a variable refresh screen (match display refresh on automatic), and
   [the screen and the last few ms](#the-screen-and-the-last-few-ms).
-- playing gta vi: presets 8, 9 and 0 use a net trained on that game and nothing else.
+- playing gta vi: presets 1, 8, 9 and 0 use a net trained on that game and nothing else.
 - blacks look grey, shadows look crushed, or something else is plainly wrong:
   [when something is off](#when-something-is-off).
 
@@ -207,17 +207,21 @@ gives the same thing; levels, colour, audio, window, display, gpu awake, the sid
 log where frames wait are left alone. vsync is
 part of a preset: every built-in one turns it on, one of your own sets it as you saved it. the output
 rate goes off, and its own switches (blend, real frames, ride out, even out, catch up, give way, line up, every in-between, enhance made frames) and the seven newer
-block matching switches go back to their defaults, as do bring back detail and trust only vectors that come back, and
+block matching switches and shift through fades go back to their defaults, as do bring back detail and trust only vectors that come back, and
 fit larger sources goes back on; a preset of your own saved
 before v0.6.0 does the same, as it did not know them, and one saved before v0.7.0 sets catch up, give way, bring back
 detail and trust to off, and one saved with v0.7.0 or before sets line up, every in-between and keep still things out of the search off and
-fit larger sources on. shift + a number key of the number row (⇧1 … ⇧0) saves the switches as they are over that slot, and again overwrites what you saved there. presets > remove my preset brings
+fit larger sources on, and one saved before v0.9.0 sets shift through fades off. shift + a number key of the number row (⇧1 … ⇧0) saves the switches as they are over that slot, and again overwrites what you saved there. presets > remove my preset brings
 that slot's built-in one back, restore built-in presets all of them. the overlay shows which one is on, and
 "(changed)" once one of its switches is.
 
+a new install starts with that plain base itself: dither removal, metalfx, medium sharpening, apple's frame generation on
+the tick, every experiment off. to set it by hand: 3, G, then ] three times (with the built-in 3, not one of
+your own saved on it). 2 is the picture as the source sends it.
+
 | key | preset | what it is | delay |
 |---|---|---|---|
-| <kbd>1</kbd> | standard | dither removal, metalfx, medium sharpening, apple's frame generation on the tick | 31.4 |
+| <kbd>1</kbd> | standard | a net trained on gta vi ("look 6x16 perc") on real frames, metalfx with supersample, medium sharpening, look middle, apple's frame generation on the tick, soft still rule, hud lock, no dither removal | |
 | <kbd>2</kbd> | untouched | plain passthrough | |
 | <kbd>3</kbd> | fastest | no generated frames, light sharpening | 0.6 |
 | <kbd>4</kbd> | smooth | soft still rule, hud lock, better cut test | 31.5 |
@@ -232,7 +236,8 @@ that slot's built-in one back, restore built-in presets all of them. the overlay
 > delay: ms from a real frame's arrival to its present call, on an m4 max with a recorded clip in a 2450x1378 window at
 > 100 hz, the median of the runs. the capture card and the screen add their own. now and then one of the generating
 > presets has a short spell of late generated frames, then the real frame stays up. 6, 7 and 9 need the second
-> generator's files. 8, 9 and 0 use a net trained on gta vi, on other games it may well do worse.
+> generator's files. 1, 8, 9 and 0 use a net trained on gta vi, on other games it may well do worse. 1 was not measured
+> with what it holds since v0.9.0; the settings of a new install, which it held before, took 31.4.
 
 ## keys
 
@@ -303,6 +308,9 @@ menu only.
 | source | save snapshot (png, to pictures) | ⌘S | |
 | picture | levels: automatic, video range, full range | R | automatic |
 | picture | colour: bt.709, srgb, the screen's own | C | bt.709 |
+| picture | colour > real frames keep the source's colour detail, colour from brightness (experimental) | | off |
+| picture | colour > colour read once (experimental) | | off |
+| picture | colour > colour position (experimental): standard, blue left red right, measure this source and what it measured | | standard |
 | picture | noise filter (apple's temporal one, real frames only, ~10 ms a frame) | D | off |
 | picture | stabilise (experimental): the frame before mixed in along the motion, real frames only | | off |
 | picture | dither removal | B | on |
@@ -327,7 +335,7 @@ menu only.
 | motion | generated frame deadline: by the slowest, by the usual (early schedule) | | by the slowest |
 | motion | show late generated frames a refresh later | | off |
 | motion | frame generator (experimental): apple's interpolator, a second one from files you install, at 480 or 720 lines, block matching (no files), or metalfx with motion vectors (macos 26) | I | apple's |
-| motion | frame generator > find the whole picture's shift first, take one side where the frames disagree (block matching, experimental) | | off |
+| motion | frame generator > find the whole picture's shift first, find the shift through fades and flashes (with it), take one side where the frames disagree (block matching, experimental) | | off |
 | motion | frame generator > find small fast things, go soft where the match is bad, take one side, steady, keep the followed character whole, keep still things out of the search, show a real frame across a cut, made frames as sharp as real ones (block matching, experimental) | | off |
 | motion | output rate (experimental): off, every signal tick, every screen refresh, fixed 30 / 50 / 60 fps, times 2 / 3 / 4, times 2 following the gap, source rate (real frames only) | | off |
 | motion | output rate > blend in-betweens instead of generating (experimental) | | off |
@@ -397,6 +405,109 @@ what goes on after.
   same, macos 14 is the open question (the colour spaces involved first appear with macos 15) and may show bt.709
   lighter. the debug report says how this mac shows it: `colour: bt.709 shows mid grey 128 as 121 on srgb` is the
   tv curve, about 140 the lighter one.
+- **real frames keep the source's colour detail** (experimental, off, picture > colour): with frame generation on, real
+  frames are shown from the copy made for the interpolator, which is 4:2:0: the source's 4:2:2 colour with every two
+  rows averaged into one. so with frame generation on every frame has half the colour rows, real or made. this shows
+  real frames from the source's own 4:2:2 colour instead (kept beside the copy, 0.06 to 0.2 ms of cpu a frame), and made
+  frames take their real pixels (still areas, hud lock, hud areas) from it too; their repair rule for green that
+  collapsed still decides on 4:2:0 (else it fired on green edges inside a row pair and pasted real pixels into right
+  made frames: measured on made-up moving green bars, 0.41 % of the picture taken against 0.04 % without the switch, now
+  0.04 %). that part needs shaders of its own, built in the background the first time (about 0.4 s; until then made
+  frames take 4:2:0 real pixels) and costs a made frame 0.12 ms more with the gpu busy, 0.4 with it idling (1080p,
+  m4 max). made frames stay 4:2:0, so real and
+  made frames differ on coloured edges, at half the shown rate: measured on recorded clips, a real frame drawn from 4:2:2 against the
+  same frame from 4:2:0 differs by more than 6 of 255 on 63 to 87 % of the pixels along saturated coloured edges (the
+  99th percentile 2 to 12 levels over the whole picture), and in still places, where made frames take the real pixel,
+  the share of pixels changing by more than 6 levels between a real and a made frame rose on every clip (0.002-0.7 %
+  without it, 0.01-1.0 % with it). on recorded clips made 4:4:4 at half size real frames' colour came 1.7 to 3.9 db
+  closer to the truth (chroma psnr). idle with the noise filter or a chain before the interpolator (real frames are
+  shown filtered then), when no frames are made (real frames go up as they came), when the source sends 4:2:0 itself,
+  and with apple super resolution (it makes 4:2:0 tiles of the picture again). it has had one look on one screen, no
+  more.
+- **colour from brightness** (experimental, off, picture > colour): the source sends colour at half the width (and with
+  frame generation at half the height too). it is brought to full size from the four by four colour samples around each
+  pixel and the brightness there: where colour and brightness change together, the colour edge is put on the brightness
+  edge; where they do not, the plain blend as before. the method of chroma from luma prediction (see the notices). it
+  works on every frame, real and made, before anything else, at the source's size, so its cost does not depend on the
+  window: at 1080p on an m4 max, per real frame 0.15 to 0.2 ms more with the gpu busy and about 0.7 ms with it idling
+  between frames; per made frame 0.31 / 1.44 ms, and 0.44 / 2.0 ms with hud lock and hud areas on. its shaders are built
+  the first time it is turned on, in the background (about 0.4 s); until then frames are drawn the plain way and the
+  overlay says "setting up". measured on recorded clips made 4:4:4 at half size (chroma psnr): on the test clips 1.6 to
+  3.7 db closer to the truth than the plain blend; on the xbox recordings (see colour position) it adds +0.25 / +0.09
+  db (cb / cr) over real frames keep the source's colour detail and 0.8 to 1.3 on made frames; on a made-up card of
+  coloured text 2 to 12 db, depending on how the source thins its colour. with frame generation off part of its gain
+  (about 1.2 db on those recordings) is only that it reads each colour sample as it is, where the plain path blurs it a
+  little. where colour sits a pixel off its brightness, as measured in those recordings (blue-difference a pixel left, red-difference a pixel
+  right), most of the gain goes unless colour position is set to match (blue left, red right): then the fit is made
+  where the samples really sit (see colour position). brightness is untouched. it has had one look on one screen, no
+  more.
+- **colour read once** (experimental): without frame generation and the noise filter the source's 4:2:2 colour is
+  read by the graphics chip's own 4:2:2 format, which already blends each colour sample into its neighbours, and then
+  blended again: softer colour edges than the samples carry. this reads the samples as sent and blends them once.
+  with colour from brightness on it has nothing to add and is not used: that reads each sample as sent itself (the
+  overlay's colour from brightness row says so).
+- **colour position** (experimental): where the two colour channels sit against the brightness. the standard puts
+  both on the left pixel of each pair. seven recordings from one xbox through one blackmagic recorder (one game, one
+  night) have the blue-difference channel 1 pixel left of that and the red-difference 1 pixel right (the same over the
+  whole picture and in huds): coloured edges get a fringe, blue one way, red the other. "blue left, red right" reads
+  them there. whether the console or the recorder does it is not known, and nothing else was measured: an rgb signal
+  (converted to yuv by meyra, as the standard sites it), another card or another console needs standard unless it is
+  measured the same. so it is kept for each source on its own (standard for a source never set), and it stays idle,
+  with the overlay saying why, on an rgb signal, on a source that sends 4:2:0, and on a replayed clip (a test can apply
+  it there with `-chromaReplay YES`). other numbers, sub-pixel, as launch arguments for the session: `-chromaCb ' -1'
+  -chromaCr 1` (luma pixels, -2 to 2; a negative number needs the space in front, or macos takes it for a switch and
+  drops it). on a source that follows the standard it makes the fringe, so only with a source that has it. made
+  frames get it too. measured with a blue and a red impulse, colour steps and the recorder's own offset pattern:
+  apple's interpolator moves colour right by 0 to 0.6 pixel and softens it a little, by place in the picture rather
+  than by channel (the two channels within 0.2 pixel of each other on the same pattern; swapped, the move follows the
+  place); metalfx and the second generator by under 0.05, the noise filter not at all (in a test harness, not in
+  meyra's own pipeline: made-up 4:2:0 frames, the noise filter fed a clean picture, the second generator at one
+  rung). none moves the two channels apart by anything like the 2 pixels the source has, so the same correction
+  stays on for made frames. it works with the other colour
+  switches: real frames' 4:2:2 colour is read at the same places, and colour from brightness makes its fit where each
+  channel's samples really sit (measured with the offset put into the truth, made 4:4:4 at half size: on the xbox
+  recordings, generation off, 46.6 / 49.0 db (cb / cr) with both against 45.1 / 47.7 with position alone and 42.2 / 44.5 with
+  colour from brightness alone). the first time on (and after a change of numbers) the conversions are built again
+  in the background (about 0.4 s); until then the picture is drawn without it.
+- **colour position: measure this source** (experimental): tries to find the two numbers for the source that is
+  running, so the preset need not be guessed. pick it and play something colourful that moves. it takes ten seconds or
+  more; the overlay's "position, measured" row says how far it is, and the menu entry reads "stop measuring" for as long
+  as it runs, also with the overlay off (picked then, it stops). nothing changes by itself.
+  - **a sure result** becomes an entry of its own, "measured (blue -1.0, red +0.9)", and only picking that applies it.
+    standard, the preset and the measured numbers can then be flipped to compare, without measuring again: they stay on
+    offer until meyra quits, also when the source starts again (sound on or off, another format), when a new measurement
+    runs and when that one is not sure. a new sure result takes their place, "forget the measured" takes them off the
+    menu (that entry is there only while they are not the ones set); what is set stays set either way. a tick means
+    these numbers are the ones set, so two entries have one where the measured numbers are the preset's or the
+    standard's. what is picked is kept for the source like the preset, to a tenth of a pixel (the measurement is no
+    finer; the picture is drawn at any fraction). measured numbers that were set are on offer again at the next start,
+    but not where they are the preset's (-1.0, +1.0) or the standard's: only that entry is there then, ticked. with
+    `-chromaCb` / `-chromaCr` at launch those are what is set at every start with them. they have a ticked entry of
+    their own while they are set; clicking it saves nothing. each new pair of numbers builds the conversions once
+    (above).
+  - **how**: four times a second it copies 16 rows of the frame as sent and, on a thread of its own, tries both channels
+    at 17 places from 2 pixels left to 2 right: in runs of 8 colour samples, how much of the colour does the brightness
+    at that place explain. the best place, between the steps by a parabola, is the answer. it is sure when 10 seconds
+    have passed, a pixel off the best explains at least 5 % less, the four quarters of the picture's width agree within
+    0.25 pixel, four of five pictures lie within 0.25 of the whole, and all that has held for four new pictures in a
+    row, the first of them at least the 16th with enough colour: so 19 different pictures at the least.
+  - **how far**: it is sure up to about 1.25 pixels either way (made-up bars; 1.4 and 1.5 on two recordings). a source
+    further off is "not sure", and told so.
+  - **not sure**, with the reason, a minute after the start at the latest: too few different pictures, a picture that
+    hardly changes, too little coloured detail, no place clearly best, the best place too far off, not the same across
+    the picture (a game's own colour fringe points outward from the middle), pictures that disagree, it did not hold for
+    long enough, the signal changed or the picture came late and too little time was left, or no picture came.
+  - **another signal** while it runs starts it again, so two signals do not go into one result: a new size, a new format
+    or a lost signal on a blackmagic device, a second without frames on any. the minute runs on. a card that scales
+    everything to one size and never stops sending hides a change, and then both can go into one result: do not switch
+    consoles while it measures. a finished result belongs to the signal it was measured on and stays on offer; measure
+    again after changing the console.
+  - **idle**, with the reason, on a source that sends 4:2:0, an rgb signal converted here and frames macos converts:
+    there is nothing of the source's own to measure. a replayed clip can be measured, but no position changes its
+    picture (without `-chromaReplay YES`) and none is saved for it; the line after picking one says so.
+  - **what it was tried on**: seven recordings from one xbox, one recorder and one game, the same ones its limits were
+    set on, and made-up pictures; a game's colour fringe was made up too. figures: the changelog. soft pictures read up
+    to 0.11 pixel off. nothing of it was looked at on a screen or run on a live source.
 - **dither removal**: many games add a fine checker or noise pattern to hide banding. upscaled and sharpened it
   turns into grain. this takes it out before anything else touches the picture. leave it on unless a game
   looks smeared in flat areas.
@@ -529,9 +640,26 @@ and a guess needs watching.
     lock, cut test and both schedules work the same with either. it needs what frame generation needs
     (macos 26, apple silicon). hidden, for tests: `-genModelDir DIR` reads the three files from another folder.
   - **block matching** (experimental): quicker than apple's, searches pans up to about
-    160 px a frame, edges of moving things can tear. two switches under motion > frame generator, both off and only
+    160 px a frame, edges of moving things can tear. three switches under motion > frame generator, all off and only
     for it: **find the whole picture's shift first** searches the shift of the whole picture first and uses it as the
-    start, for faster pans. **take one side where the frames disagree**: where the frame before and the one after
+    start, for faster pans. a fast fade or a flash could send it the wrong way: by plain differences the darker part
+    of the picture under a far shift beat the right one, and the whole made frame slid by up to 500 px (made-up, a 30 %
+    fade a pair: 17.8 db against 34.4 without it). **find the shift through fades and flashes** (only with it;
+    `-genShiftFade YES`) takes the brightness difference out before the shifts are compared, leaves out bars round the
+    picture that are flat (one level along the whole line, within 1 % of the range) and stay as they are in both
+    frames (black, grey or any level; a textured or decorative border counts as picture),
+    and where one frame keeps less than about half the other's contrast or the two are more than 30 % of the range
+    apart in brightness trusts no shift, as with it off. measured on made-up fades only (the picture made darker,
+    brighter or shifted in level over one pair; a "flash" there is such a jump, never a single white frame between
+    two others), nothing looked at on a screen: fades and jumps of any speed, also inside letterbox or pillarbox
+    bars, black (16), grey (128) or light (200), came out within 0.11 db of shift first off; one fails: a 30 % fade
+    inside a pillarbox on a picture 640 px wide (20.4 db, 20.3 without the bars left out; the same fade at 1080p is
+    fine); a whip during a fade to black or white of up to half keeps the whip, during a jump in level of 50 % it does
+    not; a cross-fade of more than about half in one pair still goes wrong (4 to 7 db under shift first off). with
+    show a real frame across a cut on, a strong fade is taken for a cut either way and this changes nothing there.
+    a whip inside bars mostly comes out better than with shift first alone (it no longer sticks to the bars),
+    but one made-up case lost 4.4 db. ordinary motion the same to 0.01 db, 0.05 to 0.16 ms more a pair.
+    **take one side where the frames disagree**: where the frame before and the one after
     disagree about what moves where, the side that fits its surroundings is taken instead of a double image. the
     method follows macframegen and zerofg (see `THIRD_PARTY_NOTICES.md`), the code is meyra's own. generate at is
     idle with it, like with the second generator.
@@ -541,10 +669,11 @@ and a guess needs watching.
     - **find small fast things**: the coarse levels of the search lose anything narrower than about two of their cells,
       so a character or a ball moving 30 px a pair or more came out as a ghost or in pieces. each finer level also
       starts from the coarser one's vector before it was smoothed, and where nothing fits, a second look about 64 px
-      round the best (at 1080p). the search takes 2.4 to 2.7 ms a pair.
+      round the best (at 1080p). the search takes 2.0 to 2.6 ms a pair (m4 max).
     - **go soft where the match is bad** (output rate only, grey without one): where the frame before and the one after still disagree
       after both are moved into place, the made frame is a cross-fade of the two there, soft or doubled instead of torn.
-      not at the picture's border, and less near the real frames. a made frame takes 0.65 to 0.73 ms.
+      not at the picture's border, and less near the real frames. a made frame takes 0.4 to 0.7 ms (1080p,
+      m4 max), the less moves the quicker.
     - **take one side, steady**: where something covers or uncovers what is behind it, the side to show is picked once
       for the pair and smoothed. the older take one side where the frames disagree picks per pixel and per made frame,
       and on moving edges that turned into noise; this one is meant to replace it. 0.4 to 0.5 ms more a pair.
@@ -567,7 +696,8 @@ and a guess needs watching.
       again.
     - **made frames as sharp as real ones**: a made frame is moved by fractions of a pixel and loses fine detail on the
       way, about 0.88 of a real frame's on the test clips. this gives it back (0.98), held inside what is around each
-      pixel so nothing rings. a slightly wrong match gets sharper too. 0.16 ms more a made frame. with an output rate
+      pixel so nothing rings. a slightly wrong match gets sharper too. a made frame takes 0.85 ms, 0.2 to 0.5 ms
+      more than without (the more moves, the smaller the gap; 1080p, m4 max). with an output rate
       most frames on screen can be made ones, which is when it matters most.
   - **metalfx with motion vectors** (experimental, macos 26, greyed where the gpu has no metalfx frame interpolation):
     apple's metalfx frame interpolator on the gpu. the media engine measures how each 16×16 block moved between the
@@ -1252,8 +1382,8 @@ what meyra does with the display, and what it asks of macos and the gpu.
   with an output rate the numbers line gets the delay held for drops and an `out` line (see
   [output rate](#output-rate)); a card that sends too few frames gets an amber line of its own (see
   [too few frames from the card](#too-few-frames-from-the-card)). the full overlay has rows for the side bars, the
-  letterbox crop, the side stretch, the seven newer block matching switches, bring back detail and trust vectors, every
-  output rate switch, and meyra's volume, mute, audio output, follow the picture's delay and ride out sound stalls, each with its
+  letterbox crop, the side stretch, the seven newer block matching switches and shift through fades, the four colour
+  switches under picture > colour, bring back detail and trust vectors, every output rate switch, and meyra's volume, mute, audio output, follow the picture's delay and ride out sound stalls, each with its
   reason when it is on and idle ("needs ride out drops", "the source's picture format is not one it takes", "canvas,
   glow only"); a long reason goes on over the next rows. not in it, menu only: match display refresh, super
   resolution's pad edges and run with frame generation, where enhance runs and its smaller windows, side bar
@@ -1330,7 +1460,7 @@ pictures from a test tool, with little play on a screen yet.
   dot sits in the corner meanwhile, which is never in the file, and neither are the overlay and the hint lines unless
   the recording menu says so. the screen never waits for it: each frame is copied on the gpu and handed on, and when
   the encoder or the disk fall behind the file loses a frame, the screen does not. measured on an m4 max, windowed
-  and full screen, standard and the heaviest preset: generated frames, late frames and generation time the same with
+  and full screen, a new install's settings and the heaviest preset: generated frames, late frames and generation time the same with
   it as without, within what runs differ by anyway. starting and stopping hitches for a few frames. a change of the
   picture's size (window size, full screen), of the size, bitrate or colour setting ends the file and goes on in a new one. it stops itself under 2 gb of
   free disk, and a quit closes the file.
@@ -1344,7 +1474,7 @@ pictures from a test tool, with little play on a screen yet.
 the nets whose name starts with **GTA6** are our own, trained on footage of gta vi and nothing else. on other games
 they may well do worse, and nothing was tested there. most work at the source's size (the `own` ones
 without `1x` make 2x), on luma, one frame at a time. sizes are layers x features: 4x8 is the light one, 12x32 the heavy one. presets 8, 9 and 0
-use "teach general 6x16".
+use "teach general 6x16", preset 1 "look 6x16 perc".
 
 | family | trained to | what it does |
 |---|---|---|
@@ -1540,6 +1670,7 @@ only place the version lives. `OUT`, `BUNDLE_ID` and `SIGN` can be overridden, e
 | `src/sidefill.mm` | side bars: grey, glow, the stretch's last pass, the letterbox crop's zoom |
 | `src/canvas.mm` | side bars: glow with past picture |
 | `src/letterbox.mm` | finding the black bands of a letterboxed picture |
+| `src/sitemeasure.mm` | colour position, measured from the source's own 4:2:2 frames. no settings, no gpu, its own thread and self-test |
 | `src/debugreport.mm` | the debug report's machine, displays and settings parts, and what it takes out |
 | `src/waits.h`, `src/waits.mm` | log where frames wait: the present book and its hole verdicts (plain c++), the cpu and thread readers, the window's state, `-injectStall` |
 | `src/cadence.h` | comparing frames and timing them: tolerant repeats, scene cuts, the capture clock |
@@ -1592,7 +1723,7 @@ only place the version lives. `OUT`, `BUNDLE_ID` and `SIGN` can be overridden, e
 | `--update-revert-test APP KEPTDIR` | put a copy of the app back from the kept bundle (test) |
 | `--snapshot-at S`, `--capture-at S` | when `--snapshot` and `--capture-test` happen, in seconds (test) |
 | `--gamemode-test [on\|off\|-] [KEPT]` | the game mode launch step and switch on this bundle, prints and exits (test: it changes macos' per-app game mode flag) |
-| `--self-test` | checks that the I and M keys reach every choice and shift steps them back, the key table and the menu's keys, the debug report's name rules, audio input > automatic's rules, the audio output list, retries and volume steps, capture stalls through the sound buffer with ride out sound stalls off, on and automatic (made up, nothing plays), keep capture on time's rules (its numbers, set again when lost, giving up instead of fighting the system, the thread given back when off), option + T's reasons, the refresh pick, the settings' save and load, the probe's counting (`-probe`), log where frames wait's hole verdicts on made up frames (a late command buffer, a held one, a late call, none) and `-injectStall`'s reading, and that the debug report keeps its event lines, prints and exits. never writes the saved settings. `make check` runs it |
+| `--self-test` | checks that the I and M keys reach every choice and shift steps them back, the key table and the menu's keys, the debug report's name rules, audio input > automatic's rules, the audio output list, retries and volume steps, capture stalls through the sound buffer with ride out sound stalls off, on and automatic (made up, nothing plays), keep capture on time's rules (its numbers, set again when lost, giving up instead of fighting the system, the thread given back when off), option + T's reasons, the refresh pick, the settings' save and load, the probe's counting (`-probe`), log where frames wait's hole verdicts on made up frames (a late command buffer, a held one, a late call, none) and `-injectStall`'s reading, colour from brightness on made-up planes and the 4:2:2 copy real frames keep, the colour position measurement on made-up pictures and its menu entries in every state, and that the debug report keeps its event lines, prints and exits. never writes the saved settings. `make check` runs it |
 | `--audio-out-test` | sets up an output unit on every audio output the way a choice does, reads it back and takes it down, never started, so nothing plays. prints and exits (test) |
 
 </details>
@@ -1618,7 +1749,12 @@ experimental and off, `genHudErase` (block matching > keep still things out of t
 picture's delay), `ratePhase` (output rate > line up with the screen's refresh), `genMulti` (output rate > apple's
 generator makes every in-between frame), `genModel` 4 (metalfx with motion vectors, macos 26), `audioCushion` (ride
 out sound stalls, 0 to 3, 4 automatic), `rtCapture` (keep capture on time under load), and `-probe` (command line only, below); and, for a log, `presentStats` (log where frames
-wait, off; on for a run with `--log` or `-frameLog` unless `-presentStats NO`). mute is not saved: every start is unmuted.
+wait, off; on for a run with `--log` or `-frameLog` unless `-presentStats NO`). new in v0.9.0, experimental and off:
+`genShiftFade` (block matching > find the shift through fades and flashes), `chromaReal` (picture > colour > real frames keep
+the source's colour detail), `chromaLuma` (colour from brightness), `chromaExact` (colour read once), `chromaSites` (colour
+position per source: its id and "cb cr" in luma pixels, -2 to 2; set from the menu, a `--set` of it is not read).
+`-chromaCb` / `-chromaCr` (command line only, for the session and every source, a negative one as `-chromaCb ' -1'`; a
+`--set` or saved `chromaCb` / `chromaCr` is not read). mute is not saved: every start is unmuted.
 `defaults delete io.github.k33bs.meyra` resets them.
 
 </details>

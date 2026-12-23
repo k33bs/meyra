@@ -12,6 +12,7 @@
 #include "capcheck.h"
 #include "common.h"
 #include "renderer.h"
+#include "sitemeasure.h"
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -332,6 +333,7 @@ public:
     std::atomic<double> dur_{1.0 / 60};
     std::atomic<double> last_{0};
     std::atomic<bool> running_{false}, audioOn_{false};
+    std::atomic<uint32_t> runsCC_{0}; // the device's running layout as last read back (colour position: macos converts others to 2vuy)
     std::string signal_;
     std::vector<id> observers_;
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
@@ -410,7 +412,7 @@ public:
             [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
                 if (!*alive) return;
                 if (granted) go();
-                else report(SourceState::Error, "Camera access was not granted. Turn it on in System Settings > Privacy & Security > Camera.");
+                else dispatch_async(q, ^{ if (*alive) report(SourceState::Error, "Camera access was not granted. Turn it on in System Settings > Privacy & Security > Camera."); });
             }];
         } else go();
         return true;
@@ -439,6 +441,7 @@ public:
             ai.why = "no microphone access: allow it in system settings > privacy & security > microphone";
             audioDev = nil;
         }
+        sitemeasure::signalChanged(); // a new session, also one started once more (watchSet): not the frames from before
         session_ = [AVCaptureSession new];
         [session_ beginConfiguration];
         NSError *e = nil;
@@ -549,13 +552,16 @@ public:
         if (!dg.early) setFormat();
         [session_ commitConfiguration];
         auto alive = alive_;
+        dispatch_queue_t q = sessionQ_; // `this` only there, behind the alive check: stop() waits for that queue, not for these
         id o1 = [NSNotificationCenter.defaultCenter addObserverForName:AVCaptureSessionRuntimeErrorNotification object:session_ queue:nil usingBlock:^(NSNotification *n) {
-            if (!*alive) return;
-            NSError *err = n.userInfo[AVCaptureSessionErrorKey];
-            report(SourceState::Error, std::string("Capture stopped: ") + (err.localizedDescription.UTF8String ?: "unknown error"));
+            dispatch_async(q, ^{
+                if (!*alive || session_ != n.object) return; // or of the session before (watchSet)
+                NSError *err = n.userInfo[AVCaptureSessionErrorKey];
+                report(SourceState::Error, std::string("Capture stopped: ") + (err.localizedDescription.UTF8String ?: "unknown error"));
+            });
         }];
         id o2 = [NSNotificationCenter.defaultCenter addObserverForName:AVCaptureDeviceWasDisconnectedNotification object:dev_ queue:nil usingBlock:^(NSNotification *) {
-            if (*alive) report(SourceState::Gone, "The capture device was disconnected.");
+            dispatch_async(q, ^{ if (*alive) report(SourceState::Gone, "The capture device was disconnected."); });
         }];
         observers_ = {o1, o2};
         [session_ startRunning];
@@ -585,6 +591,7 @@ public:
             CMVideoDimensions dm = CMVideoFormatDescriptionGetDimensions(af.formatDescription);
             f.w = dm.width; f.h = dm.height;
             f.cc = CMFormatDescriptionGetMediaSubType(af.formatDescription);
+            runsCC_ = f.cc;
         }
         f.minDur = durSec(dev_.activeVideoMinFrameDuration);
         f.maxDur = durSec(dev_.activeVideoMaxFrameDuration);
@@ -613,7 +620,7 @@ public:
             if (![dev_ lockForConfiguration:&le]) { why = std::string(", lock refused: ") + (le.localizedDescription.UTF8String ?: "no reason given"); break; }
             @try {
                 // only durations: the format stays, setting it again would restart the device's stream
-                if (set == capcheck::kSetFormat) { dev_.activeFormat = askedFmt_; setFmt = true; }
+                if (set == capcheck::kSetFormat) { dev_.activeFormat = askedFmt_; setFmt = true; sitemeasure::signalChanged(); }
                 dev_.activeVideoMinFrameDuration = askedDur_;
                 dev_.activeVideoMaxFrameDuration = askedDur_;
                 durOnly |= set == capcheck::kSetDur;
@@ -714,6 +721,10 @@ public:
         bool late = prev > 0 && now - prev > 1.5 * dur_.load();
         if (state_.exchange(1) != 1) report(SourceState::Running, signal_);
         CFRetain(pb);
+        // colour position: 2vuy that macos made from another layout of the device (not 4:2:2) is not the device's own
+        uint32_t rc = runsCC_;
+        if (rc && rc != kCVPixelFormatType_422YpCbCr8 && rc != kCVPixelFormatType_422YpCbCr8_yuvs && CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_422YpCbCr8)
+            renderer::markNotOwn(pb, 4);
         renderer::submit(pb, now, captured, late, p);
     }
 

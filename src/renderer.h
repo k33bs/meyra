@@ -130,6 +130,26 @@ bool genSizeNow(int &w, int &h); // the size apple's interpolator is handed a co
 int genFitNow();      // genFit for the source now: 0 not asked or not needed, 1 fitted, -1 over the limit and no size found
 bool detailNow();     // gendetail acts: genSmall 1 at work, the noise filter off (the shown real frames are then the raw ones it takes its detail from)
 bool deepNow();                      // apple super resolution and frame generation are taking turns right now
+int chromaRealNow();                 // chromaReal, what the last real frame was drawn from: 1 the 4:2:2 copy, 2 a 2vuy frame as it came (nothing to do), 3 a filtered picture,
+                                     // 4 the source's own 4:2:0, 5 the copy, but apple super resolution's tiles are 4:2:0 again; 0 none yet
+int cflState();                      // chromaLuma's shaders: 0 not asked for, 2 being built, 1 ready, -1 failed
+int chromaFixState();                // chromaReal's fix pass of made frames (with chromaLuma's when that is on): the same states
+bool cflNoView();                    // chromaLuma: a 2vuy frame in the last second took no rgba8 view and was read the plain way
+int compareOrigNow();                // the compare view's original half: 1 the picture as converted (chromaReal, chromaLuma in it), 2 the raw frame the plain way, 0 none yet
+int chromaSelfTest(NSString *shaderSource); // --self-test: colour from brightness and real frames' colour on made-up planes, toNV's 4:2:2 copy. prints, returns failures
+int siteSelfTest(NSString *shaderSource); // --self-test: colour position and the exact 4:2:2 read on made-up frames. prints, returns failures
+int comboSelfTest(NSString *shaderSource); // --self-test: the colour switches together (colour from brightness with colour position, the 4:2:2 copy, the fix pass). prints, returns failures
+int buildSelfTest(NSString *shaderSource); // --self-test: show()'s choice of shader build, the build not ready, another ready, the build arriving. prints, returns failures
+// colour position applies to the source's own 4:2:2 only. kind: 0 a capture device, 1 replay, 2 replay told to apply it
+// (-chromaReplay YES). markNotOwn: a 2vuy frame that is not the device's own 4:2:2 (converted here or by macos)
+void setSiteSource(int kind);
+void markNotOwn(CVPixelBufferRef pb, int why); // why: 1 an rgb signal converted here, 4 2vuy macos made from another layout of the device
+// the overlay's rows, as the last frame shown had them: 0 not set, 1 on, 2 setting up, -1 could not be set up, idle
+// 3..8 (renderer.mm show(): position 3 rgb signal, 4 4:2:0 source, 5 replay, 6 passthrough, 8 macos converted; read once 3 colour from
+// brightness in its place, 4 frames through 4:2:0, 6 passthrough, 7 no rgba8 view)
+int siteSrcOf(int kind, OSType fmt, int mark); // pure: 0 the position applies, else why not (sitePosState's reasons, by setSiteSource's kind, the format, markNotOwn's why)
+int sitePosState();
+int readOnceState();
 void fitSize(size_t dw, size_t dh, size_t W, size_t H, size_t &fw, size_t &fh); // the picture inside a drawable, as show() places it (centred)
 float hudLocked();                   // hud lock: share of the picture locked at the last count, -1 while there is none
 

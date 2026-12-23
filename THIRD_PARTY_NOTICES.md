@@ -134,8 +134,8 @@ licence, which these two are. pushfps comes with no warranty.
 ## metalgoose stability blend
 
 the rules "by motion against contrast" and "by motion against contrast, allows for dither" for still areas in
-generated frames (`genStill` 2 and 3: the `mode > 2.5` branch of `stillWeight`, lines 71-105, and the mix of the two
-real frames in `nvFix`, line 149, in `resources/Shaders.metal`) are a port to metal of `stabilityWeight` and
+generated frames (`genStill` 2 and 3: the `mode > 2.5` branch of `stillWeight`, lines 241-275, and the mix of the two
+real frames in `nvFix`, line 335, in `resources/Shaders.metal`) are a port to metal of `stabilityWeight` and
 `stabilized` in `MetalGoose/Shaders/Stability.metal` of metalgoose
 (https://github.com/Stallion77RepoOfficial/MetalGoose, compared against commit 7a96844), with the numbers of
 `MetalGoose/Core/StabilityBlend.swift`: a noise floor of 4 of 255 and a motion limit of 0.9. changed for meyra on
@@ -261,7 +261,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 `resources/ravu-lite-r3.txt` holds the trained filter table of ravu-lite r3, taken from
 `weights/ravu-lite_weights-r3.py` on the `source` branch of https://github.com/bjin/mpv-prescalers (commit
 6b9ba842a05a113a75e5a2ac3d0a7f00f21ffbae) and rewritten as plain numbers in another order by
-`tools/ravu2hash.py`. the shader that uses it (`fsHashY` in `resources/Shaders.metal`, upscale 5) is meyra's own,
+`tools/ravu2hash.py`. the shader that uses it (`fsHashY` in `src/hashstab.mm`, upscale 5) is meyra's own,
 written from the published method (raisr, romano, isidoro and milanfar, arXiv 1606.01299, and ravu-lite's
 bucket layout); no shader code from that repository is included. the weights file carries no notice of its own;
 the repository is licensed under the lgpl 3.0, and its generator `ravu-lite.py` carries this notice, which the
@@ -292,6 +292,15 @@ SPDX-License-Identifier: LGPL-3.0-or-later
   taps on rings around the pixel and keeping the average only where it is close to the pixel). no libplacebo
   code is included.
 - **frame generation** uses apple's videotoolbox low latency frame interpolation, a system framework.
+- **colour from brightness** (`cflSet`, `cflFit`, `cflNv`, `cflYuv` and the passes built with `MEYRA_CFL` in
+  `resources/Shaders.metal`) follows the method of glsl-chroma-from-luma-prediction
+  (https://github.com/Artoriuz/glsl-chroma-from-luma-prediction, mit licence, "Copyright (c) 2023 João Chrisóstomo"): per
+  pixel a least-squares fit chroma = a * luma + b over the 4x4 chroma samples without corners and over the two middle
+  rows and columns, at the pixel's own luma, mixed into the plain resample by 0.8 times the correlation to the fourth
+  power, less where the pixel's luma lies far outside its neighbours'. meyra's shader is its own, written from a
+  description of the method; no code of it is included. changed for meyra: one pass, the luma at each chroma sample made
+  the way the source's chroma is sited and toNV's 4:2:0 is made, a bilinear resample in place of its cubic one, no
+  smoothing pass, and the result held to within the samples' spread of their chroma.
 - **stabilise** (`fsStab` and the passes before it) follows the history reprojection with a neighbourhood clamp
   of temporal anti-aliasing as described by brian karis (high quality temporal supersampling, siggraph 2014), with
   motion from meyra's own block search. no code from any implementation is included.

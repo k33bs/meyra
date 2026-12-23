@@ -66,6 +66,10 @@ struct Settings {
     std::atomic<int> compare{0};         // 0 off. the original against the result: 1 left | right, 2 above / below, 3 diagonal, 4 side by side, 5 one above the other. every stage: 6 strips of the picture, 7 the same strip of each
     std::atomic<bool> overlayFull{false}; // the overlay lists every switch, not only what runs
     std::atomic<int> colour{0};          // how the picture's colours are handed to macos: 0 bt.709 (gamma 2.4 on macos 27), 1 srgb (lighter shadows), 2 the screen's own (unmanaged, most saturated)
+    std::atomic<bool> chromaReal{false}; // experimental: while frames are made, real frames keep the source's 4:2:2 colour instead of the interpolator's 4:2:0 copy (renderer.mm kFullKey)
+    std::atomic<bool> chromaLuma{false}; // experimental, colour from brightness: chroma brought to full size guided by luma (chroma from luma prediction) instead of bilinear, every frame
+    std::atomic<float> chromaCb{0}, chromaCr{0}; // experimental, colour position: where the source's cb / cr samples sit, luma pixels from the left sample of their pair (0 as the standard has it, -2 .. 2). each channel read there (renderer.mm xlib)
+    std::atomic<bool> chromaExact{false}; // experimental: 2vuy's chroma blended once, linearly, instead of by the gpu's 4:2:2 read and again (no frame generation, no noise filter)
     std::atomic<bool> keepRes{false};    // full screen keeps the window's resolution and stretches it, instead of rendering at the screen's
     std::atomic<bool> vsync{true};       // presents wait for the display. off: a few ms sooner, can tear
     std::atomic<bool> srPad{true};       // apple super resolution: mirrored padding around the tiles against ringing at the picture's edges
@@ -104,12 +108,13 @@ struct Settings {
     std::atomic<bool> hudShow{false};     // outline them on the picture
     // 2026-11-25 batch, all off = as before
     std::atomic<bool> genShift{false};    // block generator (genModel 3): the whole picture's shift is searched first and offered as a start vector (big pans)
+    std::atomic<bool> genShiftFade{false}; // block generator, with genShift: the shifts compared with the brightness difference taken out (a fade, a flash; read in blocks)
     std::atomic<bool> genDoubt{false};    // block generator: where the warp from the frame before and the one from the frame after disagree, the side that fits its surroundings is taken
     std::atomic<bool> genSmallFast{false}; // block generator: the search keeps small fast things its coarse levels lose (blocks::kSmall). not genSmall, that is the size made at
     std::atomic<bool> genFallback{false}; // block generator, any rate: where the two warped sides still disagree, the time blend (blocks::kFallback)
     std::atomic<bool> genOutline{false};  // block generator: the followed character over moving scenery keeps its outline (blocks::kStill | kBand | kBorder)
     std::atomic<bool> genHudErase{false}; // block generator: what stood still a second (a hud) is taken out of both frames before the search and put back after (blocks::kErase, read in blocks)
-    std::atomic<bool> genSharp{false};    // block generator: made frames as sharp as real ones (blocks::kCrisp | kDetail), 0.16 ms more a frame
+    std::atomic<bool> genSharp{false};    // block generator: made frames as sharp as real ones (blocks::kCrisp | kDetail), 0.2 to 0.5 ms more a frame
     std::atomic<bool> genCutGuard{false}; // block generator, output rate: across a cut or a camera whip a real frame, not a torn made one (blocks::kWhole | kNear)
     std::atomic<bool> genSides{false};    // block generator: which side to believe where something covers or uncovers, once a pair and smoothed (blocks::kSides)
     std::atomic<bool> genEdgeGuard{true}; // metalfx generator: blocks where a pan brings picture in at the left or right edge take the motion from further in (mfxgen). -genEdgeGuard 0 (hidden, command line only, never saved)

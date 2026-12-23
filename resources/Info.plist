@@ -19,6 +19,8 @@
 	<string>Meyra</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>copyright (c) 2026 k33bs. gpl-3.0-or-later</string>
 	<key>CFBundleShortVersionString</key>
 	<string>@VERSION@</string>
 	<key>CFBundleVersion</key>

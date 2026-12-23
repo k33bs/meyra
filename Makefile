@@ -12,7 +12,7 @@
 # overridden, e.g. make SIGN="Developer ID Application: ..." for a distributable build, or make OUT=/tmp/x for a
 # second build next to one that is running.
 
-VERSION   = 0.8.2
+VERSION   = 0.9.0
 BUILD     = 1
 BUNDLE_ID = io.github.k33bs.meyra
 MIN_MACOS = 14.0
@@ -53,11 +53,14 @@ $(BIN): $(OBJ)
 	@mkdir -p $(APP)/Contents/MacOS
 	$(CXX) $(ARCH) $(OBJ) $(FW) -o $@
 
-$(APP): $(BIN) resources/Info.plist resources/Shaders.metal resources/Meyra.entitlements resources/Meyra.icns resources/ravu-lite-r3.txt $(NETS) Makefile
+$(APP): $(BIN) resources/Info.plist resources/Shaders.metal resources/Meyra.entitlements resources/Meyra.icns resources/ravu-lite-r3.txt $(NETS) Makefile \
+		LICENSE THIRD_PARTY_NOTICES.md vendor/flyhigh-engine/LICENSE vendor/flyhigh-engine/NOTICE
 	@mkdir -p $(APP)/Contents/Resources
 	sed -e 's/@BUNDLE_ID@/$(BUNDLE_ID)/' -e 's/@VERSION@/$(VERSION)/' -e 's/@BUILD@/$(BUILD)/' -e 's/@MIN_MACOS@/$(MIN_MACOS)/' \
 		resources/Info.plist > $(APP)/Contents/Info.plist
-	cp resources/Shaders.metal resources/Meyra.icns resources/ravu-lite-r3.txt $(APP)/Contents/Resources/
+	cp resources/Shaders.metal resources/Meyra.icns resources/ravu-lite-r3.txt LICENSE THIRD_PARTY_NOTICES.md $(APP)/Contents/Resources/
+	cp vendor/flyhigh-engine/LICENSE $(APP)/Contents/Resources/flyhigh-engine-LICENSE
+	cp vendor/flyhigh-engine/NOTICE $(APP)/Contents/Resources/flyhigh-engine-NOTICE
 	@mkdir -p $(APP)/Contents/Resources/nets && rm -f $(APP)/Contents/Resources/nets/*.net
 	cp $(NETS) $(APP)/Contents/Resources/nets/
 	codesign --force --options runtime --entitlements resources/Meyra.entitlements --sign "$(SIGN)" $(APP)

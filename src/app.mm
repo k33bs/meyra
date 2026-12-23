@@ -28,6 +28,7 @@
 #include "probe.h"
 #include "record.h"
 #include "renderer.h"
+#include "sitemeasure.h"
 #include "source.h"
 #include "update.h"
 #include "phase.h"
@@ -202,7 +203,8 @@ static NSString *rateText() {
 struct Preset { const char *name, *what; NSDictionary *set; NSArray<NSString *> *nets; };
 static const std::vector<Preset> &presets() {
     static const std::vector<Preset> p = {
-        {"standard", "dither removal, metalfx, medium sharpening, apple's frame generation on the tick. every experiment off", @{}, nil},
+        {"standard", "a net trained on gta vi on real frames, metalfx with supersample, medium sharpening, the middle look, apple's frame generation on the tick with the soft still rule and hud lock. no dither removal",
+            @{@"deband": @NO, @"enhanceReal": @YES, @"superSample": @YES, @"look": @2, @"genStill": @1, @"hudLock": @YES}, @[@"look 6x16 perc", @"look 6x16", @"look 8x24"]},
         {"untouched", "plain passthrough: the frames as they came, nothing processed, nothing generated", @{@"passthrough": @YES}, nil},
         {"fastest", "no generated frames, light sharpening: the least delay, for when reaction time matters", @{@"frameGen": @NO, @"sharpen": @0.3}, nil},
         {"smooth", "frame generation with the soft still rule, hud lock and the better cut test: steadier huds", @{@"genStill": @1, @"hudLock": @YES, @"cutTest": @YES}, nil},
@@ -336,13 +338,14 @@ static const Tip kTips[] = {
     {"genmodel", "frame generator", "which generator makes the frames in between: apple's, a second one that is not part of meyra and runs from files you download or install yourself, block matching, which needs no files, or apple's metalfx with motion vectors"},
     {"#Frame Generator", 0, "which generator makes the frames in between: apple's, a second one that is not part of meyra and runs from files you download or install yourself, block matching, which needs no files, or apple's metalfx with motion vectors"},
     {"genshift", "shift first", "block matching: the shift of the whole picture is searched first and used as the start, for pans faster than about 160 px a frame (experimental)"},
-    {"gensmallfast", "small fast things", "block matching: small things that move fast (a character, a ball) are followed into the made frames instead of left behind or smeared, where the search used to lose them. the search takes a little longer: 2.4 to 2.7 ms a pair (experimental)"},
+    {"genshiftfade", "shift through fades", "block matching, with shift first: the shifts are compared with the brightness difference of the two frames taken out, so a fast fade or a flash no longer sends the whole picture sliding by a far, wrong shift (experimental)"},
+    {"gensmallfast", "small fast things", "block matching: small things that move fast (a character, a ball) are followed into the made frames instead of left behind or smeared, where the search used to lose them. the search takes 2.0 to 2.6 ms a pair with it (experimental)"},
     {"genoutline", "keep the followed character whole", "block matching: a still or slowly moving thing in front of moving scenery (the character the camera follows) keeps its outline, ground that only one of the two frames shows is filled from around it, and the picture's border is left alone. about 0.3 ms more a pair (experimental)"},
     {"genhuderase", "keep still things out of the search", "block matching: what has stood still for about a second (the hud, the minimap, a logo) and the hud areas you marked are taken out of both frames before the motion is searched, filled in from around, and put back after the frame is made. the scenery passing behind a hud no longer sticks to it or smears its edges. a thing that moves is never taken out. about 0.8 ms more a pair (experimental)"},
-    {"gensharp", "made frames as sharp as real ones", "block matching: the fine detail the shift loses is given back, held inside what is around each pixel so nothing rings. a slightly wrong match gets sharper too. a made frame takes 0.16 ms more (experimental)"},
+    {"gensharp", "made frames as sharp as real ones", "block matching: the fine detail the shift loses is given back, held inside what is around each pixel so nothing rings. a slightly wrong match gets sharper too. a made frame takes 0.2 to 0.5 ms more, the more moves the less (experimental)"},
     {"gencutguard", "real frame across a cut", "block matching, output rate: when most of the picture fits no motion (a cut, a camera whip), the slots show the nearer real frame instead of a made one torn between two pictures, until most fits again (experimental)"},
     {"gensides", "one side, steady", "block matching: where something covers or uncovers what is behind it, the side to show is chosen once for the pair and smoothed, so it does not turn into noise the way \"one side where frames disagree\" can. the search takes 0.4 to 0.5 ms longer a pair (experimental)"},
-    {"genfallback", "soft where the match is bad", "block matching with an output rate: where the frame before and the one after still disagree after both are moved into place, the made frame is a cross-fade of the two there. soft instead of torn edges around moving things. a made frame takes 0.65 to 0.73 ms (experimental)"},
+    {"genfallback", "soft where the match is bad", "block matching with an output rate: where the frame before and the one after still disagree after both are moved into place, the made frame is a cross-fade of the two there. soft instead of torn edges around moving things. a made frame takes 0.4 to 0.7 ms, the less moves the quicker (experimental)"},
     {"gendoubt", "one side where frames disagree", "block matching: where the frame before and the one after disagree about what moves where, the side that fits its surroundings is taken instead of a double image (experimental)"},
     {"gensmall:0", 0, "apple's interpolator gets the frames at full size: about 11 ms a frame, the sharpest generated frames"},
     {"gensmall:3", 0, "apple's interpolator gets a copy at 1536x864 and the result is scaled back up: about 7 ms instead of 11 a frame, a little softer. 1080p sources, and 1440p with fit larger sources"},
@@ -408,6 +411,14 @@ static const Tip kTips[] = {
     {"colour:1", 0, "the computer standard: lighter shadows and mid-tones than bt.709 on macos 27, easier in a bright room"},
     {"colour:2", 0, "no colour management: most saturated, and different on each screen"},
     {"colour", "colour", "how the picture's colours are handed to macos"},
+    {"chromareal", "real frames keep the source's colour detail", "while frames are generated, real frames are shown from the source's 4:2:2 colour instead of the 4:2:0 copy the interpolator is given, which has half the colour rows: finer coloured edges and text on real frames. made frames stay 4:2:0, so a fine coloured edge can differ a little between real and made frames. a filtered real frame (noise filter, a chain before the interpolator) stays as it is (experimental)"},
+    {"chromaluma", "colour from brightness", "the colour, which the source sends at half the width (and with frame generation at half the height too), is brought to full size guided by the brightness: where colour and brightness change together the colour edge follows the brightness edge, elsewhere the plain blend as before. sharper coloured edges and text, on every frame (experimental)"},
+    {"chromaexact", "colour read once", "without frame generation and the noise filter: the source's colour is blended between its samples once, instead of by the graphics chip's own 4:2:2 read and then again. finer coloured edges and text. with colour from brightness on that is used instead: it reads each sample as sent itself (experimental)"},
+    {"chromasite:0", 0, "colour samples where the standard puts them, with the left pixel of each pair"},
+    {"chromasite:1", 0, "blue-difference shown 1 pixel further left, red-difference 1 pixel further right: where they were measured on recordings from a blackmagic recorder with an xbox. colour edges otherwise sit about 1 pixel off on each side. other numbers: -chromaCb, -chromaCr at launch (a negative one with a space in front, ' -1'). kept per source; idle on an rgb signal (converted here, standard siting), a source that sends 4:2:0 and a replayed clip"},
+    {"chromameasure", "measure the colour position", "looks at the source's own frames for ten seconds or more and finds where its two colour channels sit against the brightness, to a tenth of a pixel. play something colourful that moves. while it runs this entry stops it. nothing changes until the result, an entry of its own then, is picked here; not sure changes nothing. needs the source's own 4:2:2: idle on an rgb signal, a source that sends 4:2:0 and frames macos converts (experimental)"},
+    {"chromameasure:forget", 0, "takes the measured numbers off this menu. what is set stays set"},
+    {"chromasite", "colour position", "where the source's two colour channels really sit against the brightness, each on its own (experimental)"},
     {"deband", "dither removal", "takes out the fine checker or noise pattern games add to hide banding, before upscaling and sharpening turn it into grain"},
     {"denoise", "noise filter", "apple's temporal noise filter on the real frames: averages out what flickers. about 10 ms a frame, hard to see on a clean signal"},
     {"hudlock", "hud lock", "pixels that stood still for over a second are taken from the real frame in generated ones, so a hud stays put (experimental)"},
@@ -496,7 +507,7 @@ static const Tip kTips[] = {
     {"layout", "layout", "compressed (mjpeg): the device sends jpeg pictures that the mac unpacks, a little more delay. some usb cards only reach their format's full frame rate this way. choosing one restarts the source. "
                          "a repeated frame can come unpacked a little differently: if frame generation says the source sends no repeated frames, turn on tolerant repeats (P). "
                          "if black looks dark grey (darkest about 30), the card packs video levels as full range jpeg: levels cannot undo that, uncompressed or a lower format can (experimental)"},
-    {"debugreport", 0, "copies a text about this mac, its screens, the capture devices and their formats, what runs now and the changed settings, to paste into a message to the developer. no names, serial numbers or folders"},
+    {"debugreport", 0, "copies a text about this mac, its screens, the capture devices and their formats, what runs now and the changed settings, to paste into a message to the developer. serial numbers, folders and the owner names it recognises are left out: read it first"},
     {"ain", "audio input", "where the sound is taken from. automatic looks for the card's own sound. a camera (built-in, iphone, camera or webcam in its name) gets none; "
                            "a webcam without such a word can get its microphone: choose none here if it echoes. choosing one restarts the source"},
     {"restart", "source", "stopped and started again, the levels are detected afresh"},
@@ -921,6 +932,23 @@ static int gOvlTestCut; // labels and keys that would touch what follows them (a
 static NSDictionary<NSString *, NSString *> *gOvlTestVals; // rows' longest real values, by command or by "now" name
 static CGFloat gOvlTestPt; // the size it was drawn at
 static bool gOvlTestSmall; // drawn without the switches' table
+static bool gOvlTestMeasure; // the row of a running colour position measurement in it
+
+// chromaSites with this source's colour position put in ("cb cr"). the standard is no entry. a replayed clip gets none
+// either (its id is a path). pure, for the self-test
+static NSDictionary *sitesWith(NSDictionary *was, const std::string &id, float cb, float cr) {
+    NSMutableDictionary *m = [was mutableCopy] ?: [NSMutableDictionary new];
+    if (id.empty()) return m;
+    if ((cb == 0 && cr == 0) || id.rfind("replay:", 0) == 0) [m removeObjectForKey:ns(id)];
+    else m[ns(id)] = [NSString stringWithFormat:@"%g %g", cb, cr];
+    return m;
+}
+
+// what colour position does with a source (renderer::setSiteSource): 0 a capture device's own 4:2:2 gets it, 1 a replay
+// does not, 2 a replay told to (-chromaReplay YES, for tests)
+static int siteKind(const std::string &id) {
+    return id.rfind("replay:", 0) != 0 ? 0 : [[NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain][@"chromaReplay"] boolValue] ? 2 : 1;
+}
 
 @implementation AppDelegate {
     NSWindow *_win;
@@ -930,6 +958,7 @@ static bool gOvlTestSmall; // drawn without the switches' table
     std::vector<std::string> _sourceNames; // every source started this run: the debug report scrubs their kept lines by name
     std::vector<std::string> _audioNames;  // the same for every audio input opened this run, also one that is gone since
     SourceStatus _status;
+    int _sourceRun;  // counts the starts: a status message says which one it is from
     bool _sourceAudio;
     bool _hadFrames;
     bool _goingFull; // entering full screen, or in it
@@ -976,6 +1005,11 @@ static bool gOvlTestSmall; // drawn without the switches' table
     // presentStats: the window's state as last logged, the overlap part of it, and the observers while it is on
     std::string _waitState, _waitOver;
     NSMutableArray *_waitObs;
+    int _measureWas, _measureAgain; // the colour position measurement's state as last logged, how often it began again, and when it ended
+    double _measureEnd;
+    sitemeasure::Kept _kept;       // what it found, per source
+    NSMenu *_colourMenu;
+    NSArray<NSMenuItem *> *_siteItems; // its entries for the position, in sitemeasure::entries' order
 }
 
 
@@ -1101,6 +1135,7 @@ static bool gOvlTestSmall; // drawn without the switches' table
 - (void)applicationWillTerminate:(NSNotification *)n {
     awake::stop();
     if (gSet.probe) probe::stop();
+    _measureWas = 0; // no word about a measurement on the way out
     [self stopSource];
     for (auto &l : rtcap::lines()) logLine("%s", l.c_str()); // keep capture on time: the give-back at the source's stop (the per-second log is over)
     renderer::stopThread();
@@ -1155,6 +1190,11 @@ static bool gOvlTestSmall; // drawn without the switches' table
         _source->onStatus = nullptr;
         _source.reset();
     }
+    [self measureTick]; // one that ended within the last second is kept and said
+    // said after the hint of whatever did it (A, a format, unplugged)
+    if (_measureWas == sitemeasure::kWorking) dispatch_async(dispatch_get_main_queue(), ^{ [self say:@"measuring the colour position ended: the source was stopped or started again. nothing changed"]; });
+    sitemeasure::stop();
+    _measureWas = 0;
 }
 
 - (void)startSource:(const std::string &)id persist:(BOOL)persist {
@@ -1164,6 +1204,9 @@ static bool gOvlTestSmall; // drawn without the switches' table
     liveActivity(true);
     bool same = id == _sourceId;
     _sourceId = id;
+    // colour position: this source's, and only on a capture device's own 4:2:2 (replay: only when told, for tests)
+    renderer::setSiteSource(siteKind(id));
+    [self applySite];
     _sourceName = id.rfind("replay:", 0) == 0 ? "Replay" : id;
     _sourceInfo = SourceInfo();
     for (auto &s : listSources()) if (s.id == id) { _sourceName = s.name; _sourceInfo = s; }
@@ -1180,9 +1223,13 @@ static bool gOvlTestSmall; // drawn without the switches' table
     _source = makeSource(id, [self optionsFor:id]);
     if (!_source) { [self showMessage:@"Unknown source."]; return; }
     __weak AppDelegate *weak = self;
-    _source->onStatus = [weak](const SourceStatus &st) {
+    int run = ++_sourceRun;
+    _source->onStatus = [weak, run](const SourceStatus &st) {
         SourceStatus copy = st;
-        dispatch_async(dispatch_get_main_queue(), ^{ [weak statusChanged:copy]; });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AppDelegate *a = weak;
+            if (a && a->_sourceRun == run) [a statusChanged:copy]; // not a late one of the source before
+        });
     };
     renderer::beginSource(_source->frameDuration(), same);
     if (!same && gSet.assume30) { gSet.assume30 = false; logLine("assume 30 fps: off (another source)"); } // the contributor's rule: for the session's source only
@@ -1290,6 +1337,7 @@ static bool gOvlTestSmall; // drawn without the switches' table
     if (!s.drawn) memcpy(s.did, _last.did, sizeof s.did); // nothing drawn this second (a still picture): the order line keeps what it knew
     _last = s; _lastGen = g; _lastSr = r;
     _framesLastSecond = s.in;
+    [self measureTick];
     // audio follows the picture: aim at the measured capture -> glass time of real frames
     // any rate: by glass - content time of the frames that moved content on, what the eye gets. its real frames can
     // come late or not at all
@@ -1471,7 +1519,7 @@ static bool gOvlTestSmall; // drawn without the switches' table
         return ai.off == 1 ? @"no audio input: set to none in source > audio input"
              : ai.off == 2 ? @"no audio input: no microphone access, allow it in system settings > privacy & security"
                            : @"no audio input: choose one in source > audio input";
-    return @(audio::statusLine().c_str());
+    return ns(utf8Valid(audio::statusLine())); // never nil: the debug report appends it
 }
 
 - (void)showMessage:(NSString *)m {
@@ -1651,7 +1699,7 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
     if (gSet.frameGen && !pass) {
         NSString *why = [self genWhy:s];
         int gm = framegen::model();
-        NSString *by = gm == 4 ? @", metalfx with motion vectors" : gm == 3 ? [NSString stringWithFormat:@", block matching%@%@%@%@%@%@%@%@%@", gSet.genShift ? @", shift first" : @"", gSet.genDoubt ? @", one side" : @"", gSet.genSmallFast ? @", small fast things" : @"", gSet.genFallback && renderer::rateInfo().on ? @", soft where bad" : @"", gSet.genSides ? @", one side steady" : @"", gSet.genOutline ? @", character whole" : @"", gSet.genHudErase ? blocks::erasedShare() == 0 ? @", still things out (nothing still)" : @", still things out" : @"", gSet.genCutGuard && renderer::rateInfo().on ? @", real frame at a cut" : @"", gSet.genSharp ? @", sharp" : @""]
+        NSString *by = gm == 4 ? @", metalfx with motion vectors" : gm == 3 ? [NSString stringWithFormat:@", block matching%@%@%@%@%@%@%@%@%@", gSet.genShift ? gSet.genShiftFade ? @", shift first through fades" : @", shift first" : @"", gSet.genDoubt ? @", one side" : @"", gSet.genSmallFast ? @", small fast things" : @"", gSet.genFallback && renderer::rateInfo().on ? @", soft where bad" : @"", gSet.genSides ? @", one side steady" : @"", gSet.genOutline ? @", character whole" : @"", gSet.genHudErase ? blocks::erasedShare() == 0 ? @", still things out (nothing still)" : @", still things out" : @"", gSet.genCutGuard && renderer::rateInfo().on ? @", real frame at a cut" : @"", gSet.genSharp ? @", sharp" : @""]
                      : gm ? [NSString stringWithFormat:@", second generator at %d lines", gm == 2 ? 720 : 480] : *framegen::modelNote() ? [NSString stringWithFormat:@", apple's: %s", framegen::modelNote()] : @"";
         bool rateOn = renderer::rateInfo().on; // set but not running (another picture format, starting): the usual schedule names it
         if (rateOn) by = gSet.rateBlend ? @", blend" : by;
@@ -1667,6 +1715,11 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
     if (gSet.assume30) [o addObject:renderer::assuming30() ? @"assume 30 fps active" : @"assume 30 fps idle"];
     if (gSet.repeatAlt && !renderer::assuming30()) [o addObject:renderer::repeatAltLocked() ? @"repeats by rhythm taken" : @"repeats by rhythm idle"];
     [o addObject:renderer::fullRange() ? @"levels (full range)" : @"levels (video range)"];
+    if (gSet.chromaReal && !pass) [o addObject:renderer::chromaRealNow() == 1 ? @"real frames' colour" : @"real frames' colour idle"];
+    if (gSet.chromaLuma && !pass) [o addObject:renderer::cflState() < 0 ? @"colour from brightness idle: could not be set up" : renderer::cflState() != 1 ? @"colour from brightness setting up" : @"colour from brightness"];
+    if ((gSet.chromaCb != 0 || gSet.chromaCr != 0) && !pass) [o addObject:renderer::sitePosState() == 1 ? @"colour position" : @"colour position idle"];
+    if (std::string m = sitemeasure::text(sitemeasure::now()); !m.empty()) [o addObject:[@"colour position " stringByAppendingString:ns(m)]];
+    if (gSet.chromaExact && !pass) [o addObject:renderer::readOnceState() == 1 ? @"colour read once" : @"colour read once idle"];
     bool anyNet = did(kDidPreE) || did(kDidE0) || did(kDidE1) || did(kDidE2);
     if (did(kDidE1)) [o addObject:net];
     if (did(kDidD)) [o addObject:@"dither removal"];
@@ -1982,9 +2035,40 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
         int stretchSt = !gSet.sideStretch ? kOff : gSet.passthrough || gSet.compare || stR <= 1.001f ? kIdle : kOn;
         int stretchV = gSet.sideStretch;
         NSString *stretchW = stretchV == 1 ? @"a third" : stretchV == 2 ? @"two thirds" : @"to fill";
+        // the two colour switches: their rows only while each is on, the table as before them otherwise
+        // compare view: its original half is copied from the picture as converted (1, both switches in it) or drawn plain
+        int cr = renderer::chromaRealNow(), cmpO = gSet.compare >= 1 && gSet.compare <= 5 ? renderer::compareOrigNow() : 0, cs = renderer::cflState();
+        int chromaRealSt = !gSet.chromaReal ? kOff : !gSet.passthrough && cr == 1 ? kOn : kIdle;
+        int fx = renderer::chromaFixState(); // made frames' real pixels from the copy need a build of their own; until then from 4:2:0
+        NSString *chromaRealW = chromaRealSt == kOff ? @"off" : chromaRealSt == kOn ? (fx == 2 ? @"on, setting up for made frames" : fx < 0 ? @"on, made frames take 4:2:0 (could not be set up, the log says why)"
+                                                                                     : cmpO == 1 ? @"on, in both halves of the compare view" : @"on")
+                              : gSet.passthrough ? @"idle: passthrough" : cr == 2 ? @"idle: real frames go up as they came" : cr == 3 ? @"idle: real frames are filtered first"
+                              : cr == 4 ? @"idle: the source sends 4:2:0 itself" : cr == 5 ? @"idle: apple super resolution makes 4:2:0 tiles of it" : @"idle";
+        int cflSt = !gSet.chromaLuma ? kOff : gSet.passthrough || cs != 1 ? kIdle : kOn;
+        NSString *cflW = cflSt == kOff ? @"off" : gSet.passthrough ? @"idle: passthrough" : cs < 0 ? @"idle: could not be set up, the log says why" : cs != 1 ? @"idle: setting up"
+                       : renderer::cflNoView() ? @"on, not on frames shown as they came (they take no rgba8 view)" : cmpO == 1 ? @"on, in both halves of the compare view"
+                       : cmpO == 2 ? @"on, not in the compare view's original half" : dup == 2 ? @"on, apple super resolution makes 4:2:0 tiles after it"
+                       : gSet.chromaExact && renderer::readOnceState() == 3 ? @"on, in place of colour read once" : @"on";
+        // colour position and read once: their rows only while set, with why they are idle
+        int ps = renderer::sitePosState(), es = renderer::readOnceState();
+        int posSt = gSet.chromaCb == 0 && gSet.chromaCr == 0 ? kOff : ps == 1 ? kOn : kIdle;
+        NSString *posW = posSt == kOff ? @"off" : [NSString stringWithFormat:@"%@, blue %+.2f red %+.2f", ps == 1 ? @"on" : ps == 2 || ps == 0 ? @"idle: setting up" : ps < 0 ? @"idle: could not be set up, the log says why"
+                                                   : ps == 3 ? @"idle: rgb signal, converted here" : ps == 4 ? @"idle: the source sends 4:2:0" : ps == 5 ? @"idle: replay (-chromaReplay YES applies it)"
+                                                   : ps == 8 ? @"idle: macos converts the device's own layout" : @"idle: passthrough",
+                                                   gSet.chromaCb.load(), gSet.chromaCr.load()];
+        // the measurement: its row only while there is something to say
+        sitemeasure::Result ms = sitemeasure::now();
+        int msSt = ms.state == sitemeasure::kNone && !gOvlTestMeasure ? kOff : ms.state == sitemeasure::kWorking ? kOn : ms.state == sitemeasure::kSure ? kPick : kIdle;
+        NSString *msW = ns(sitemeasure::offerText(ms, {gSet.chromaCb, gSet.chromaCr}, siteKind(_sourceId), gSet.passthrough));
+        int exSt = !gSet.chromaExact ? kOff : es == 1 ? kOn : kIdle;
+        NSString *exW = exSt == kOff ? @"off" : es == 1 ? @"on" : es == 2 || es == 0 ? @"idle: setting up" : es < 0 ? @"idle: could not be set up, the log says why"
+                      : es == 3 ? @"idle: colour from brightness reads each sample itself" : es == 4 ? @"idle: 4:2:0 frames (a 4:2:0 source, generation, filter)"
+                      : es == 7 ? @"idle: the source's frames take no rgba8 view" : @"idle: passthrough";
         std::vector<Row> pic = {
             {kHead, nil, @"colour", nil, nil},
             {kPick, @"R", @"levels", lv, @"levels"}, {kPick, @"C", @"colour", gSet.colour == 1 ? @"srgb" : gSet.colour == 2 ? @"screen's own" : @"bt.709", @"colour"},
+            {posSt, @"", @" colour position", posW, @"chromasite"}, {msSt, @"", @" position, measured", msW, @"chromameasure"}, {exSt, @"", @" colour read once", exW, @"chromaexact"},
+            {chromaRealSt, @"", @" real frames' colour", chromaRealW, @"chromareal"}, {cflSt, @"", @" colour from brightness", cflW, @"chromaluma"},
             {kGap, nil, nil, nil, nil}, {kHead, nil, @"cleaning", nil, nil},
             {sw(effDeband()), @"B", @"dither removal", oo(effDeband()), @"deband"},
             {noiseSt, @"D", @"noise filter", noiseSt == kOn ? [NSString stringWithFormat:@"on, %.0f ms", _noiseMs] : word(noiseSt), @"denoise"},
@@ -2002,15 +2086,22 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
             {stretchSt, @"", @"side stretch", stretchSt == kOff ? @"off" : stretchSt == kIdle ? [stretchW stringByAppendingString:@", idle"] : stretchW, @"sidestretch"},
             {kGap, nil, nil, nil, nil}, {kHead, nil, @"bypass", nil, nil},
             {sw(gSet.passthrough), @"Z", @"plain passthrough", oo(gSet.passthrough), @"passthrough"}};
+        pic.erase(std::remove_if(pic.begin(), pic.end(), [](const Row &r) { return (!gSet.chromaReal && [r.cmd isEqual:@"chromareal"]) || (!gSet.chromaLuma && [r.cmd isEqual:@"chromaluma"])
+                                                                               || (gSet.chromaCb == 0 && gSet.chromaCr == 0 && [r.cmd isEqual:@"chromasite"]) || (r.st == kOff && [r.cmd isEqual:@"chromameasure"]) || (!gSet.chromaExact && [r.cmd isEqual:@"chromaexact"]); }), pic.end());
         if (half || enSub.length) for (size_t i = 0; i < pic.size(); i++) if ([pic[i].cmd isEqual:@"enhance"]) {
             pic.insert(pic.begin() + i + 1, {kPick, @"", enSub.length ? @" trained on" : @" precision", !enSub.length ? @"half" : half ? @"gta6, half" : enSub, nil});
             break;
         }
+        // through fades: on once its kernel is there (made in the background on first use), else why not
+        int fadeK = gSet.genShift && blk(gSet.genShiftFade) == kOn ? blocks::shiftFadeState() : 2;
         std::vector<Row> mot = {
             {kHead, nil, @"frame generation", nil, nil},
             {genSt, @"G", @"frame generation", genSt == kOn ? [NSString stringWithFormat:@"on, %.0f ms each", g.n ? g.sumMs / g.n : 0] : word(genSt), @"framegen"},
             {gmSet && !gmNow ? kIdle : kPick, @"I", @" generator", (gmSet == 1 || gmSet == 2) && !flyhigh::complete() ? (flyhigh::downloading() ? @"downloading" : @"⏎ downloads it") : gmSet && !gmNow ? [gm stringByAppendingString:@", idle"] : gm, @"genmodel"},
-            {blk(gSet.genShift), @"", @" shift first", oo(gSet.genShift), @"genshift"}, {blk(gSet.genDoubt), @"", @" one side", oo(gSet.genDoubt), @"gendoubt"},
+            {blk(gSet.genShift), @"", @" shift first", oo(gSet.genShift), @"genshift"},
+            {!gSet.genShift || fadeK != 2 ? kIdle : blk(gSet.genShiftFade), @"", @"  through fades", !gSet.genShift ? @"idle: needs shift first" : fadeK == 3 ? @"idle: could not be set up, the log says why"
+                                                                                       : fadeK != 2 ? @"idle: setting up" : oo(gSet.genShiftFade), @"genshiftfade"},
+            {blk(gSet.genDoubt), @"", @" one side", oo(gSet.genDoubt), @"gendoubt"},
             {blk(gSet.genSmallFast), @"", @" small fast things", oo(gSet.genSmallFast), @"gensmallfast"}, {blkR(gSet.genFallback), @"", @" soft where bad", ooR(gSet.genFallback), @"genfallback"},
             {blk(gSet.genSides), @"", @" one side, steady", oo(gSet.genSides), @"gensides"},
             {blk(gSet.genOutline), @"", @" character whole", oo(gSet.genOutline), @"genoutline"},
@@ -2063,8 +2154,10 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
             {kPick, @"↑ ↓", @" volume", gSet.audioMute ? [NSString stringWithFormat:@"muted (%d %%)", audioout::percent(gSet.audioVol)] : [NSString stringWithFormat:@"%d %%", audioout::percent(gSet.audioVol)], @"volume"},
             {sw(gSet.audioMute), @"\\", @"mute", oo(gSet.audioMute), @"audiomute"},
             {kPick, @"", @" output", audio::outputState() == 4 ? @"nothing plays" : audio::outputState() == 5 ? @"the new one did not start, the old one plays on" : gSet.audioOut.empty() ? @"automatic" : audio::outputState() == 2 ? @"not connected" : audio::outputState() == 3 ? @"did not start" : @"chosen", @"audioout"}};
-        // the two session switches' rows only while each is on (off: not worked out, left out): the table is as before them
-        mot.erase(std::remove_if(mot.begin(), mot.end(), [](const Row &r) { return (!gSet.assume30 && [r.cmd isEqual:@"assume30"]) || (!gSet.repeatAlt && [r.cmd isEqual:@"repeatalt"]); }), mot.end());
+        // the two session switches' rows only while each is on (off: not worked out, left out): the table is as before them.
+        // shift through fades' the same
+        mot.erase(std::remove_if(mot.begin(), mot.end(), [](const Row &r) { return (!gSet.assume30 && [r.cmd isEqual:@"assume30"]) || (!gSet.repeatAlt && [r.cmd isEqual:@"repeatalt"])
+                                                                               || (!gSet.genShiftFade && [r.cmd isEqual:@"genshiftfade"]); }), mot.end());
         NSString *aud = [self soundText].lowercaseString;
         std::vector<Row> inf = {
             {kHead, nil, @"now", nil, nil},
@@ -2265,7 +2358,7 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
         @"genfit": @"idle: no size apple's generator takes is near this picture's shape and at least half its size",
         @"genmulti": @"idle: this source is over 1536×864 and generate at cannot make it smaller",
         @"gensmall": @"1536×864, idle: this source runs at the fitted 1920×1080",
-        @"genhuderase": @"idle: could not be set up, the log says why",
+        @"genhuderase": @"idle: could not be set up, the log says why", @"genshiftfade": @"idle: could not be set up, the log says why",
         @"audioout": @"the new one did not start, the old one plays on",
         @"rtcapture": @"not holding: the system took it back, the thread ran too long",
         @"schedule": @"by the output rate",
@@ -2273,6 +2366,8 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
         @"rateyield": @"idle: output rate off on the early schedule (not in turns), or times",
         @"rateevenlate": @"on, mostly real frames: this generator makes only the middle",
         @"stabilise": @"idle: steps aside while frames are made",
+        @"chromareal": @"on, made frames take 4:2:0 (could not be set up, the log says why)", @"chromaluma": @"on, not on frames shown as they came (they take no rgba8 view)",
+        @"chromasite": @"idle: macos converts the device's own layout, blue -0.25 red +0.75", @"chromameasure": @"not sure: not the same across the picture (the game's own shift?)", @"chromaexact": @"idle: 4:2:0 frames (a 4:2:0 source, generation, filter)",
         @"gendetail": @"on, 9999 small, idle while every in-between makes quarters",
         @"source": @"UltraStudio Recorder 3G (Blackmagic driver)",
         @"signal": @"1920x1080 @ 59.94, the signal as the card reports it",
@@ -2289,9 +2384,10 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
                                                                         {"3440x1440-fullscreen-stretched", 3440, 1440, 1, true}, {"1920x1080-2x", 1920, 1080, 2, false},
                                                                         {"2704x1520-2x-builtin", 2704, 1520, 2, true}};
     int bad = 0;
-    // twice: the session switches off (their rows left out, the table as before them), then on
+    // twice: the session switches and shift through fades off (their rows left out, the table as before them), then on
     for (int pass = 0; pass < 2; pass++) for (auto &z : zs) {
-        gSet.assume30 = gSet.repeatAlt = pass;
+        gSet.assume30 = gSet.repeatAlt = gSet.genShiftFade = gSet.chromaReal = gSet.chromaLuma = gSet.chromaExact = pass;
+        gSet.chromaCb = pass ? -0.25f : 0; gSet.chromaCr = pass ? 0.75f : 0; gOvlTestMeasure = pass;
         gOvlTestW = z.w; gOvlTestH = z.h; gOvlTestScale = z.sc; gOvlTestCut = 0; gOvlTestSize = NSZeroSize; _ovlPt = 0;
         gOvlTestPng = dir ? [NSString stringWithFormat:@"%s/overlay-%s%s.png", dir, z.n, pass ? "-session-switches" : ""] : nil;
         [self updateOverlay:s gen:g sr:r];
@@ -2302,7 +2398,8 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
                gOvlTestSize.width, gOvlTestSize.height, roomW, room, gOvlTestPt, gOvlTestSmall ? ", the switches left out" : "", gOvlTestCut);
         bad += !ok;
     }
-    gSet.assume30 = gSet.repeatAlt = false;
+    gSet.assume30 = gSet.repeatAlt = gOvlTestMeasure = false;
+    gSet.chromaCb = gSet.chromaCr = 0;
     { // the cost: a window where it fits only smaller, once with the size to find, then as each second goes on
         gOvlTestW = 1280; gOvlTestH = 720; gOvlTestScale = 1; gOvlTestPng = nil; _ovlPt = 0;
         double t0 = nowSec();
@@ -2314,6 +2411,71 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
         printf("note overlay at 1280x720: %.1f ms to find its size, then %.1f ms an update (kept at %.2f pt)\n", first * 1000, each * 1000, _ovlPt);
     }
     gOvlTestW = 0; gOvlTestPng = nil; gOvlTestVals = nil; _ovlPt = 0;
+    return bad;
+}
+
+// --self-test: colour position's commands on the menu as built, without a source (nothing is saved for none)
+- (int)siteTest {
+    int bad = 0;
+    auto check = [&](const char *what, bool ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; };
+    float cb = gSet.chromaCb, cr = gSet.chromaCr;
+    bool was = gSet.passthrough;
+    NSDictionary *ad = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain];
+    gSet.chromaCb = gSet.chromaCr = 0; gSet.passthrough = false;
+    NSMenu *m = [NSMenu new];
+    _colourMenu = m;
+    [self addSiteItems:m];
+    // as the open menu: filled, then validated. x ticked, . not, - hidden; greyed: X and :
+    auto look = [&] {
+        [self menuNeedsUpdate:m];
+        std::string t;
+        for (NSMenuItem *i in m.itemArray) { bool en = [self validateMenuItem:i], on = i.state == NSControlStateValueOn; t += i.hidden ? '-' : on ? (en ? 'x' : 'X') : en ? '.' : ':'; }
+        return t;
+    };
+    auto click = [&](int e) { [self menuAction:m.itemArray[e]]; };
+    bool ok = look() == "x.--:-"; // no source: nothing to measure
+    sitemeasure::Result r;
+    r.state = sitemeasure::kSure; r.cb = -1; r.cr = 0.9f;
+    _kept.ended(_sourceId, r);
+    ok &= look() == "x..-:.";
+    click(sitemeasure::kEMeasured);
+    ok &= gSet.chromaCb == -1 && gSet.chromaCr == 0.9f && look() == "..x-:-" && [_hint hasPrefix:@"colour position: blue -1.00, red +0.90 "];
+    click(sitemeasure::kEStandard);
+    ok &= gSet.chromaCb == 0 && gSet.chromaCr == 0 && look() == "x..-:." && [_hint hasPrefix:@"colour position: standard "];
+    click(sitemeasure::kEMeasured);
+    ok &= gSet.chromaCr == 0.9f && look() == "..x-:-";
+    check("colour position: measured, standard, measured by the menu's own commands: the numbers stay, the ticks and the hint follow", ok);
+    r.cr = 1;
+    NSMenuItem *open = m.itemArray[sitemeasure::kEMeasured]; // the menu is open while another result comes in: title, tick and click stay together
+    _kept.ended(_sourceId, r);
+    ok = [open.title hasSuffix:@"Red +0.9)"] && [self validateMenuItem:open] && open.state == NSControlStateValueOn;
+    click(sitemeasure::kEMeasured);
+    ok &= gSet.chromaCr == 0.9f && look() == "...x:.";
+    click(sitemeasure::kEForget);
+    // run with -chromaCb / -chromaCr: what is set counts as theirs, ticked in its own entry and not as measured
+    const bool args = ad[@"chromaCb"] || ad[@"chromaCr"];
+    const std::string left = args ? "..-x" : "..x-";
+    ok &= gSet.chromaCr == 0.9f && look() == left + ":-";
+    check("colour position: a click sets what the title said, a new result can be forgotten and what is set stays", ok);
+    sitemeasure::start(); // running, with plain passthrough on: it can still be stopped
+    _measureWas = sitemeasure::kWorking;
+    gSet.passthrough = true;
+    ok = look() == (args ? "::-X.-" : "::X-.-") && [m.itemArray[sitemeasure::kEMeasure].title hasSuffix:@"Stop Measuring"];
+    click(sitemeasure::kEMeasure);
+    ok &= !sitemeasure::running() && !_measureWas && look() == (args ? "::-X:-" : "::X-:-") && [_hint hasSuffix:@"stopped, nothing changed"];
+    check("colour position: a running measurement can be stopped with plain passthrough on", ok);
+    gSet.passthrough = false;
+    sitemeasure::start(); // the source goes while it runs
+    _measureWas = sitemeasure::kWorking;
+    _hint = nil;
+    [self stopSource];
+    ok = !sitemeasure::running() && !_measureWas && !_hint;
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false); // its word comes after the hint of what stopped the source
+    ok &= [_hint hasPrefix:@"measuring the colour position ended"] && look() == left + ":-";
+    check("colour position: a source that stops or starts again while it is measured says so, the numbers measured before stay", ok);
+    check("colour position: a replay is one that no position changes, a capture device is not", siteKind("avf:one") == 0 && (ad[@"chromaReplay"] || siteKind("replay:/clips/a") == 1));
+    _colourMenu = nil; _siteItems = nil; _hint = nil;
+    gSet.chromaCb = cb; gSet.chromaCr = cr; gSet.passthrough = was;
     return bad;
 }
 
@@ -2473,6 +2635,7 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     else if ([c isEqual:@"ratephase"]) { gSet.ratePhase = !gSet.ratePhase; settingsSave("ratePhase"); }
     else if ([c isEqual:@"rateenhancemade"]) { gSet.rateEnhanceMade = !gSet.rateEnhanceMade; settingsSave("rateEnhanceMade"); }
     else if ([c isEqual:@"genshift"]) { gSet.genShift = !gSet.genShift; settingsSave("genShift"); }
+    else if ([c isEqual:@"genshiftfade"]) { gSet.genShiftFade = !gSet.genShiftFade; settingsSave("genShiftFade"); }
     else if ([c isEqual:@"gendoubt"]) { gSet.genDoubt = !gSet.genDoubt; settingsSave("genDoubt"); }
     else if ([c isEqual:@"gensmallfast"]) { gSet.genSmallFast = !gSet.genSmallFast; settingsSave("genSmallFast"); }
     else if ([c isEqual:@"gendetail"] && arg) brief = [self detailKey];
@@ -2531,6 +2694,17 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     else if ([c isEqual:@"ptstime"]) { gSet.ptsTime = !gSet.ptsTime; settingsSave("ptsTime"); }
     else if ([c isEqual:@"repeatroll"]) { gSet.repeatRoll = !gSet.repeatRoll; settingsSave("repeatRoll"); }
     else if ([c isEqual:@"stabilise"]) { gSet.stabilise = !gSet.stabilise; settingsSave("stabilise"); }
+    else if ([c isEqual:@"chromareal"]) { gSet.chromaReal = !gSet.chromaReal; settingsSave("chromaReal"); }
+    else if ([c isEqual:@"chromaluma"]) { gSet.chromaLuma = !gSet.chromaLuma; settingsSave("chromaLuma"); }
+    else if ([c isEqual:@"chromaexact"]) { gSet.chromaExact = !gSet.chromaExact; settingsSave("chromaExact"); }
+    else if ([c isEqual:@"chromasite"]) { // 0 the standard, 1 the preset, "cb cr" the measured numbers. a result stays on offer, so they can be compared
+        [self measureTick]; // one that ended within the last second is not lost
+        sitemeasure::Pos p = sitemeasure::posOf(arg.UTF8String);
+        const sitemeasure::Pos *k = _kept.of(_sourceId);
+        if (sitemeasure::saves(p, {gSet.chromaCb, gSet.chromaCr}, k)) [self setSite:p.cb cr:p.cr how:k && p == *k ? "measured" : "menu"];
+        if (k && p == *k && !sitemeasure::running()) { sitemeasure::stop(); _measureWas = 0; } // in use: its overlay row goes, the menu keeps the numbers
+    }
+    else if ([c isEqual:@"chromameasure"]) { brief = [self measureSite:arg]; if (!brief) return; }
     else if ([c isEqual:@"grain"]) { gSet.grain = fminf(1, fmaxf(0, arg.floatValue)); settingsSave("grain"); }
     else if ([c isEqual:@"sidefill"]) { gSet.sideFill = arg ? arg.intValue : gSet.sideFill ? 0 : 2; clampSide(); settingsSave("sideFill"); }
     else if ([c isEqual:@"sidedim"]) { if (arg.length) { gSet.sideDim = arg.floatValue; clampSide(); settingsSave("sideDim"); } }
@@ -2586,6 +2760,7 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     }
     else if ([c isEqual:@"ain"]) [self setPerSource:@"audioInputs" value:arg];
     else if ([c isEqual:@"restart"]) { // a deliberate restart also forgets the detected levels
+        [self measureTick]; // one that ended within the last second is kept under this source's id, not none
         std::string id = _sourceId;
         _sourceId.clear();
         if (!id.empty()) [self startSource:id persist:NO];
@@ -2666,9 +2841,10 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
 }
 
 // a hint line of its own. stays while the overlay is up, else for 6 seconds
-- (void)say:(NSString *)t {
+- (void)say:(NSString *)t { [self say:t for:6]; }
+- (void)say:(NSString *)t for:(double)sec {
     _hint = t;
-    double keep = gSet.overlay ? 1e12 : 6;
+    double keep = gSet.overlay ? 1e12 : sec;
     _hintUntil = nowSec() + keep;
     logLine("hint: %s", t.UTF8String);
     if (keep < 100) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(keep * 1.01 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -2683,7 +2859,8 @@ static NSArray<NSString *> *presetKeys() {
     return @[@"passthrough", @"deband", @"upscale", @"sharpen", @"enhance", @"enhanceAt", @"enhanceReal", @"enhanceHold", @"superSample", @"denoise", @"frameGen", @"early",
              @"genSmall", @"genStill", @"genModel", @"hudLock", @"cutTest", @"repeatTol", @"ptsTime", @"vsync", @"netHalf", @"genDeadline", @"genLateNext", @"look", @"enhanceDown", @"srWithGen", @"srPad",
              @"genShift", @"genDoubt", @"repeatRoll", @"grain", @"stabilise", @"rate", @"rateNum", @"rateBlend", @"genMulti",
-             @"genSmallFast", @"genFallback", @"genSides", @"genOutline", @"genHudErase", @"genCutGuard", @"genSharp", @"rateSnap", @"rateCushion", @"rateEvenLate", @"rateEnhanceMade", @"genDetail", @"genTrust", @"rateCatchUp", @"rateYield", @"ratePhase", @"genFit"];
+             @"genSmallFast", @"genFallback", @"genSides", @"genOutline", @"genHudErase", @"genCutGuard", @"genSharp", @"rateSnap", @"rateCushion", @"rateEvenLate", @"rateEnhanceMade", @"genDetail", @"genTrust", @"rateCatchUp", @"rateYield", @"ratePhase", @"genFit",
+             @"genShiftFade"];
 }
 // what those are set to right now, as the running state has them (a command line's -key value included)
 static NSDictionary *presetNow() {
@@ -2699,7 +2876,8 @@ static NSDictionary *presetNow() {
              @"genSmallFast": @((bool)gSet.genSmallFast), @"genFallback": @((bool)gSet.genFallback), @"genSides": @((bool)gSet.genSides), @"genOutline": @((bool)gSet.genOutline), @"genHudErase": @((bool)gSet.genHudErase),
              @"genCutGuard": @((bool)gSet.genCutGuard), @"genSharp": @((bool)gSet.genSharp), @"rateSnap": @(round(gSet.rateSnap * 1000) / 1000), @"rateCushion": @(gSet.rateCushion.load()),
              @"rateEvenLate": @((bool)gSet.rateEvenLate), @"rateEnhanceMade": @((bool)gSet.rateEnhanceMade), @"genDetail": @((bool)gSet.genDetail), @"genTrust": @((bool)gSet.genTrust),
-             @"rateCatchUp": @((bool)gSet.rateCatchUp), @"rateYield": @((bool)gSet.rateYield), @"ratePhase": @((bool)gSet.ratePhase), @"genFit": @((bool)gSet.genFit)};
+             @"rateCatchUp": @((bool)gSet.rateCatchUp), @"rateYield": @((bool)gSet.rateYield), @"ratePhase": @((bool)gSet.ratePhase), @"genFit": @((bool)gSet.genFit),
+             @"genShiftFade": @((bool)gSet.genShiftFade)};
 }
 // the plain base every preset starts from, the same keys as presetKeys and presetNow (--self-test checks)
 static NSDictionary *presetBase() {
@@ -2708,7 +2886,8 @@ static NSDictionary *presetBase() {
              @"cutTest": @NO, @"repeatTol": @NO, @"ptsTime": @NO, @"vsync": @YES, @"netHalf": @NO, @"genDeadline": @0, @"genLateNext": @NO, @"look": @0, @"enhanceDown": @0, @"srWithGen": @YES, @"srPad": @YES,
              @"genShift": @NO, @"genDoubt": @NO, @"repeatRoll": @NO, @"grain": @0, @"stabilise": @NO, @"rate": @0, @"rateNum": @0, @"rateBlend": @NO, @"genMulti": @NO,
              @"genSmallFast": @NO, @"genFallback": @NO, @"genSides": @NO, @"genOutline": @NO, @"genHudErase": @NO, @"genCutGuard": @NO, @"genSharp": @NO,
-             @"rateSnap": @0.1, @"rateCushion": @0, @"rateEvenLate": @NO, @"rateEnhanceMade": @NO, @"genDetail": @NO, @"genTrust": @NO, @"rateCatchUp": @NO, @"rateYield": @NO, @"ratePhase": @NO, @"genFit": @YES};
+             @"rateSnap": @0.1, @"rateCushion": @0, @"rateEvenLate": @NO, @"rateEnhanceMade": @NO, @"genDetail": @NO, @"genTrust": @NO, @"rateCatchUp": @NO, @"rateYield": @NO, @"ratePhase": @NO, @"genFit": @YES,
+             @"genShiftFade": @NO};
 }
 // --self-test: the switches a set of preset values turns on that would sit idle by the settings alone (the screen, the
 // source and the gpu decide the rest, and only a run shows those). netScale: the chosen net's (enhance, or the preset's
@@ -2739,8 +2918,9 @@ static NSArray<NSString *> *presetGates(NSDictionary *v, int netScale) {
     if (b(@"genTrust") && !b(@"genDetail")) [o addObject:@"genTrust: needs genDetail"];
     if (rr && (b(@"early") || i(@"genDeadline") || b(@"genLateNext"))) [o addObject:@"early / genDeadline / genLateNext: the output rate decides"];
     if (!rr && i(@"genDeadline") && !b(@"early")) [o addObject:@"genDeadline: needs the early schedule"];
-    for (NSString *k in @[@"genShift", @"genDoubt", @"genSmallFast", @"genSides", @"genOutline", @"genHudErase", @"genSharp", @"genFallback", @"genCutGuard"])
+    for (NSString *k in @[@"genShift", @"genDoubt", @"genSmallFast", @"genSides", @"genOutline", @"genHudErase", @"genSharp", @"genFallback", @"genCutGuard", @"genShiftFade"])
         if (b(k) && (gm != 3 || (([k isEqual:@"genFallback"] || [k isEqual:@"genCutGuard"]) && !rr))) [o addObject:[k stringByAppendingString:@": block matching only"]];
+    if (b(@"genShiftFade") && gm == 3 && !b(@"genShift")) [o addObject:@"genShiftFade: needs genShift"];
     if ((b(@"enhanceReal") || b(@"enhanceHold") || b(@"netHalf")) && !net) [o addObject:@"enhanceReal / enhanceHold / netHalf: no net"];
     if (b(@"superSample") && net && netScale == 2) [o addObject:@"superSample: idle with a 2x enhance net"];
     if (b(@"stabilise") && rr) [o addObject:@"stabilise: steps aside while made frames go up"];
@@ -2880,6 +3060,7 @@ static NSString *greyWhy(NSString *b) {
     NSString *b = [c stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"+-"]], *state = nil, *key = c;
     auto valued = [&](int v, NSString *name) { key = [NSString stringWithFormat:@"%@:%d", b, v]; state = name; };
     if ([c isEqual:@"overlay-"]) key = b; // shift + h: the same line as h
+    if ([b isEqual:@"chromasite"]) state = ns(sitemeasure::setText({gSet.chromaCb, gSet.chromaCr}, siteKind(_sourceId)));
     if ([b isEqual:@"genstill"]) valued(gSet.genStill, kStill[gSet.genStill % 5]);
     else if ([b isEqual:@"genmodel"]) {
         static NSString *const kGen[] = {@"apple's", @"second generator, 480 lines", @"second generator, 720 lines", @"block matching", @"metalfx with motion vectors"};
@@ -2996,6 +3177,7 @@ static NSString *greyWhy(NSString *b) {
 }
 
 - (void)installUpdate:(const update::Release &)r {
+    if (_updating) return; // two offers can be open (the launch check's sheet and one asked for): one install at a time
     _updating = true;
     NSString *sub = _win.subtitle;
     _win.subtitle = @"Downloading update…";
@@ -3031,6 +3213,71 @@ static NSString *greyWhy(NSString *b) {
     if (!_sourceId.empty()) [self startSource:_sourceId persist:NO];
 }
 
+// colour position is the source's: kept per source id in chromaSites ("cb cr"), standard for one never set. -chromaCb /
+// -chromaCr at launch hold for the session, whatever the source
+- (void)applySite {
+    NSDictionary *ad = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain];
+    float cb = gSet.chromaCb, cr = gSet.chromaCr;
+    if (ad[@"chromaCb"] || ad[@"chromaCr"]) { logLine("colour position: blue %+.2f red %+.2f for %s (launch argument)", cb, cr, _sourceId.c_str()); return; } // settingsLoad has them
+    NSArray *v = [[[NSUserDefaults.standardUserDefaults dictionaryForKey:@"chromaSites"][ns(_sourceId)] description] componentsSeparatedByString:@" "];
+    gSet.chromaCb = v.count == 2 ? (float)fmin(2, fmax(-2, [v[0] doubleValue])) : 0;
+    gSet.chromaCr = v.count == 2 ? (float)fmin(2, fmax(-2, [v[1] doubleValue])) : 0;
+    _kept.loaded(_sourceId, {gSet.chromaCb, gSet.chromaCr}); // measured in an earlier run: on offer again
+    if (gSet.chromaCb != cb || gSet.chromaCr != cr) logLine("colour position: blue %+.2f red %+.2f for %s (%s)", gSet.chromaCb.load(), gSet.chromaCr.load(), _sourceId.c_str(), v.count == 2 ? "saved" : "none saved, standard");
+}
+- (void)setSite:(float)cb cr:(float)cr how:(const char *)how {
+    bool replay = _sourceId.rfind("replay:", 0) == 0;
+    if (gSet.chromaCb != cb || gSet.chromaCr != cr) logLine("colour position: blue %+.2f red %+.2f for %s (%s%s)", cb, cr, _sourceId.c_str(), how, replay ? ", a replay: not saved" : "");
+    gSet.chromaCb = cb; gSet.chromaCr = cr;
+    if (_sourceId.empty()) return;
+    NSDictionary *m = sitesWith([NSUserDefaults.standardUserDefaults dictionaryForKey:@"chromaSites"], _sourceId, cb, cr);
+    if (m.count) [NSUserDefaults.standardUserDefaults setObject:m forKey:@"chromaSites"];
+    else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"chromaSites"];
+}
+// measure this source, stop, forget. returns a short line to show, nil when there is none (or it was said here)
+- (NSString *)measureSite:(NSString *)what {
+    [self measureTick];
+    if ([what isEqual:@"forget"]) {
+        NSDictionary *ad = [NSUserDefaults.standardUserDefaults volatileDomainForName:NSArgumentDomain];
+        _kept.forget(_sourceId, {gSet.chromaCb, gSet.chromaCr}, ad[@"chromaCb"] || ad[@"chromaCr"]);
+        if (!sitemeasure::running()) { sitemeasure::stop(); _measureWas = 0; }
+        return @"colour position: the measured numbers are forgotten, what is set stays";
+    }
+    if ([what isEqual:@"stop"]) {
+        if (!sitemeasure::running()) return nil; // it just ended by itself: said by the tick above
+        sitemeasure::stop();
+        _measureWas = 0;
+        return @"measuring the colour position: stopped, nothing changed";
+    }
+    if (!_source) return nil;
+    sitemeasure::start();
+    _measureWas = sitemeasure::kWorking; _measureAgain = 0;
+    logLine("colour position: measuring");
+    [self say:@"measuring the colour position: ten seconds or more, up to a minute. play something colourful that moves. nothing changes until you pick the result. picture > colour shows that it runs and stops it" for:12];
+    return nil;
+}
+// once a second, and before anything that would drop a result: how it ended, kept, said and logged once. a result with
+// nothing to pick leaves the overlay after a minute
+- (void)measureTick {
+    if (!_measureWas) return;
+    sitemeasure::Result r = sitemeasure::now();
+    sitemeasure::Pos set{gSet.chromaCb, gSet.chromaCr};
+    if (r.state != _measureWas) {
+        _measureWas = r.state;
+        _measureEnd = nowSec();
+        _kept.ended(_sourceId, r);
+        std::string t = sitemeasure::text(r);
+        logPin("colour position: %s (peaks %+.2f %+.2f, across blue %+.2f %+.2f %+.2f %+.2f red %+.2f %+.2f %+.2f %+.2f, sharp %.3f %.3f, spread %.2f %.2f, %d pictures, %d rows, %.1f s, begun again %d times, %.1f ms of cpu)", t.c_str(), r.at[0], r.at[1],
+               r.quarter[0][0], r.quarter[0][1], r.quarter[0][2], r.quarter[0][3], r.quarter[1][0], r.quarter[1][1], r.quarter[1][2], r.quarter[1][3], r.sharp[0], r.sharp[1], r.spread[0], r.spread[1], r.looks, r.rows, r.secs, r.restarts, r.cpuMs);
+        [self say:[NSString stringWithFormat:@"colour position %@%@", ns(sitemeasure::offerText(r, set, siteKind(_sourceId), gSet.passthrough)), r.state == sitemeasure::kSure ? @"" : @". nothing changed"]];
+    } else if (r.state == sitemeasure::kWorking) {
+        if (r.restarts != _measureAgain) [self say:@"measuring the colour position: the signal changed, begun again"];
+        _measureAgain = r.restarts;
+    } else if ((r.state != sitemeasure::kSure || set == sitemeasure::Pos{r.cb, r.cr}) && nowSec() - _measureEnd > 60) {
+        sitemeasure::stop();
+        _measureWas = 0;
+    }
+}
 - (void)setPerSource:(NSString *)key value:(NSString *)v {
     if (_sourceId.empty()) return;
     NSMutableDictionary *m = [[NSUserDefaults.standardUserDefaults dictionaryForKey:key] mutableCopy] ?: [NSMutableDictionary new];
@@ -3190,6 +3437,14 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [co addItem:item(@"BT.709 (The Video Standard)", @"colour:0", nil)];
     [co addItem:item(@"sRGB (The Computer Standard)", @"colour:1", nil)];
     [co addItem:item(@"The Screen's Own (Most Saturated)", @"colour:2", nil)];
+    [co addItem:NSMenuItem.separatorItem];
+    _colourMenu = co;
+    co.delegate = self; // the position's entries come and go (fillSiteItems)
+    [self addSiteItems:co];
+    [co addItem:NSMenuItem.separatorItem];
+    [co addItem:item(@"Colour Read Once (Sharper)", @"chromaexact", nil)];
+    [co addItem:item(@"Real Frames Keep the Source's Colour Detail", @"chromareal", nil)];
+    [co addItem:item(@"Colour From Brightness", @"chromaluma", nil)];
     [pic addItem:item(@"Noise Filter", @"denoise", nil)];
     [pic addItem:item(@"Stabilise", @"stabilise", nil)];
     [pic addItem:item(@"Enhance Real Frames Only", @"enhancereal", nil)];
@@ -3302,6 +3557,7 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [gm addItem:item(@"MetalFX With Motion Vectors", @"genmodel:4", nil)];
     [gm addItem:NSMenuItem.separatorItem];
     [gm addItem:item(@"Find the Whole Picture's Shift First", @"genshift", nil)];
+    [gm addItem:item(@"Find the Shift Through Fades and Flashes", @"genshiftfade", nil)];
     [gm addItem:item(@"Take One Side Where the Frames Disagree", @"gendoubt", nil)];
     [gm addItem:item(@"Find Small Fast Things", @"gensmallfast", nil)];
     [gm addItem:item(@"Go Soft Where the Match Is Bad", @"genfallback", nil)];
@@ -3489,7 +3745,29 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     setTips(m);
 }
 
+// the colour menu's entries for the position, as things stand. what a click sets is what the title says, also when a
+// measurement ends while the menu is open
+static std::array<sitemeasure::Entry, sitemeasure::kEntries> siteEntries(const sitemeasure::Pos *kept) {
+    return sitemeasure::entries({gSet.chromaCb, gSet.chromaCr}, renderer::sitePosState() == -1, kept, sitemeasure::running());
+}
+- (void)addSiteItems:(NSMenu *)m {
+    NSMutableArray *a = [NSMutableArray new];
+    for (auto &e : siteEntries(_kept.of(_sourceId))) { NSMenuItem *i = item(ns(e.title), ns(e.cmd), nil); [m addItem:i]; [a addObject:i]; }
+    _siteItems = a;
+    [self fillSiteItems];
+}
+- (void)fillSiteItems {
+    [self measureTick];
+    auto es = siteEntries(_kept.of(_sourceId));
+    for (size_t n = 0; n < es.size() && n < _siteItems.count; n++) {
+        NSMenuItem *i = _siteItems[n];
+        i.title = ns(es[n].title); i.representedObject = ns(es[n].cmd); i.hidden = !es[n].show;
+        i.state = es[n].on ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+}
+
 - (void)menuNeedsUpdate:(NSMenu *)m {
+    if (m == _colourMenu) { [self fillSiteItems]; return; }
     if (m != _sourceMenu) { setTips(m); return; } // the window menu: appkit adds items of its own
     [m removeAllItems];
     std::vector<std::string> hints;
@@ -3565,6 +3843,9 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     bool pass = gSet.passthrough;
     if ([c isEqual:@"levels"]) on = gSet.levels == arg.intValue;
     else if ([c isEqual:@"colour"]) on = gSet.colour == arg.intValue;
+    else if ([c isEqual:@"chromaexact"]) { on = gSet.chromaExact; enabled = !pass; } // ticked as set, so a click turns it the way the tick says. a build that failed: the overlay says why
+    else if ([c isEqual:@"chromasite"]) { on = arg && sitemeasure::ticked(sitemeasure::posOf(arg.UTF8String), {gSet.chromaCb, gSet.chromaCr}, renderer::sitePosState() == -1); enabled = !pass; } // the entry's own numbers, set or not
+    else if ([c isEqual:@"chromameasure"]) enabled = arg || (!pass && _source); // stop and forget always work. never ticked
     else if ([c isEqual:@"deband"]) { on = gSet.deband; enabled = !pass; }
     else if ([c isEqual:@"denoise"]) { on = gSet.denoise; enabled = !pass && noise::available(); }
     else if ([c isEqual:@"srpad"]) { on = gSet.srPad; enabled = !pass && superres::available() && gSet.upscale == 2; } // read by the apple sr scaler only
@@ -3638,6 +3919,7 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     else if ([c isEqual:@"ratephase"]) { on = gSet.ratePhase; enabled = rateRuns() && gSet.rate != 2 && !display::variable() && !display::mayVary(); } // the other idle states: the overlay says why
     else if ([c isEqual:@"rateenhancemade"]) { on = gSet.rateEnhanceMade; enabled = rateRuns(); }
     else if ([c isEqual:@"genshift"]) { on = gSet.genShift; enabled = framegen::available() && !pass && gSet.genModel == 3; }
+    else if ([c isEqual:@"genshiftfade"]) { on = gSet.genShiftFade; enabled = framegen::available() && !pass && gSet.genModel == 3; } // its tick can go without shift first (the overlay says idle)
     else if ([c isEqual:@"gendoubt"]) { on = gSet.genDoubt; enabled = framegen::available() && !pass && gSet.genModel == 3; }
     else if ([c isEqual:@"gensmallfast"]) { on = gSet.genSmallFast; enabled = framegen::available() && !pass && gSet.genModel == 3; }
     else if ([c isEqual:@"genfallback"]) { on = gSet.genFallback; enabled = framegen::available() && !pass && gSet.genModel == 3 && rateRuns(); }
@@ -3657,6 +3939,8 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     else if ([c isEqual:@"ptstime"]) { on = gSet.ptsTime; enabled = !pass; }
     else if ([c isEqual:@"repeatroll"]) on = gSet.repeatRoll; // passthrough drains too
     else if ([c isEqual:@"stabilise"]) { on = gSet.stabilise; enabled = !pass; }
+    else if ([c isEqual:@"chromareal"]) { on = gSet.chromaReal; enabled = !pass; }
+    else if ([c isEqual:@"chromaluma"]) { on = gSet.chromaLuma; enabled = !pass; }
     else if ([c isEqual:@"grain"]) { on = fabsf(gSet.grain - arg.floatValue) < 0.05f; enabled = !pass; }
     else if ([c isEqual:@"sidefill"]) { on = gSet.sideFill == arg.intValue; enabled = !pass && !(arg.intValue == 3 && (gSet.sideStretch > 0 || gSet.rate != 0)); }
     else if ([c isEqual:@"sidedim"]) { on = fabsf(gSet.sideDim - arg.floatValue) < 0.05f; enabled = !pass && gSet.sideFill; }
@@ -4354,8 +4638,24 @@ static int selfTest() {
       if (ad[@"ratePhase"]) { settingsLoad(); check("launch argument -ratePhase read by the settings load", (bool)gSet.ratePhase == [[ad[@"ratePhase"] description] boolValue]); }
       if (ad[@"audioFollow"]) { settingsLoad(); check("launch argument -audioFollow read by the settings load", (bool)gSet.audioFollow == [[ad[@"audioFollow"] description] boolValue]); }
       if (ad[@"rtCapture"]) { settingsLoad(); check("launch argument -rtCapture read by the settings load", (bool)gSet.rtCapture == [NSUserDefaults.standardUserDefaults boolForKey:@"rtCapture"]); } // as the load reads it: the argument domain comes first
+      if (ad[@"chromaCb"] || ad[@"chromaCr"] || ad[@"chromaExact"]) { settingsLoad(); NSUserDefaults *u = NSUserDefaults.standardUserDefaults; // a negative number is a value, not a switch
+          printf("note launch arguments: chromaCb %s chromaCr %s chromaExact %s\n", [[ad[@"chromaCb"] description] UTF8String] ?: "-", [[ad[@"chromaCr"] description] UTF8String] ?: "-", [[ad[@"chromaExact"] description] UTF8String] ?: "-");
+          bool noPos = !ad[@"chromaCb"] && !ad[@"chromaCr"]; // the position from the argument domain alone, as the load reads it
+          check("launch arguments -chromaCb, -chromaCr, -chromaExact read by the settings load", (noPos || (gSet.chromaCb == (float)fmin(2, fmax(-2, [[ad[@"chromaCb"] description] doubleValue]))
+                && gSet.chromaCr == (float)fmin(2, fmax(-2, [[ad[@"chromaCr"] description] doubleValue])))) && (bool)gSet.chromaExact == [u boolForKey:@"chromaExact"]); }
       if (ad[@"audioCushion"]) { settingsLoad(); int v = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"audioCushion"]; check("launch argument -audioCushion read by the settings load", gSet.audioCushion == MIN(4, MAX(0, v))); } // integerForKey: a whole number only, as the load
       if ([[ad[@"genModel"] description] intValue] == 4) { settingsLoad(); check("launch argument -genModel 4 kept by the settings load", gSet.genModel == 4); } }
+    bad += renderer::chromaSelfTest([NSString stringWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"Shaders" ofType:@"metal"] ?: @"" encoding:NSUTF8StringEncoding error:nil]);
+    bad += renderer::siteSelfTest([NSString stringWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"Shaders" ofType:@"metal"] ?: @"" encoding:NSUTF8StringEncoding error:nil]);
+    bad += sitemeasure::selfTest();
+    { // what a picked position saves
+        NSDictionary *was = @{@"avf:one": @"-1 1", @"replay:/clips/a": @"-1 1"};
+        check("colour position: a capture device's is saved as two numbers, others kept, the standard as none", [sitesWith(was, "decklink:two", -0.9f, 1)[@"decklink:two"] isEqual:@"-0.9 1"]
+              && [sitesWith(was, "decklink:two", -1, 1) count] == 3 && [sitesWith(nil, "avf:one", -1, 1) isEqual:@{@"avf:one": @"-1 1"}] && !sitesWith(was, "avf:one", 0, 0)[@"avf:one"]);
+        check("colour position: a replayed clip's is not saved, one saved before goes when picked again", ![sitesWith(nil, "replay:/clips/b", -1, 1) count] && [sitesWith(was, "replay:/clips/a", -1, 1) isEqual:@{@"avf:one": @"-1 1"}]);
+    }
+    bad += renderer::comboSelfTest([NSString stringWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"Shaders" ofType:@"metal"] ?: @"" encoding:NSUTF8StringEncoding error:nil]);
+    bad += renderer::buildSelfTest([NSString stringWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"Shaders" ofType:@"metal"] ?: @"" encoding:NSUTF8StringEncoding error:nil]);
     bad += mfxgen::selfTest();
     bad += blocks::selfTest();
     bad += waits::selfTest();
@@ -4428,7 +4728,7 @@ static int selfTest() {
               display::fitsVariable(true, 59.94, 0.01, 1 / 48.0) && display::fitsVariable(true, 60, 0.01, 1 / 48.0) && !display::fitsVariable(false, 60, 0.01, 1 / 48.0)
               && !display::fitsVariable(true, 30, 0.01, 1 / 48.0) && !display::fitsVariable(true, 120, 0.01, 1 / 48.0) && !display::fitsVariable(true, 60, 1 / 60.0, 1 / 60.0));
     }
-    check("presets: the keys saved, read and reset are the same 53", [NSSet setWithArray:presetKeys()].count == 53 && [[NSSet setWithArray:presetKeys()] isEqualToSet:[NSSet setWithArray:presetNow().allKeys]]
+    check("presets: the keys saved, read and reset are the same 54", [NSSet setWithArray:presetKeys()].count == 54 && [[NSSet setWithArray:presetKeys()] isEqualToSet:[NSSet setWithArray:presetNow().allKeys]]
           && [[NSSet setWithArray:presetKeys()] isEqualToSet:[NSSet setWithArray:presetBase().allKeys]]);
     { // system capture's read-back: the device's layout alone (an elgato hd60 s+ on macos 26: yuvs asked, 420v run) is
       // logged, not set again by default, and no "macos runs" hint; size or rate are
@@ -4558,6 +4858,24 @@ static int selfTest() {
         check([NSString stringWithFormat:@"presets: %zu built-ins, key 0 has one, every name and line set", presets().size()].UTF8String, presets().size() == 10
               && std::all_of(presets().begin(), presets().end(), [](const Preset &p) { return p.name && *p.name && p.what && *p.what && p.set; }));
         check([NSString stringWithFormat:@"presets: no switch a built-in turns on that the idle rule knows sits idle by the settings%@", idle.count ? [@", idle: " stringByAppendingString:[idle componentsJoinedByString:@"; "]] : @""].UTF8String, !idle.count);
+        { // key 1 value by value: the base but for its net and six switches. bring back detail is not in it, the rule would
+          // name it (it needs generate at 1280x720, key 1 makes frames at full size)
+            const Preset &p = presets()[0];
+            NSMutableDictionary *want = [presetBase() mutableCopy], *v = [presetBase() mutableCopy];
+            [want addEntriesFromDictionary:@{@"deband": @NO, @"enhanceReal": @YES, @"superSample": @YES, @"look": @2, @"genStill": @1, @"hudLock": @YES}];
+            [v addEntriesFromDictionary:p.set];
+            int net = p.nets ? presetNet(p.nets) : 0;
+            NSMutableDictionary *det = [want mutableCopy];
+            det[@"genDetail"] = @YES;
+            NSArray<NSString *> *w = presetGates(det, 1);
+            check("presets: key 1, standard: the net look 6x16 perc on real frames, supersample, look middle, soft still rule, hud lock, no dither removal, all else the base; bring back detail would sit idle in it",
+                  !strcmp(p.name, "standard") && [v isEqual:want] && net && !strcmp(nets::name(net), "GTA6 look 6x16 perc") && nets::scale(net) == 1 && w.count == 1 && [w[0] hasPrefix:@"genDetail:"]);
+            // the docs' way back to a new install's settings, which are on no key: 3, G and ] three times
+            float s = [presets()[2].set[@"sharpen"] floatValue];
+            for (int i = 0; i < 3; i++) s = fminf(1, roundf(s * 10 + 1) / 10); // as sharp+
+            check("presets: key 3 is the base but for frame generation and three steps of sharpening", [presets()[2].set isEqual:@{@"frameGen": @NO, @"sharpen": @0.3}] && !presets()[2].nets
+                  && [presetBase()[@"frameGen"] boolValue] && s == [presetBase()[@"sharpen"] floatValue]);
+        }
         // the rule finds what it is for: times 3 with even out and a net (both idle) with every in-between and detail at
         // full size added (idle too); a clean set stays clean; supersample is idle with a 2x net, not with a same size one
         auto has = [](NSArray<NSString *> *a, NSString *k) { for (NSString *w in a) if ([w hasPrefix:k]) return true; return false; };
@@ -4571,6 +4889,13 @@ static int selfTest() {
         NSMutableDictionary *ss = [presetBase() mutableCopy];
         ss[@"superSample"] = @YES;
         check("presets: the idle rule names supersample with a 2x net, not with a same size net or none", has(presetGates(ss, 2), @"superSample:") && presetGates(ss, 1).count == 0 && presetGates(ss, 0).count == 0);
+        NSMutableDictionary *sf = [presetBase() mutableCopy];
+        sf[@"genModel"] = @3; sf[@"genShiftFade"] = @YES;
+        bool alone = has(presetGates(sf, 0), @"genShiftFade: needs genShift") && presetGates(sf, 0).count == 1;
+        sf[@"genShift"] = @YES;
+        bool both = presetGates(sf, 0).count == 0;
+        sf[@"genModel"] = @0;
+        check("presets: the idle rule names shift through fades without shift first or block matching, not with both", alone && both && has(presetGates(sf, 0), @"genShiftFade: block matching only"));
     }
     { const char *why = ""; bool ok = true;
       for (const char *c : {":DUS", ":DSU", "N:US", "n:DE", "DE:US", ":"}) ok &= chainParse(c, &why) >= 0 && chainText(chainParse(c, &why)) == c;
@@ -4581,7 +4906,8 @@ static int selfTest() {
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         NSDictionary *args = [d volatileDomainForName:NSArgumentDomain] ?: @{};
         NSArray<NSString *> *ks = [presetKeys() arrayByAddingObjectsFromArray:@[@"levels", @"colour", @"keepRes", @"refresh", @"overlay", @"overlayFull", @"compare", @"audio", @"audioVol",
-                                                                               @"audioTrimMs", @"audioFollow", @"audioCushion", @"rtCapture", @"gpuAwake", @"lateDrawable", @"drawables", @"sideFill", @"hudShow", @"presentStats"]];
+                                                                               @"audioTrimMs", @"audioFollow", @"audioCushion", @"rtCapture", @"gpuAwake", @"lateDrawable", @"drawables", @"sideFill", @"hudShow", @"presentStats",
+                                                                               @"chromaReal", @"chromaLuma", @"chromaExact", @"chromaCb", @"chromaCr"]];
         auto load = [&](NSDictionary *v) { NSMutableDictionary *m = [args mutableCopy]; [m addEntriesFromDictionary:v]; [d setVolatileDomain:m forName:NSArgumentDomain]; settingsLoad(); };
         @try {
             load(@{});
@@ -4597,6 +4923,23 @@ static int selfTest() {
             load(@{@"levels": @-1, @"look": @9, @"compare": @-1, @"refresh": @5, @"sharpen": @3, @"audioVol": @-2, @"upscale": @7});
             check("settings: out of range values load in range (levels, look, compare, refresh, sharpen, volume, upscale)", gSet.levels == 2 && gSet.look == 1 && gSet.compare == 7
                   && gSet.refresh == 2 && gSet.sharpen == 1 && gSet.audioVol == 0 && gSet.upscale == 2);
+            load(@{@"chromaCb": @5, @"chromaCr": @-7});
+            check("settings: colour position loads in range (-2 .. 2 luma pixels)", gSet.chromaCb == 2 && gSet.chromaCr == -2);
+            { // colour position is the source's (applySite): a preset's load keeps it and reads no old global key (one
+              // registered here, nothing saved). without the position's launch arguments, as a preset in a normal run
+                NSMutableDictionary *m = [args mutableCopy];
+                [m removeObjectsForKeys:@[@"chromaCb", @"chromaCr"]];
+                [m addEntriesFromDictionary:presetBase()];
+                [m addEntriesFromDictionary:presets()[0].set];
+                [d registerDefaults:@{@"chromaCb": @0.5, @"chromaCr": @0.5}];
+                gSet.chromaCb = -1.375f; gSet.chromaCr = 0.875f; // the running source's (numbers no old key would hold)
+                [d setVolatileDomain:m forName:NSArgumentDomain];
+                settingsLoad();
+                bool kept = gSet.chromaCb == -1.375f && gSet.chromaCr == 0.875f;
+                [d registerDefaults:@{@"chromaCb": @0, @"chromaCr": @0}];
+                gSet.chromaCb = gSet.chromaCr = 0;
+                check("settings: a preset keeps the running source's colour position, an old global value is not read", kept);
+            }
             // each built-in as applyPreset writes it (the base, then its set; its net found by name is left at 0 here)
             // comes back through the load as it stands, nothing clamped (applyPreset's "not taken" test, 0.006)
             NSMutableArray<NSString *> *moved = [NSMutableArray new];
@@ -4612,6 +4955,7 @@ static int selfTest() {
         @try { [d setVolatileDomain:args forName:NSArgumentDomain]; } @catch (NSException *e) {}
         settingsLoad();
     }
+    bad += [[AppDelegate new] siteTest];
     bad += [[AppDelegate new] overlayTest:NULL]; // last: it turns most switches on
     printf("%s\n", bad ? "self-test failed" : "self-test passed");
     return bad ? 1 : 0;
@@ -4680,12 +5024,15 @@ int main(int argc, char **argv) {
           if (waits::on()) logLine("settings: presentstats 1%s", gSet.presentStats ? "" : " (this run: --log or -frameLog)");
           if (ad[@"injectStall"]) waits::stallsInit([[ad[@"injectStall"] description] UTF8String]); } // test, command line only
         if (gSet.genMulti) logLine("settings: genmulti 1");
+        if (gSet.genShiftFade) logLine("settings: genshiftfade 1");
         if (!gSet.genFit) logLine("settings: genfit 0"); // only when off: on is the default
         if (framegen::available()) framegen::logLimit(); // the interpolator's size limit, once
         if (gSet.genSmallFast || gSet.genFallback || gSet.genSides || gSet.genOutline || gSet.genHudErase || gSet.genCutGuard || gSet.genSharp) logLine("settings: gensmallfast %d genfallback %d gensides %d genoutline %d genhuderase %d gencutguard %d gensharp %d", (int)gSet.genSmallFast, (int)gSet.genFallback, (int)gSet.genSides, (int)gSet.genOutline, (int)gSet.genHudErase, (int)gSet.genCutGuard, (int)gSet.genSharp);
         if (gSet.genShift || gSet.genDoubt || gSet.repeatRoll || gSet.grain > 0 || gSet.stabilise || gSet.lateDrawable || gSet.drawables != 3)
             logLine("settings: genshift %d gendoubt %d repeatroll %d grain %.2f stabilise %d latedrawable %d drawables %d", (int)gSet.genShift, (int)gSet.genDoubt,
                     (int)gSet.repeatRoll, gSet.grain.load(), (int)gSet.stabilise, (int)gSet.lateDrawable, gSet.drawables.load());
+        if (gSet.chromaReal || gSet.chromaLuma) logLine("settings: chromareal %d chromaluma %d", (int)gSet.chromaReal, (int)gSet.chromaLuma);
+        if (gSet.chromaCb != 0 || gSet.chromaCr != 0 || gSet.chromaExact) logLine("settings: chromacb %+.2f chromacr %+.2f chromaexact %d", gSet.chromaCb.load(), gSet.chromaCr.load(), (int)gSet.chromaExact);
         if (gSet.sideFill || gSet.letterboxCrop || gSet.sideStretch)
             logLine("settings: sidefill %d sidedim %.2f sideblur %.2f sidesmooth %.0f letterboxcrop %d sidestretch %d", gSet.sideFill.load(), gSet.sideDim.load(), gSet.sideBlur.load(), gSet.sideSmooth.load(), (int)gSet.letterboxCrop.load(), gSet.sideStretch.load());
         if (gSet.rate || gSet.rateNum > 0 || gSet.rateBlend || gSet.rateEven || fabsf(gSet.rateSnap - 0.1f) > 1e-4f || gSet.rateCushion || gSet.rateEvenLate || gSet.rateEnhanceMade || gSet.rateCatchUp || gSet.rateYield || gSet.ratePhase)

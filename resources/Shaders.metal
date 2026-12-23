@@ -38,20 +38,190 @@ static bool isSd(float mode) { return (int(mode) & 1) != 0; }
 // width chroma texture as if each sample sat between the two (measured), which puts colour half a luma pixel to the
 // right of where it belongs. reading it this far further right puts it back
 constant float kChromaShift = 0.5;
+#if MEYRA_SITE
+// chromaCb / chromaCr (renderer.mm xlib, a build of this file of its own): where the source's cb and cr samples
+// really sit, in luma pixels from the left luma sample of their pair, each channel on its own (measured on one hdmi
+// recorder with a console: cb -1, cr +1). a channel is read that much further left than kChromaShift alone.
+// w: the width the read is counted in, d: the width the source's offset is counted in (the real frame's: genSmall's
+// frames are smaller)
+constant float2 kSite = float2(MEYRA_SITE_CB, MEYRA_SITE_CR);
+static float2 siteUv(float2 uv, float w, float d, int c) { return uv + float2(kChromaShift / w - kSite[c] / d, 0); }
+static float2 siteRg(texture2d<float> t, sampler s, float2 uv, float w, float d) { return float2(t.sample(s, siteUv(uv, w, d, 0)).r, t.sample(s, siteUv(uv, w, d, 1)).g); }
+#endif
 
+#if MEYRA_CFL
+// colour from brightness (chromaLuma): this file built a second time with MEYRA_CFL set, its own pipelines. chroma is
+// brought to luma's size by chroma from luma prediction, the method of glsl-chroma-from-luma-prediction (mit, see
+// THIRD_PARTY_NOTICES.md), written for here in one pass: around each pixel a 4x4 of chroma
+// samples and the luma at each, made the way the chroma was made (across [1 2 1] on the left luma sample of its pair,
+// as hdmi sites 4:2:2; down one row, or the mean of two where there are half the rows, as toNV makes 4:2:0). chroma =
+// a * luma + b fitted over 12 of them (the 4x4 without its corners) and over the middle 8 down and across, the fits
+// taken at the pixel's own luma. that goes into the plain bilinear by how well luma and chroma agree there
+// (0.8 * r^4 of the 12), less where the pixel's luma lies far outside the 12's (none past 8 of their spread, the
+// method's). it may go past the 12's chroma by their spread at most: a thin stroke gets its colour back, flat colour
+// takes no texture from luma
+constant int kCfl12[12] = {1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14}, kCflY[8] = {1, 2, 5, 6, 9, 10, 13, 14}, kCflX[8] = {4, 5, 6, 7, 8, 9, 10, 11};
+// the fit over the samples ix: its value at luma l0, and how well luma and chroma agree (|r|) per channel
+static float2 cflSet(thread const float2 *c, thread const float *l, constant int *ix, int n, float l0, thread float2 &r) {
+    float ml = 0;
+    float2 mc = 0;
+    for (int i = 0; i < n; i++) { ml += l[ix[i]]; mc += c[ix[i]]; }
+    ml /= n; mc /= n;
+    float vl = 0;
+    float2 vc = 0, cv = 0;
+    for (int i = 0; i < n; i++) { float dl = l[ix[i]] - ml; float2 dc = c[ix[i]] - mc; vl += dl * dl; vc += dc * dc; cv += dl * dc; }
+    r = saturate(abs(cv / max(sqrt(vl * vc), 1e-6)));
+    return saturate(cv / max(vl, 1e-6) * (l0 - ml) + mc);
+}
+// c, l: the 4x4 row by row, l0: the pixel's luma, p: where it sits between the middle four. cb cr out
+static float2 cflFit(thread const float2 *c, thread const float *l, float l0, float2 p) {
+    float2 s = mix(mix(c[5], c[6], p.x), mix(c[9], c[10], p.x), p.y), r, r8;
+    float2 f = 0.5 * cflSet(c, l, kCfl12, 12, l0, r) + 0.25 * (cflSet(c, l, kCflY, 8, l0, r8) + cflSet(c, l, kCflX, 8, l0, r8));
+    float lo = 1, hi = 0;
+    float2 clo = 1, chi = 0;
+    for (int i = 0; i < 12; i++) { lo = min(lo, l[kCfl12[i]]); hi = max(hi, l[kCfl12[i]]); clo = min(clo, c[kCfl12[i]]); chi = max(chi, c[kCfl12[i]]); }
+    float e = max(max(l0 - hi, lo - l0), 0.0) / max(hi - lo, 1e-6);
+    float2 m = 0.8 * (r * r) * (r * r) * saturate((8 - e) / 4);
+    return clamp(mix(s, f, m), 2 * clo - chi, 2 * chi - clo);
+}
+// planes: luma ty, chroma tc at half width and full or half height (420v, or real frames' 4:2:2 copy)
+static float2 cflNv(texture2d<float> ty, texture2d<float> tc, float2 uv) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 n = float2(tc.get_width(), tc.get_height()), q = uv * n - float2(0.25, 0.5) + 1.0 / 1024, f = floor(q); // across: sample k on luma 2k (kChromaShift)
+    float2 c[16];
+    float l[16];
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++) {
+            int2 k = clamp(int2(f) + int2(i - 1, j - 1), int2(0), int2(n) - 1);
+            float v = (k.y + 0.5) / n.y; // its row, or the middle of its two
+            c[j * 4 + i] = tc.read(uint2(k)).rg;
+            l[j * 4 + i] = 0.5 * (ty.sample(s, float2(k.x / n.x, v)).r + ty.sample(s, float2((k.x + 0.5) / n.x, v)).r); // [1 2 1] on luma 2k
+        }
+    return cflFit(c, l, ty.sample(s, uv).r, q - f);
+}
+// 2vuy read as rgba8 at half width: r = cb, g = left luma, b = cr, a = right luma. y cb cr out
+static float3 cflYuv(texture2d<float> t, float2 uv) {
+    float2 n = float2(t.get_width(), t.get_height()), q = uv * n - float2(0.25, 0.5) + 1.0 / 1024, f = floor(q);
+    float2 c[16];
+    float l[16];
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++) {
+            int2 k = clamp(int2(f) + int2(i - 1, j - 1), int2(0), int2(n) - 1);
+            float4 a = t.read(uint2(k));
+            c[j * 4 + i] = a.rb;
+            l[j * 4 + i] = 0.25 * (k.x ? t.read(uint2(k.x - 1, k.y)).a : a.g) + 0.5 * a.g + 0.25 * a.a;
+        }
+    int2 x = clamp(int2(uv * float2(2 * n.x, n.y)), int2(0), int2(2 * n.x, n.y) - 1);
+    float4 o = t.read(uint2(x.x / 2, x.y));
+    float y = x.x & 1 ? o.a : o.g;
+    return float3(y, cflFit(c, l, y, q - f));
+}
+#if MEYRA_SITE
+// colour from brightness with colour position (both builds' switches): each channel fitted on its own, its 4x4 window,
+// its bilinear base and the luma made at each of its samples ([1 2 1] around it) all where that channel's samples
+// really sit, kSite / d further left in uv. the pixel's own luma stays where it is. at 0 0 the plain fit
+static float2 cflNvAt(texture2d<float> ty, texture2d<float> tc, float2 uv, float o) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 n = float2(tc.get_width(), tc.get_height()), q = (uv - float2(o, 0)) * n - float2(0.25, 0.5) + 1.0 / 1024, f = floor(q);
+    float2 c[16];
+    float l[16];
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++) {
+            int2 k = clamp(int2(f) + int2(i - 1, j - 1), int2(0), int2(n) - 1);
+            float v = (k.y + 0.5) / n.y;
+            c[j * 4 + i] = tc.read(uint2(k)).rg;
+            l[j * 4 + i] = 0.5 * (ty.sample(s, float2(k.x / n.x + o, v)).r + ty.sample(s, float2((k.x + 0.5) / n.x + o, v)).r); // [1 2 1] on luma 2k + its offset
+        }
+    return cflFit(c, l, ty.sample(s, uv).r, q - f);
+}
+// d: the width the offset is counted in (the real frame's, as siteRg)
+static float2 cflNvSite(texture2d<float> ty, texture2d<float> tc, float2 uv, float d) {
+    if (all(kSite == 0)) return cflNv(ty, tc, uv);
+    return float2(cflNvAt(ty, tc, uv, kSite.x / d).x, cflNvAt(ty, tc, uv, kSite.y / d).y);
+}
+// 2vuy as rgba8: luma of a row at luma position p (pixel centres on whole numbers), linear between its two pixels as
+// the sampler does it for cflNv, clamped at the edges
+static float cflLumaRow(texture2d<float> t, float p, int row) {
+    int w = 2 * int(t.get_width()), i = int(floor(p));
+    float fr = p - floor(p);
+    int a = clamp(i, 0, w - 1), b = clamp(i + 1, 0, w - 1);
+    float4 ta = t.read(uint2(a / 2, row)), tb = t.read(uint2(b / 2, row));
+    return mix(a & 1 ? ta.a : ta.g, b & 1 ? tb.a : tb.g, fr);
+}
+static float2 cflYuvAt(texture2d<float> t, float2 uv, float y, float o) { // o in luma pixels
+    float2 n = float2(t.get_width(), t.get_height()), q = uv * n - float2(0.25 + o / 2, 0.5) + 1.0 / 1024, f = floor(q);
+    float2 c[16];
+    float l[16];
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++) {
+            int2 k = clamp(int2(f) + int2(i - 1, j - 1), int2(0), int2(n) - 1);
+            c[j * 4 + i] = t.read(uint2(k)).rb;
+            float p = 2 * k.x + o; // where sample k sits, in luma pixels
+            l[j * 4 + i] = 0.5 * (cflLumaRow(t, p - 0.5, k.y) + cflLumaRow(t, p + 0.5, k.y));
+        }
+    return cflFit(c, l, y, q - f);
+}
+static float3 cflYuvSite(texture2d<float> t, float2 uv) {
+    if (all(kSite == 0)) return cflYuv(t, uv);
+    float2 n = float2(t.get_width(), t.get_height());
+    int2 x = clamp(int2(uv * float2(2 * n.x, n.y)), int2(0), int2(2 * n.x, n.y) - 1);
+    float4 o = t.read(uint2(x.x / 2, x.y));
+    float y = x.x & 1 ? o.a : o.g;
+    return float3(y, cflYuvAt(t, uv, y, kSite.x).x, cflYuvAt(t, uv, y, kSite.y).y);
+}
+#define CFL_NV(ty, tc, uv, d) cflNvSite(ty, tc, uv, d)
+#define CFL_YUV(t, uv) cflYuvSite(t, uv)
+#else
+#define CFL_NV(ty, tc, uv, d) cflNv(ty, tc, uv)
+#define CFL_YUV(t, uv) cflYuv(t, uv)
+#endif
+
+fragment float4 fsYuv(V in [[stage_in]], texture2d<float> t [[texture(0)]], constant L &l [[buffer(0)]]) {
+    float3 q = CFL_YUV(t, in.uv);
+    return float4(toRgb(q.x, q.y, q.z, l.full, isSd(l.mode)), 1);
+}
+
+fragment float4 fsNv(V in [[stage_in]], texture2d<float> ty [[texture(0)]], texture2d<float> tc [[texture(1)]], constant L &l [[buffer(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 c = CFL_NV(ty, tc, in.uv, ty.get_width());
+    return float4(toRgb(ty.sample(s, in.uv).r, c.r, c.g, l.full, isSd(l.mode)), 1);
+}
+#else
 // bgrg422 view of 2vuy: g = luma, b = cb, r = cr
 fragment float4 fsYuv(V in [[stage_in]], texture2d<float> t [[texture(0)]], constant L &l [[buffer(0)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
+#if MEYRA_SITE
+    float w = t.get_width();
+    float4 c = float4(t.sample(s, siteUv(in.uv, w, w, 1)).r, 0, t.sample(s, siteUv(in.uv, w, w, 0)).b, 0);
+#else
     float4 c = t.sample(s, in.uv + float2(kChromaShift / t.get_width(), 0));
+#endif
     return float4(toRgb(t.sample(s, in.uv).g, c.b, c.r, l.full, isSd(l.mode)), 1);
 }
 
 // two plane 420v: luma in r8, cb cr in rg8 at half size
 fragment float4 fsNv(V in [[stage_in]], texture2d<float> ty [[texture(0)]], texture2d<float> tc [[texture(1)]], constant L &l [[buffer(0)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
+#if MEYRA_SITE
+    float2 c = siteRg(tc, s, in.uv, ty.get_width(), ty.get_width());
+#else
     float2 c = tc.sample(s, in.uv + float2(kChromaShift / ty.get_width(), 0)).rg;
+#endif
     return float4(toRgb(ty.sample(s, in.uv).r, c.r, c.g, l.full, isSd(l.mode)), 1);
 }
+#endif
+#if MEYRA_SITE
+// chromaExact: the same 2vuy also as rgba8 at half width (h: cb y0 cr y1 per texel, each sample as sent), chroma
+// blended once, linearly between its samples. the bgrg422 read blends it already on its own (0.75 / 0.25 to each
+// luma pixel, measured, also with a nearest sampler) and the shift above blends that again: an impulse comes out
+// 0.125 0.5 0.75 0.5 0.125 there, 0.5 1 0.5 here. not used with colour from brightness, which reads the samples
+// as sent itself
+fragment float4 fsYuvExact(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<float> h [[texture(1)]], constant L &l [[buffer(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float w = t.get_width();
+    return float4(toRgb(t.sample(s, in.uv).g, h.sample(s, siteUv(in.uv, w, w, 0)).r, h.sample(s, siteUv(in.uv, w, w, 1)).b, l.full, isSd(l.mode)), 1);
+}
+#endif
 
 // generated frames only. where content slid in from outside the picture the interpolator has nothing to draw from and
 // leaves chroma collapsing towards zero, which shows as vivid green (measured 20 to 90 of 255 on both channels).
@@ -129,6 +299,18 @@ static float stillWeight(float2 uv, float g, texture2d<float> ry, texture2d<floa
     return w;
 }
 
+#if MEYRA_C422
+// chromaReal (this file built with MEYRA_C422, the fix passes of made frames whose real frame has the 4:2:2 copy): rc
+// is that copy, as many rows as luma. the collapse rules below read it on the 4:2:0 grid they were made for, the mean
+// of the two rows toNV averages, so a colour edge between the two rows of a pair is no collapse. the pixels taken
+// still come from rc as it is
+static float2 ruleC(texture2d<float> rc, float2 o) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 z = float2(rc.get_width(), rc.get_height() / 2), t = clamp(floor(o * z), float2(0), z - 1);
+    return rc.sample(s, (t + 0.5) / z).rg;
+}
+
+#endif
 // the generated frame's pixel after both rules, still as y cb cr
 static float3 nvFix(V in, texture2d<float> ty, texture2d<float> tc, texture2d<float> ry, texture2d<float> rc, texture2d<float> py, constant L &l) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
@@ -138,7 +320,11 @@ static float3 nvFix(V in, texture2d<float> ty, texture2d<float> tc, texture2d<fl
     bool oldRule = (int(l.mode) & 2) != 0;
     for (int j = -2; j <= 2; j++)
         for (int i = -2; i <= 2; i++) {
+#if MEYRA_C422
+            float2 o = in.uv + float2(i, j) * px, c = tc.sample(n, o).rg, q = ruleC(rc, o);
+#else
             float2 o = in.uv + float2(i, j) * px, c = tc.sample(n, o).rg, q = rc.sample(n, o).rg;
+#endif
             float g = max(c.r, c.g);
             if (oldRule || max(q.r, q.g) > g + 0.06) low = min(low, g);
         }
@@ -154,11 +340,22 @@ static float3 nvFix(V in, texture2d<float> ty, texture2d<float> tc, texture2d<fl
     float wc = w;
     if (w < 0.5 && min(in.uv.y, 1 - in.uv.y) * tc.get_height() < 2.0)
         for (int i = -1; i <= 1; i++) {
+#if MEYRA_C422
+            float2 o = in.uv + float2(i, 0) * px, e = tc.sample(n, o).rg, q = ruleC(rc, o);
+#else
             float2 o = in.uv + float2(i, 0) * px, e = tc.sample(n, o).rg, q = rc.sample(n, o).rg;
+#endif
             if (q.r > e.r + 0.04 && q.g > e.g + 0.04) wc = 1;
         }
     // each frame's chroma is read on its own grid: a generated frame can be smaller than the real ones (genSmall)
+#if MEYRA_CFL
+    float2 c = CFL_NV(ty, tc, in.uv, ry.get_width());
+    if (wc > 0) c = mix(c, CFL_NV(ry, rc, in.uv, ry.get_width()), wc);
+#elif MEYRA_SITE
+    float2 c = mix(siteRg(tc, s, in.uv, ty.get_width(), ry.get_width()), siteRg(rc, s, in.uv, ry.get_width(), ry.get_width()), wc);
+#else
     float2 c = mix(tc.sample(s, in.uv + float2(kChromaShift / ty.get_width(), 0)).rg, rc.sample(s, in.uv + float2(kChromaShift / ry.get_width(), 0)).rg, wc);
+#endif
     float y = mix(g, r, w);
     return float3(y, c);
 }
@@ -222,7 +419,13 @@ static float3 nvFixLock(V in, texture2d<float> ty, texture2d<float> tc, texture2
     }
     float w = still * edge;
     // towards the real frame's own pixel, also where metalgoose's rule has mixed the two real frames
+#if MEYRA_CFL
+    if (w > 0) q = mix(q, float3(ry.sample(s, in.uv).r, CFL_NV(ry, rc, in.uv, ry.get_width())), w);
+#elif MEYRA_SITE
+    if (w > 0) q = mix(q, float3(ry.sample(s, in.uv).r, siteRg(rc, s, in.uv, ry.get_width(), ry.get_width())), w);
+#else
     if (w > 0) q = mix(q, float3(ry.sample(s, in.uv).r, rc.sample(s, in.uv + float2(kChromaShift / ry.get_width(), 0)).rg), w);
+#endif
     return q;
 }
 fragment float4 fsNvFixLock(V in [[stage_in]], texture2d<float> ty [[texture(0)]], texture2d<float> tc [[texture(1)]],
@@ -244,7 +447,13 @@ static float3 hudAreas(float3 q, float2 uv, texture2d<float> ry, texture2d<float
         float2 d = max(h.r[i].xy * size - p, p - h.r[i].zw * size); // how far outside, per axis
         w = max(w, 1 - smoothstep(0.0, h.n.y, length(max(d, 0.0))));
     }
+#if MEYRA_CFL
+    if (w > 0) q = mix(q, float3(ry.sample(s, uv).r, CFL_NV(ry, rc, uv, ry.get_width())), w);
+#elif MEYRA_SITE
+    if (w > 0) q = mix(q, float3(ry.sample(s, uv).r, siteRg(rc, s, uv, ry.get_width(), ry.get_width())), w);
+#else
     if (w > 0) q = mix(q, float3(ry.sample(s, uv).r, rc.sample(s, uv + float2(kChromaShift / ry.get_width(), 0)).rg), w);
+#endif
     return q;
 }
 // the same two passes with the areas last. only used while any are set
@@ -471,7 +680,14 @@ fragment float4 fsBackY(V in [[stage_in]], texture2d<float> t [[texture(0)]], co
 }
 fragment float4 fsBackC(V in [[stage_in]], texture2d<float> t [[texture(0)]], constant L &l [[buffer(0)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
+#if MEYRA_SITE
+    // each channel taken back where the source has it, so the reads above find it there again
+    float w = t.get_width();
+    float2 b = 2 * in.uv - siteUv(in.uv, w, w, 0), r = 2 * in.uv - siteUv(in.uv, w, w, 1);
+    return float4(toYuvAs(t.sample(s, b).rgb, l.full, isSd(l.mode)).y, toYuvAs(t.sample(s, r).rgb, l.full, isSd(l.mode)).z, 0, 1);
+#else
     return float4(toYuvAs(t.sample(s, in.uv - float2(kChromaShift / t.get_width(), 0)).rgb, l.full, isSd(l.mode)).yz, 0, 1);
+#endif
 }
 
 // first tile's right edge, second's left edge (0: one tile), padding across and down. the seam fades across the middle

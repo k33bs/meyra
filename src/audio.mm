@@ -1112,6 +1112,7 @@ void retarget(double videoDelay, double trim, bool mute, double cushion, bool au
     else if (want < floor - 0.004) snprintf(b, sizeof b, "%.0f ms behind the picture (%s)", (floor - want) * 1000, where.c_str());
     else if (want > audioout::kMost + 0.004) snprintf(b, sizeof b, "%.0f ms ahead of the picture, more delay than the sound is kept for (%s)", (want - audioout::kMost) * 1000, where.c_str());
     else snprintf(b, sizeof b, "in step with the picture (%s)", where.c_str());
+    utf8Trim(b); // long device names: a cut one ends on a whole character
     gLineBase = b;
     gLine = b + (mute ? "" : gVolNote); // "muted" already says it
 }
