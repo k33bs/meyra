@@ -1,5 +1,83 @@
 # changelog
 
+## v0.9.1
+
+released: 2026-12-28
+
+three new experimental switches, all off: guess ahead, for frame generation without the wait (off at every start), and
+banding removal and clarity, two for the picture, further down. with guess ahead off the
+picture is v0.9.0's: the same bytes from the block matcher on recorded clips and in finished pictures on both frame
+schedules, checked on one mac.
+guess ahead was seen on one screen at 60 hz with one 30 fps game: quick, and it flickers a lot. there are picks against that (motion
+smoothed, a shorter step), counted on recordings and not seen on a screen yet. the rest is from recorded clips and runs
+without a window too.
+
+- motion > frame schedule > guess ahead, no wait: each real frame goes up the moment it comes, and until the next one
+  the screen gets guesses at where things are going, made from the last two real frames by block matching. nothing waits
+  for the next real frame. **what it buys is delay, not a better picture**: from a frame's arrival to its present call
+  under 1 ms, against 33.7 on the tick and 28.8 on the early schedule (30 fps in 60 hz, runs without a window). a guess
+  is wrong for a moment when motion stops, starts or turns, and frayed at the edges of moving things. with a still camera
+  over textured ground part of a moving thing's front edge is missing from it, all of it with hud lock on. on seven test clips
+  guesses are about 6 db further from the real frames than block matching's frames in between.
+  - acts with a 30 fps game in a 60 hz signal, a guess halfway to the next frame; the same on a 120 hz screen, guesses at
+    1/4, 1/2 and 3/4; and a 60 fps game on a 120 hz screen, a guess halfway. a 60 fps game on a 60, 100 or 144 hz screen
+    gets none.
+  - needs frame generation on and the output rate off. guesses are made by block matching whatever frame generator is
+    picked, the pick is back when guess ahead goes off. the overlay's schedule row says guess ahead while it is on, and
+    why when it idles ("needs a screen at twice the frame rate", "the output rate decides" and so on). switched on next
+    to an output rate, or the other way round, a line says that it idles.
+  - find small fast things and keep the followed character whole are left out of guesses and still areas is always soft
+    in them, whatever is set: the others made guesses worse, or no better. the settings themselves stay.
+  - for this session: it and its picks are not saved.
+  - costs what block matching costs: about 1 ms of gpu a guess at 1080p with the gpu busy, 3.8 to 4.5 where it clocks down
+    between frames, and the one cpu core frame generation keeps busy anyway.
+- against the flicker, in the same menu. share of the picture that flickers, on seven recordings: 13.6 % as it starts,
+  6.0 with block matching's frames in between:
+  - motion smoothed: guesses go by a smooth field of motion instead of a vector for every pixel: 10.4 %. half as many torn
+    patches again by count, or more. smoothed where sure, only close to what was found: 12.4 %, no more torn patches.
+  - 85 or 70 % of the step: 12.3 and 11.6 %, the motion 10 and 29 % less even. smoothed and 85 %: 9.9.
+  - enhance real frames only does not go with guess ahead: 11 % of the picture changes its brightness between real frames
+    and guesses. a line says so when both are on.
+- its other picks, in the same menu, start at the best trade between even steps and stray patches when all 288 combinations were
+  run on seven recordings of one 30 fps game, with frames made to come late as often as in a real session (28 real frames
+  a second, not 30):
+  - keep the guess through a dropped frame, on: with the real frame shown again instead, the picture stepped back at every
+    late frame, 4.7 times a second against 0.2.
+  - holes blended: ground just uncovered is half stretched from beside it, half the real frame's own pixel. the fewest
+    stray patches. or holes stretched, or holes keep the real frame.
+  - brake off: soft and strong shorten a guess while the camera slows down. they made the motion less even and nothing
+    visibly better. they are nearer the real picture where a camera slows (by up to 1.9 db) and can be worth a try where
+    stops overshoot.
+  - guess with the change of motion, off: a little more even, more stray patches. real frame again where motion changes,
+    off: less even.
+- not checked: guess ahead on a 120 hz screen (run without a window: about 1 guess in 100 late with frames dropped, fewer
+  without), a hard stop of the camera, other games, sources other than 1080p. no recording of a 60 fps game was at hand.
+- the debug report says when guess ahead is on and with which picks.
+
+two new picture switches, experimental and off. **measured only, on made-up pictures and seven recordings of one game; not
+seen on a screen.** they run on every frame that goes up, real and made alike. with both off the picture is the same to
+the byte (108 finished pictures).
+
+- picture > banding removal, low to high: flat steps of one to about five levels in skies, fog and dark gradients become
+  smooth. at most 5 % of a step is left on made-up gradients, up to 17 % with noise on them. one known fault: a step of four
+  levels with light noise on it comes out harder on low, and on narrow bands on medium, than with the switch off; high
+  does not do it. texture stays (at most 0.03 %
+  of the textured pixels changed). that one game covers its skies in fine noise and has no steps to remove: no difference is to be expected there. 1.6 to 2.2 ms of
+  gpu a frame, 1080p to 1440p.
+- picture > clarity, low to high: 9, 17 or 27 % more contrast between things next to each other, brightness only, held
+  back at outlines: a glow of 3 levels beside an edge of 120 at medium, as high as the
+  upscaler alone, twice as wide. 0.4 to 0.5 ms. what flickers in guess ahead's frames shows a little more with it: the
+  score goes from 13.6 to 14.1 at medium. frame generation's usual frames in between score the same.
+- both are saved, and presets save, read and reset them.
+- known, left as they are: with banding removal on, compare views 6 and 7 show one strip too many, the finished picture
+  a second time under the scaler's name. the new passes are compiled at first use, the picture stands still for a moment
+  once a session. the full overlay is two rows taller. `aheadstep` as a command with no number picks 70 %.
+- what was added since the last code review (the picks against the flicker and the two picture switches) was reviewed by
+  reading, not by running.
+- readme: the note for coding agents says who is welcome to read (free and open source work) and who is asked not to
+  (closed or commercial work), and asks for an issue where code or ideas are used. the same in short in a new
+  `AGENTS.md`. the licence is unchanged.
+
 ## v0.9.0
 
 released: 2026-12-23

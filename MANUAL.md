@@ -56,7 +56,7 @@ console --hdmi--> capture card --> real frames        a 30 fps game sends each o
                                        |
                                frame generation       each repeat becomes a frame made in between
                                        |
-   levels -> dither removal -> [enhance net] -> upscale -> [look] -> sharpen -> [grain]
+   levels -> dither removal -> [enhance net] -> upscale -> [banding] -> [look] -> [clarity] -> sharpen -> [grain]
                                        |
                                     screen            the sound is held back to land with it
 ```
@@ -311,6 +311,8 @@ menu only.
 | picture | colour > real frames keep the source's colour detail, colour from brightness (experimental) | | off |
 | picture | colour > colour read once (experimental) | | off |
 | picture | colour > colour position (experimental): standard, blue left red right, measure this source and what it measured | | standard |
+| picture | banding removal (experimental): off, low, medium, high | | off |
+| picture | clarity (experimental): off, low, medium, high | | off |
 | picture | noise filter (apple's temporal one, real frames only, ~10 ms a frame) | D | off |
 | picture | stabilise (experimental): the frame before mixed in along the motion, real frames only | | off |
 | picture | dither removal | B | on |
@@ -328,6 +330,10 @@ menu only.
 | picture | plain passthrough (all processing off, every frame shown as it came) | Z | off |
 | motion | frame generation | G | on |
 | motion | frame schedule: early, on the tick | E | on the tick |
+| motion | frame schedule > guess ahead, no wait (experimental, for this session) | | off |
+| motion | frame schedule > for guess ahead: brake off, soft, strong; holes stretched, keep the real frame, blended (experimental, for this session) | | brake off, holes blended |
+| motion | frame schedule > for guess ahead: motion as found, smoothed, smoothed where sure; the whole step, 85 %, 70 % of it (experimental, for this session) | | as found, the whole step |
+| motion | frame schedule > for guess ahead: keep the guess through a dropped frame, guess with the change of motion, real frame again where motion changes (experimental, for this session) | | on, off, off |
 | motion | still areas in generated frames: exact match only, soft, by motion against contrast (two kinds) | S | exact match only |
 | motion | generate at: full size, 1536×864, 1344×768, 1280×720 (apple's interpolator: smaller is faster and softer; metalfx: full size and 1280×720) | T | full size |
 | motion | generate at > fit larger sources (apple's interpolator: a source over its limit gets a copy shrunk to fit) | | on |
@@ -511,6 +517,32 @@ what goes on after.
 - **dither removal**: many games add a fine checker or noise pattern to hide banding. upscaled and sharpened it
   turns into grain. this takes it out before anything else touches the picture. leave it on unless a game
   looks smeared in flat areas.
+- **banding removal** (experimental, off): smooths the flat steps in skies, fog and dark gradients. **measured only, not
+  seen on a screen.** not the same as dither removal: that takes out the noise a game hides its steps under, this takes out
+  steps nobody hid. a game that does hide them has none: in seven recordings of one (its skies are full of fine noise) it
+  changed little more than the see-through map in the corner, and you should see no difference there. it is for older
+  games, films and squeezed video.
+  - **low** takes steps of one and two levels of 255, **medium** up to about three, **high** up to about five. on made-up
+    gradients at most 5 % of such a step was left, whatever the width of the bands (12 to 300 pixels at 1080p), up to 17 %
+    with noise on them. a clean step bigger than that
+    is left as it is; with noise on it it can come out a little harder than without the switch, then pick the next strength.
+    a higher one is not stronger on small steps: on the
+    recordings low changed the most.
+  - texture and edges stay: something counts as a band when the picture goes one way in small steps with flat ground
+    between them. up to a few pixels around text, wires and the horizon part of the steps can stay.
+  - the steps are looked for before dither removal and the upscaler and taken out after them. metalfx
+    draws an outline on every step, and a picture smoothed before it can only be kept in eight bits as a dither, which it turns into grain.
+  - what is smoothed lies between two levels the screen can show, so it gets a dither of one level, fixed to the
+    pixel: a still picture stands still. off below 540 lines.
+- **clarity** (experimental, off): more contrast between things that lie next to each other, over some 30 pixels at 1080p.
+  **measured only, not seen on a screen.** low, medium and high add about 9, 17 and 27 % of that contrast on seven recordings.
+  strongest in the mid tones, nothing at black and white, brightness only, the picture as a whole gets at most 0.6 of a level brighter.
+  - sharpening works on neighbouring pixels, this on patches. fine texture gains nearly as much.
+  - it is held back at outlines: beside an edge of 120 levels medium leaves a glow of 3, as high as the upscaler
+    alone does but twice as wide.
+    edges of 20 to 50 levels keep more of it, 4 to 6 at medium and up to 9 at high. metalfx's own bright line along
+    an edge gets stronger with it: turn sharpening down a step if edges look hard.
+  - it is taste, not repair: no detail is added.
 - **noise filter**: apple's temporal noise filter on the real frames. it compares each frame with the ones
   before it and averages out what flickers. costs about 10 ms a frame and is hard to see on a clean signal.
   worth trying on a grainy game, off otherwise.
@@ -609,8 +641,9 @@ are, and how to add one, is in [the gta6 weights and the others](#the-gta6-weigh
 the part that makes 30 move like 60, and the part with the most switches, because a generated frame is a guess
 and a guess needs watching.
 
-- **frame generation** only acts when the source repeats frames. 60 fps content is shown as it is. one cpu core
-  stays busy while it is on. turn it off for games where reaction time matters most.
+- **frame generation** only acts when the source repeats frames. 60 fps content is shown as it is (but for guess
+  ahead on a 120 hz screen, below). one cpu core stays busy while it is on. turn it off for games where reaction
+  time matters most.
 - **frame generator** (experimental): who makes the frames in between. **apple's** is the interpolator that comes
   with macos 26: it runs on the neural engine, takes about 11 ms a frame whatever the gpu is doing, and softens
   the picture a little. the **second generator** is a small flow net that runs on the gpu: it works out where
@@ -788,6 +821,95 @@ and a guess needs watching.
     vectors the other way, and a side whose vector does not lead back to where it started gives no detail. measured no
     gain: it changes pixels in every made frame, and the score by 0.01 db at most, down. kept to look at by eye.
 - **frame schedule**: on the tick gives the steadiest motion. early shows frames a few ms sooner (about 3).
+- **guess ahead, no wait** (experimental, for this session; motion > frame schedule): the schedules above hold each
+  real frame back until the frame in between is made, and that one needs the next real frame first. this turns it
+  round: a real frame goes up the moment it comes, and until the next one the screen gets a guess at where things are
+  going, made from that frame and the one before. what it buys is delay: from a frame's arrival to its present call
+  0.3 to 0.5 ms for a 30 fps game, against 33.7 on the tick and 28.8 early (runs without a window). the screen adds
+  its own on top, the same for all three.
+  - **what it costs in picture**: a frame in between knows both ends, a guess knows one. when motion stops, starts or
+    turns the guess runs on for one frame, and where something moves off ground it covered nothing shows what is there.
+    on seven test clips guesses were about 6 db further from the real frames than block matching's frames in between
+    (27.5 against 33.6). they are sharper than those, being one frame moved and not two mixed. for the best picture
+    leave it off.
+  - **it flickers**: real frames and guesses take turns, and what is wrong in a guess comes and goes at the game's rate.
+    seen on a screen with a 30 fps game at 60 hz, "a lot" of it. counted on seven recordings (small patches whose
+    brightness or fine detail is off the real frames around them, and off otherwise from one guess to the next): 13.6 %
+    of the picture, 6.0 with block matching's frames in between, 7.7 with frame generation off. dropped frames, hud
+    lock, still areas and an enhance net on every frame are not what does it, and the vectors of the guess about a third of
+    what it has over a frame in between. two picks below, motion and step, take some of it away.
+  - **enhance real frames only: not with it.** the net then changes real frames and not what moves in a guess, and 11 %
+    of the picture changes its brightness between the two (2 % with the net on every frame). run the net on both or on
+    neither. a line says so when the two are switched on together, the switch itself is left alone. presets that have
+    it on: standard and the three gta6 ones.
+  - **a still camera** is where it shows most: something walking or sliding over textured ground that does not move keeps
+    its back edge moving in the guess, its front edge only in part, so it gets narrower and wider again at the game's
+    rate (over plain ground the front stays whole): 67 % of the front strip comes through at 6 px a frame, 17 % at 24
+    (made-up scenes, motion as found; smoothed was not measured there). hud lock takes
+    the rest where that ground has stood still for over a second. with the camera moving 67 to 99 % come through.
+  - **where it acts**: a 30 fps game in a 60 hz signal, on any screen: one guess, halfway to the next frame, on the tick
+    between; on a 120 hz screen three, at 1/4, 1/2 and 3/4. a 60 fps game on a 120 hz screen: one guess, halfway,
+    between two ticks (three on a 240 hz screen by the same rule, not tried). a 60 fps game on a 60, 100 or 144 hz
+    screen, or one with a variable refresh up to 100 hz: none, no refresh of the screen lies at a fixed place
+    between two frames. a 20 fps game gets one guess a frame, a gap of more than four ticks none.
+  - **it needs** frame generation on, the output rate off, no plain passthrough and no apple super resolution in turns.
+    the frame generator does not matter: guesses are always made by block matching, the one picked stays picked and
+    makes the frames again once guess ahead is off. with an output rate on as well the output rate decides and guess
+    ahead idles; a line says so when either is switched on next to the other. while it is on, the overlay's frame schedule row is its own:
+    "on", the brake, how much of the picture was a hole, the picks; or "idle: " and why: needs frame generation,
+    passthrough, the output rate decides, super resolution in turns, block matching does not run here (its size, memory), generator not running, no
+    steady frames now, needs a screen at twice the frame rate, a cut, fast motion. early, the generated frame deadline
+    and late frames a refresh later decide nothing meanwhile. nothing of it is saved: every start has it off and its
+    picks as below.
+  - **what still works with it**, as each is set: find the whole picture's shift first, keep still things out of the
+    search (a hud comes out as the real frame has it), hud lock (but see a still camera, above), hud areas, cut test.
+    across a cut there is no guess, with the cut test off the plain one still looks for cuts.
+  - **what is left out of a guess** whatever is set, the settings stay: find small fast things (46 % more torn patches in
+    guesses, on all seven recordings), keep the followed character whole (more loose pixels), and the other switches
+    of block matching, which are for frames in between. still areas is always "soft" in a guess: the other rules took a
+    moving thing's front edge away over plain ground.
+  - **motion for guesses**: **as found** (chosen for now) is block matching's own, a vector for every pixel. it flips
+    between neighbours and from pair to pair, and edges and fine texture crumble. **smoothed** goes by one bent surface
+    through the search's coarser field (a point every 16 px): edges bend instead, flicker 10.4 %. small and thin things go
+    along with what is around them, there are half as many torn patches again by count (nearly twice as many with no dither removal and
+    no sharpening either), and it finds no holes, so those picks do
+    nothing. **smoothed where sure** takes the smooth motion only within 4 px of what was found: flicker 12.4 %, torn
+    patches as before. both read the picture with a crisper kernel, which alone gives 12.9 %. for guesses only.
+  - **the step**: **the whole**, **85 %** or **70 %** of the way to where the guess would go. everything wrong is smaller
+    then, and so is the step: flicker 12.3 and 11.6 %, the motion 10 and 29 % less even. with smoothed 9.9 and 9.7 %.
+    comes on top of the brake.
+  - **keep the guess through a dropped frame** (on): a game frame that comes late, or not at all, leaves the last guess
+    up for one more game frame. off: the real frame shows again, which is a step back in the middle of motion. where motion
+    really stopped the wrong guess stands that much longer. a late frame that is not quite a repeat (a spinner, a noisy
+    card) still shows the real frame. most 30 fps games move their picture a fixed step a frame,
+    late or not, so the guess after a frame one tick late goes as far as any other.
+  - **holes**, the ground just uncovered: **stretched** from what is beside it (torn edges on moving limbs), **keep the
+    real frame** (its own pixel there: the thing that moved away stays behind as a second copy), **blended**, half of
+    each (chosen: the fewest stray patches, a faint double edge). what slides in at the picture's edge is always the real
+    frame's own pixel.
+  - **brake** (off): **soft** shortens the guess by as much as the camera slowed over the last frame, **strong** by the
+    square of that, both to nothing when it turned round. they put guesses nearer the real picture where a camera slows
+    (1.4 and 1.9 db there, 0.3 and 0.5 db worse in steady motion), and made the motion a little less even (strong on
+    all seven recordings, soft on five). try strong where stops overshoot.
+  - **guess with the change of motion** (off) goes on with how the motion changed since the pair before: 3 % more even,
+    16 % more torn patches. **real frame again where motion changes** (off): no overshoot, a step at the game's rate
+    instead; less even.
+  - the picks are the best trade between even steps and stray patches among all 288 combinations, on seven recordings of
+    one 30 fps game with frames made to come late as often as in a real session (28 real frames a second). judged by numbers: how even the steps
+    are on the way to the screen, how much of a guess belongs nowhere, how sharp it is. steps back went from 4.7 a
+    second to 0.2, all of it from keeping the guess.
+  - with the noise filter a real frame waits for the filter (about 10 ms) and guesses are made from the unfiltered one,
+    so grain can pulse. an enhance net runs on every frame that goes up, guesses too (not enhance real frames only,
+    see above). that counts most with a 60 fps game on a 120 hz screen, 120 frames a second with 8.3 ms for each. gpu time a frame,
+    1080p to 1440p, three runs each without a window: 1.5 to 1.8 ms without a net, 5.4 with fsrcnnx 8-0-4-1, 7 with
+    artcnn c4f16. no guess came late with either; a bigger net has no room there.
+  - **cost**: a guess takes about 1 ms of gpu at 1080p with the gpu busy, 3.8 to 4.5 ms at a 30 fps game's pace, where the
+    gpu clocks down in between; about what a frame in between costs. motion smoothed adds 0.04 and 0.2 ms, smoothed
+    where sure 0.07 and 0.3, a shorter step nothing. between ticks at 120 hz it has 8.3 ms.
+  - **looked at**: once, one 30 fps game on one screen at 60 hz. the 120 hz cases ran without a window only (about 1 guess
+    in 100 late where frames are dropped, fewer without), not on a screen.
+  - the method follows published work on frame extrapolation, the brake, keeping the guess, a smooth field and a shorter
+    step follow mirage-for-pxplay; see `THIRD_PARTY_NOTICES.md`. the code is meyra's own.
 - **generated frame deadline** (early schedule): how long after a real frame arrives its generated frame is
   waited for. **by the slowest** (as it always was): the slowest frame of the last few seconds plus 2.5 ms, and
   never under 12 ms (6 while bring back detail acts, above). safe, but one slow frame holds every frame back, and the second generator on a shared gpu
@@ -1594,6 +1716,11 @@ capture start and log sections.
 - an audio input picked by hand is kept per source id, and macos likely gives a usb card a new id on another port: moved,
   it starts on automatic again (which finds a card's own sound by itself since 0.6.2). pick it again if needed.
 - interlaced formats are shown without deinterlacing.
+- guess ahead (new in v0.9.1): flickers, see there. how much each pick helps is counted, not seen yet. at 60 hz only. untried on a screen: 120 hz, whether a real frame and its
+  guess land on one refresh each there (59.94 against 120 drifts), a hard stop of the camera, sources other than 1080p.
+  every number is from one mac, and the picks from recordings of one game with late frames put in (one has a few of its
+  own). a game that moves its picture by the clock and not by the frame gets a guess half as far again as it should
+  after a late frame.
 - capture cards that deliver compressed video may defeat repeated-frame detection, which frame generation needs. the
   compressed layout has not been tried on a card that offers it. 4k60 from a usb card likely comes this way on a 5
   gbit/s link (it does not fit uncompressed): open, no log of it yet.
@@ -1666,6 +1793,7 @@ only place the version lives. `OUT`, `BUNDLE_ID` and `SIGN` can be overridden, e
 | `src/app.mm` | application, window, menus, source picker, overlay, command line |
 | `src/common.mm` | settings, log, clock |
 | `src/renderer.mm` | metal pipeline, frame analysis, presentation schedules, the output rate's path, render thread |
+| `src/guess.h` | guess ahead's rule: when a guess goes up and how far it goes, late frames, the brake, why it idles. plain c++, no app in it |
 | `src/slots.h` | the output rate's planner: which picture goes up on which slot, the delay, ride out, even out. plain c++, no app in it |
 | `src/sidefill.mm` | side bars: grey, glow, the stretch's last pass, the letterbox crop's zoom |
 | `src/canvas.mm` | side bars: glow with past picture |
@@ -1674,6 +1802,7 @@ only place the version lives. `OUT`, `BUNDLE_ID` and `SIGN` can be overridden, e
 | `src/debugreport.mm` | the debug report's machine, displays and settings parts, and what it takes out |
 | `src/waits.h`, `src/waits.mm` | log where frames wait: the present book and its hole verdicts (plain c++), the cpu and thread readers, the window's state, `-injectStall` |
 | `src/cadence.h` | comparing frames and timing them: tolerant repeats, scene cuts, the capture clock |
+| `src/picture.mm` | banding removal and clarity, their shaders, built the first time one of them is used, and their self-test |
 | `src/hashstab.mm` | shaders of hashed filters and stabilise, built the first time one of them is used |
 | `src/framegen.mm` | frame generation thread |
 | `src/detail.mm` | bring back detail from the real frames: media engine vectors and its shaders |
@@ -1723,7 +1852,7 @@ only place the version lives. `OUT`, `BUNDLE_ID` and `SIGN` can be overridden, e
 | `--update-revert-test APP KEPTDIR` | put a copy of the app back from the kept bundle (test) |
 | `--snapshot-at S`, `--capture-at S` | when `--snapshot` and `--capture-test` happen, in seconds (test) |
 | `--gamemode-test [on\|off\|-] [KEPT]` | the game mode launch step and switch on this bundle, prints and exits (test: it changes macos' per-app game mode flag) |
-| `--self-test` | checks that the I and M keys reach every choice and shift steps them back, the key table and the menu's keys, the debug report's name rules, audio input > automatic's rules, the audio output list, retries and volume steps, capture stalls through the sound buffer with ride out sound stalls off, on and automatic (made up, nothing plays), keep capture on time's rules (its numbers, set again when lost, giving up instead of fighting the system, the thread given back when off), option + T's reasons, the refresh pick, the settings' save and load, the probe's counting (`-probe`), log where frames wait's hole verdicts on made up frames (a late command buffer, a held one, a late call, none) and `-injectStall`'s reading, colour from brightness on made-up planes and the 4:2:2 copy real frames keep, the colour position measurement on made-up pictures and its menu entries in every state, and that the debug report keeps its event lines, prints and exits. never writes the saved settings. `make check` runs it |
+| `--self-test` | checks that the I and M keys reach every choice and shift steps them back, the key table and the menu's keys, the debug report's name rules, audio input > automatic's rules, the audio output list, retries and volume steps, capture stalls through the sound buffer with ride out sound stalls off, on and automatic (made up, nothing plays), keep capture on time's rules (its numbers, set again when lost, giving up instead of fighting the system, the thread given back when off), option + T's reasons, the refresh pick, the settings' save and load, the probe's counting (`-probe`), log where frames wait's hole verdicts on made up frames (a late command buffer, a held one, a late call, none) and `-injectStall`'s reading, colour from brightness on made-up planes and the 4:2:2 copy real frames keep, the colour position measurement on made-up pictures and its menu entries in every state, guess ahead's rule on made up ticks (30 fps at 60 and 120 hz, 60 at 120, late and dropped frames, cuts), its brake and its frames on made-up pans, and that the debug report keeps its event lines, prints and exits. never writes the saved settings. `make check` runs it |
 | `--audio-out-test` | sets up an output unit on every audio output the way a choice does, reads it back and takes it down, never started, so nothing plays. prints and exits (test) |
 
 </details>
@@ -1732,7 +1861,7 @@ only place the version lives. `OUT`, `BUNDLE_ID` and `SIGN` can be overridden, e
 <summary>setting keys, for <code>--set KEY=VALUE</code> and <code>-KEY VALUE</code></summary>
 
 setting keys: `levels`, `deband`, `upscale`, `sharpen`, `frameGen`, `early`, `passthrough`, `audio`,
-`audioTrimMs`, `refresh`, `overlay`, `overlayFull`, `checkUpdatesAtLaunch`, `srWithGen`, `srPad`, `vsync`, `colour`, `keepRes`, `gameModeOff` (since v0.6.0; v0.5.0's `gameMode` is read once and removed), `enhance`, `enhanceAt`, `enhanceDown`, `enhanceReal`, `enhanceHold`, `superSample`, `look` (0 to 3), `compare` (0 to 7), `netHalf`, `genSmall` (0 off, 1 1280×720, 2 1344×768, 3 1536×864; a saved yes still means 1), `genDeadline` (0, 1), `genLateNext`, `gpuAwake`, `genStill`, `genModel`, `denoise`, `hudLock`, `cutTest`, `repeatTol`, `ptsTime`, `hudStill`, `hudRects`, `hudShow`, and the experimental `genShift`, `genDoubt`, `repeatRoll`, `grain` (0 to 1), `stabilise`, `lateDrawable`, `drawables` (2 or 3), and for recording `recMaxHeight` (the file at most this high, 0 as
+`audioTrimMs`, `refresh`, `overlay`, `overlayFull`, `checkUpdatesAtLaunch`, `srWithGen`, `srPad`, `vsync`, `colour`, `keepRes`, `gameModeOff` (since v0.6.0; v0.5.0's `gameMode` is read once and removed), `enhance`, `enhanceAt`, `enhanceDown`, `enhanceReal`, `enhanceHold`, `superSample`, `look` (0 to 3), `banding` (0 to 3), `clarity` (0 to 3), `compare` (0 to 7), `netHalf`, `genSmall` (0 off, 1 1280×720, 2 1344×768, 3 1536×864; a saved yes still means 1), `genDeadline` (0, 1), `genLateNext`, `gpuAwake`, `genStill`, `genModel`, `denoise`, `hudLock`, `cutTest`, `repeatTol`, `ptsTime`, `hudStill`, `hudRects`, `hudShow`, and the experimental `genShift`, `genDoubt`, `repeatRoll`, `grain` (0 to 1), `stabilise`, `lateDrawable`, `drawables` (2 or 3), and for recording `recMaxHeight` (the file at most this high, 0 as
 shown, 1080), `recMbit` (bitrate in mbit, 0 by size), `recOverlay` (overlay and hint lines in the file), `recKeep`
 (keep the last 30 seconds). new in v0.6.0, all experimental: for block matching `genSmallFast`, `genFallback`,
 `genSides`, `genOutline`, `genCutGuard`, `genSharp`; for the output rate `rate` (0 off, 1 every signal tick, 2 every
@@ -1769,7 +1898,9 @@ in this order, each only when its switch was on in the run: with catch up or giv
 catch-up under way steps back from, else 0, and `yield`, y on a row of kind `yield`: a made frame left out, or with
 the output rate off an in-between not asked for. with line up with the screen's refresh, `held`, the ms a frame
 waited to go up just after a refresh, else 0. with apple's generator making every in-between asked for a pair,
-`made`, the quarter a made frame was made at, empty for the others. with log where frames wait, `commit`, `gpustart`,
+`made`, the quarter a made frame was made at, empty for the others. with guess ahead, `ahead`, 1 and how far past the
+real frame the guess is, in parts of the pair (1.5: half), and `brake`, what the brake left of that (1: all), both empty
+for the others. with log where frames wait, `commit`, `gpustart`,
 `gpuend`: the present's commit and the presenting command buffer's gpu start and end, seconds since launch, 0 where not
 known. with `-probe`, `probe` and `psame`, last, below).
 
@@ -1821,6 +1952,11 @@ waited for, in ms, 4 to 15, 12; lower is sooner with a quick generator, more lat
 filter's strength, 0 to 1, 0.5), `-chain PRE:POST` (which stages run before the interpolator on real frames and which
 after, on every frame; none set is `:DUS`, the usual order. the letters are in `src/common.h`).
 
+guess ahead, on the command line only: `-aheadRefreshes N` (as if the screen had n refreshes a signal tick, 1 to 4, for
+runs without a 120 hz screen). its switches are not setting keys: `--command genahead:1`, `aheadbrake:0` to `2`,
+`aheadholes:0` to `2`, `aheadkeep:0`, `aheadaccel:1`, `aheadturn:1`, `aheadfield:0` to `2` (motion as found, smoothed, smoothed where sure),
+`aheadstep:100`, `85` or `70` set them for the run.
+
 a few more sit with the switch they belong to: `-genModelDir DIR` (frame generator), `-genEdgeGuard 0` (metalfx
 with motion vectors), `-repeatAltGuard NO` (find repeats by their rhythm: a small step counts however much of the
 picture moved, for a card whose repeats come back more than 8 levels off at edges), `hudStill` (hud lock), `-recKeepSeconds N`, `-recMbit N` and `-recDir PATH` (recording),
@@ -1852,7 +1988,7 @@ compiled, not yet run on a card.
 
 </details>
 
-gpu milliseconds per step are in the overlay and on a `stages` line in the log (`-stageTimes NO` turns that off): convert, dither, enhance, upscale, shrink, sharpen, overlay, stabilise, against the frame time. it
+gpu milliseconds per step are in the overlay and on a `stages` line in the log (`-stageTimes NO` turns that off): convert, dither, enhance, upscale, shrink, sharpen, overlay, stabilise, banding, clarity, against the frame time. it
 reads gpu timestamps at the start and end of every pass. the net and metalfx are not passes of meyra's own, their
 time is what lies between two that are, so a net at the source's size followed by metalfx shows as one figure,
 `net+scale`. the numbers are time on the gpu's clock, other apps' gpu work that got in between included.
@@ -1899,7 +2035,7 @@ the counts of upscalers and frame generators are newer: recounted from the sourc
 | 88 of 88 | test pictures unchanged, bit for bit, with every new switch off |
 
 tried and thrown out along the way: guessing the next frame instead of making one in between (jittery, fuzzy,
-tree trunks waved), smoothing the motion field (no difference), a cleanup filter that made the picture mushy, and nets
-that learned from ps5 pro pictures and only blurred.
+tree trunks waved; since v0.9.1 there is another go at it, made another way: guess ahead), smoothing the motion
+field (no difference), a cleanup filter that made the picture mushy, and nets that learned from ps5 pro pictures and only blurred.
 
 licence and copyright: see [README.md](README.md#licence) and `LICENSE`.

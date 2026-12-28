@@ -835,6 +835,119 @@ kernel void putBack(texture2d<float, access::write> outY [[texture(0)]], texture
 }
 )M";
 
+// ahead(): a library of its own (the main source with this after it), made on first use, so nothing above changes.
+// the field holds each piece of the frame in between (t 0.5) and its motion over the pair. at t = 1 + f that piece sits
+// at its place there + (0.5 + f) v, so for an output pixel p the v that brought something to p is a fixed point,
+// v = field(p - (0.5 + f) v), found by repeating the look from a start (warping by fixed point iteration: bowles et
+// al. 2012). starts: the field at p and kAheadReach chroma px to each side, so a piece that came from further than the
+// own cell's vector reaches still finds its way. of the starts that settle (the field where they land agrees within
+// tol), the one whose piece matched best in the pair wins: where two pieces land on p, the one that was hidden in cur
+// matched worse (that is what covers what, the pair saw it); equal ones go to the first start. none settles: newly
+// uncovered ground or the edge of a fast thing, a hole. cur is then read at the warped place: only cur, the newest
+// real frame, so what is shown is never older than what is up already. accel: the field of the pair before, looked up
+// where this piece was then, gives the change of motion a pair; displacement from cur f v + f (1 + f) / 2 a. a place
+// whose source lies off the picture takes cur's own pixel.
+// bend: the field above has a vector a pixel and flips from one to the next, and between pairs: a guess crumbles at edges
+// and in fine texture. 1 (kBend) goes by the search's own cells instead, between them a cubic b-spline: a guess bends
+// where it broke, no place is without a vector (no holes), thin and small things go along with what is around them.
+// 2 (kBendSure) takes that vector only where one was found and the two are within kBendNear px; holes as without.
+// both read cur with the crisper kernel (look)
+static NSString *const kAheadSrc = @R"M(
+constant int kAheadStarts = 5;
+struct AP { float sw, sh, f, tol, margin, aMax, aShare, reach; int iters, accel, hold, still, blend, turn; float turnShare, turnMove; uint turnMin; int bend; float near; };
+static float2 vAt(texture2d<float, access::read> t, float2 c) {
+    int2 hi = int2(t.get_width(), t.get_height()) - 1;
+    return t.read(uint2(clamp(int2(floor(c)), int2(0), hi))).xy;
+}
+// the cells (8 chroma px each) as a surface: b-spline weights over the 4x4 around, the outer ones repeated
+static float2 bent(texture2d<float, access::read> t, float2 c) {
+    int2 hi = int2(t.get_width(), t.get_height()) - 1;
+    float2 q = c / 8.0f - 0.5f, i = floor(q), f = q - i, g = 1.0f - f, v = 0;
+    float2 w[4] = {g * g * g / 6.0f, ((3.0f * f - 6.0f) * f * f + 4.0f) / 6.0f, ((3.0f * g - 6.0f) * g * g + 4.0f) / 6.0f, f * f * f / 6.0f};
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 4; x++) v += w[x].x * w[y].y * t.read(uint2(clamp(int2(i) + int2(x - 1, y - 1), int2(0), hi))).xy;
+    return v;
+}
+kernel void ahead(texture2d<float, access::write> outY [[texture(0)]], texture2d<float, access::write> outC [[texture(1)]],
+                  texture2d<float> curY [[texture(2)]], texture2d<float> curC [[texture(3)]],
+                  texture2d<float, access::read> vec [[texture(4)]], texture2d<float, access::read> cost [[texture(5)]],
+                  texture2d<float, access::read> last [[texture(6)]], texture2d<float, access::read> cells [[texture(7)]],
+                  device atomic_uint *n [[buffer(0)]], constant AP &p [[buffer(7)]], uint2 gid [[thread_position_in_grid]]) {
+    float2 cq = float2(gid) + 0.5f, lq = cq * 2.0f, size = float2(p.sw, p.sh);
+    float k = (0.5f + p.f) * 0.5f; // the piece's place at t 0.5, back from p: v (luma px) times this, in chroma px
+    float2 d = 0, dh = 0; // dh: kHoleBlend's second place, cur at p
+    bool hole = false;
+    // kTurnHold: aheadTurn counted, just before, how much of what moves moved otherwise in the pair before
+    uint moved = atomic_load_explicit(&n[3], memory_order_relaxed), turned = atomic_load_explicit(&n[2], memory_order_relaxed);
+    bool hold = p.turn && moved >= p.turnMin && float(turned) > p.turnShare * float(moved);
+    if (!p.still && !hold) {
+        float r = p.reach;
+        float2 st[kAheadStarts] = {vAt(vec, cq), vAt(vec, cq + float2(r, 0)), vAt(vec, cq - float2(r, 0)), vAt(vec, cq + float2(0, r)), vAt(vec, cq - float2(0, r))};
+        float best = INFINITY, nearest = INFINITY;
+        float2 got = 0, closest = st[0];
+        bool found = false;
+        float2 b = 0;
+        if (p.bend) {
+            b = bent(cells, cq);
+            for (int j = 0; j < p.iters; j++) b = bent(cells, cq - b * k);
+        }
+        for (int i = 0; i < kAheadStarts && p.bend != 1; i++) {
+            float2 v = st[i];
+            for (int j = 0; j < p.iters; j++) v = vAt(vec, cq - v * k);
+            float2 m = cq - v * k;
+            float miss = length(vAt(vec, m) - v);
+            if (miss < nearest) { nearest = miss; closest = v; }
+            if (miss > p.tol) continue;
+            float c = cost.read(uint2(clamp(int2(floor(m)), int2(0), int2(vec.get_width(), vec.get_height()) - 1))).r;
+            if (!found || c < best - p.margin) { best = c; got = v; found = true; }
+        }
+        if (p.bend == 1) { got = b; found = true; }
+        else if (p.bend && found && length(b - got) < p.near) got = b;
+        hole = !found;
+        float2 v = found ? got : p.hold && !p.blend ? float2(0) : closest;
+        d = dh = v * p.f;
+        if (hole && p.blend) dh = 0;
+        if (p.accel && found) {
+            // where this piece sat at t 0.5 of the pair before: back half of v to prev, half of that pair's own v
+            float2 m = cq - v * k, w = vAt(last, m - v * 0.5f);
+            for (int j = 0; j < 2; j++) w = vAt(last, m - (v + w) * 0.25f);
+            if (length(vAt(last, m - (v + w) * 0.25f) - w) <= p.tol) {
+                float2 a = v - w;
+                float most = max(p.aMax, p.aShare * length(v)), la = length(a);
+                if (la > most) a *= most / la;
+                d += a * (p.f * (1.0f + p.f) * 0.5f);
+            }
+        }
+    }
+    // slid in at an edge: nothing in cur shows it. the edge's own row repeated was a barcode there, cur's own pixel is not seen
+    bool off = any(lq - d < 0.0f) || any(lq - d > size);
+    if (off) d = dh = 0;
+    for (int i = 0; i < 4; i++) {
+        float2 s = lq + float2(float(i % 2) - 0.5f, float(i / 2) - 0.5f);
+        float y = p.bend ? look(curY, s - d, 1) : sharp(curY, s - d, true);
+        if (hole && p.blend) y = 0.5f * (y + sharp(curY, s - dh, true));
+        outY.write(float4(saturate(y)), gid * 2 + uint2(i % 2, i / 2));
+    }
+    float2 c = curC.sample(tween, cq - d * 0.5f).rg;
+    if (hole && p.blend) c = 0.5f * (c + curC.sample(tween, cq - dh * 0.5f).rg);
+    outC.write(float4(c, 0, 0), gid);
+    uint h = simd_sum(hole ? 1u : 0u), o = simd_sum(off ? 1u : 0u);
+    if (simd_is_first()) { atomic_fetch_add_explicit(&n[0], h, memory_order_relaxed); atomic_fetch_add_explicit(&n[1], o, memory_order_relaxed); }
+}
+// kTurnHold, before ahead: over the field, the pieces that move (this pair or the one before, turnMove px or more)
+// and of those the ones whose motion changed by more than 0.6 of the larger (a stop, a start, a turn). no future
+// frame: what changed in the last pair is taken to go on changing, and the frame ahead is cur as it is
+kernel void aheadTurn(device atomic_uint *n [[buffer(0)]], texture2d<float, access::read> vec [[texture(0)]],
+                      texture2d<float, access::read> last [[texture(1)]], constant AP &p [[buffer(7)]], uint2 gid [[thread_position_in_grid]]) {
+    float2 m = float2(gid) + 0.5f, v = vec.read(gid).xy, w = vAt(last, m - v * 0.5f);
+    for (int j = 0; j < 2; j++) w = vAt(last, m - (v + w) * 0.25f);
+    float big = max(length(v), length(w));
+    bool moves = big >= p.turnMove, turned = moves && length(v - w) > 0.6f * big;
+    uint a = simd_sum(turned ? 1u : 0u), b = simd_sum(moves ? 1u : 0u);
+    if (simd_is_first()) { atomic_fetch_add_explicit(&n[2], a, memory_order_relaxed); atomic_fetch_add_explicit(&n[3], b, memory_order_relaxed); }
+}
+)M";
+
 // the numbers were picked on 60 fps game footage, the middle of n and n+2 against the real n+1 (2026-11-25)
 static const int kTopMax = 160;          // the top level is the first one at most this wide (1080p: 120, a pixel there is 16)
 static const int kRangeTop = 10;         // top level: zero +-10 px there, so +-160 px a frame at 1080p without genShift
@@ -893,12 +1006,29 @@ static const int kOwnStep = 2;
 static const float kEraseTol = 0.02f, kEraseAgreeLo = 2.0f / 255, kEraseAgreeHi = 6.0f / 255;
 static const int kEraseGrow = 2;
 
+// ahead(): the starts kAheadReach chroma px (12 full px) to each side, 4 looks each; a start settles when the field
+// where it lands is within 1.5 px of it; a later start takes over only with a pick cost lower by 0.002. accel: the
+// change a pair at most 2 px or half the motion, whichever is more. first values, not swept yet. on 60 fps clips
+// with every other frame held back (2026-12-14): against the frame after the newest, a still picture under a steady
+// pan 65 db (interpolation 68), smooth swings -3 db from interpolation (-0 with accel), a camera that stops or starts
+// a full miss. holes fill from the nearest start: cur at its own place (kHoleHold) scored up to 0.6 db lower on
+// game clips
+static const float kAheadReach = 6, kAheadTol = 1.5f, kAheadMargin = 0.002f, kAccelMax = 2, kAccelShare = 0.5f;
+static const int kAheadIters = 4;
+// kBendSure: the bent vector takes the found one's place from this close, full px. a first value, not swept
+static const float kBendNear = 4;
+// kTurnHold: the frame ahead is cur as it is when over kTurnShare of what moves (kTurnMove px a pair or more) changed
+// its motion against the pair before, and at least kTurnMin of the picture moves (a still picture with one small
+// thing moving is no turn)
+static const float kTurnShare = 0.3f, kTurnMove = 4, kTurnMin = 0.02f;
+
 struct Lv { int32_t rBlend, rNear, rZero; float step, toFull, lam, zeroBonus; int32_t rRaw, rWide; float wideOver, edge; };
 struct GP { int32_t range; float scale; };
 struct PK { float cellShare, zeroShare, zTie, zGap, zTex; };
 struct MP { float size[2], sig, floor, t; int32_t doubt, relook, still, fall; float lo, hi; int32_t sides, near, crisp, detail, mean; };
 struct SD { float lo, hi, sig; int32_t step; };
 struct BF { float lo, tol; int32_t steps; };
+struct AP { float sw, sh, f, tol, margin, aMax, aShare, reach; int32_t iters, accel, hold, still, blend, turn; float turnShare, turnMove; uint32_t turnMin; int32_t bend; float near; };
 
 static struct {
     id<MTLDevice> dev; // these once, kept over stop()
@@ -947,6 +1077,18 @@ static struct {
     id<MTLBuffer> eN;      // the count maskOut makes, shared
     CVPixelBufferRef ePrev = NULL, eCur = NULL; // the last pair stepped, compared only (not held), with their surfaces'
     uint64_t eSeed[2] = {0, 0};                 // ids and write counts: the same pair again does not step (a new or rewritten buffer does)
+    // guess ahead: its library and kernels (first use), the field of the pair before (accel, turnHold: swapped with vec
+    // at the next solve), the cur gS.vec's pair ended with (compared only, with its surface's id and write count; null:
+    // vec is no guess's pair), whether aLast is the pair just before the held one, the hole and off-edge counts
+    id<MTLLibrary> aLib;
+    id<MTLComputePipelineState> ahead, aheadTurn;
+    id<MTLTexture> aLast;
+    id<MTLBuffer> aN;
+    CVPixelBufferRef aCur = NULL;
+    uint64_t aSeed = 0;
+    bool aChain = false;
+    float aHoles = -1, aOff = -1;
+    int aTurned = -1;                      // the last ahead() held cur for a change of motion: 1, 0, -1 not asked or not known
     id<MTLBuffer> probeOut, fallN;         // a float4 per cell; a count per frame
     Figures fig = {};
     bool figOk = false;
@@ -969,6 +1111,7 @@ bool eraseFailed() { return gEraseFailed; }
 void measure(bool on) { gMeasure = on; }
 bool measuring() { return gMeasure; }
 bool lastFigures(Figures &f) { bool ok = gMeasure && gS.figOk; if (ok) f = gS.fig; return ok; }
+bool camera(float &x, float &y) { if (gS.figOk) { x = gS.fig.vx; y = gS.fig.vy; } return gS.figOk; }
 float lastFall(int i) { return gMeasure && i >= 0 && i < gS.fallFrames ? gS.fall[i] : -1; }
 bool refused() { return gRefused; }
 void retry() { gRefused = false; }
@@ -1002,6 +1145,7 @@ void stop() {
     gS.eY[0] = gS.eY[1] = gS.eC[0] = gS.eC[1] = nil; gS.epp.clear(); gS.eff.clear(); gS.eppB.clear(); gS.effB.clear(); gS.espare = gS.eOutY = gS.eOutC = nil;
     gS.eFresh = true; gS.eHaveLast = false; gS.eN = nil; gS.ePrev = gS.eCur = NULL; gErased = -1;
     gEraseFailed = false; // the next start sets it up again (its vectors are cleared above, so nothing piles up)
+    gS.aLast = nil; gS.aN = nil; gS.aCur = NULL; gS.aSeed = 0; gS.aChain = false; gS.aHoles = gS.aOff = -1; gS.aTurned = -1;
     if (gS.cache) CVMetalTextureCacheFlush(gS.cache, 0);
     gS.up = false;
 }
@@ -1198,6 +1342,7 @@ static void encodeFall(id<MTLComputeCommandEncoder> e, id<MTLTexture> const held
     run(e, gS.fallCount, g.width, g.height);
 }
 static bool measureUp();
+static bool aheadReady();
 static int ready(int how);
 
 static bool finish(id<MTLCommandBuffer> cb) {
@@ -1342,14 +1487,18 @@ bool generate(CVPixelBufferRef prev, CVPixelBufferRef cur, CVPixelBufferRef dst,
     for (CVMetalTextureRef t : keep) CFRelease(t);
     CVMetalTextureCacheFlush(gS.cache, 0); // the cache would otherwise hold on to every frame's planes
     letGo(); // gS.vec is this pair's now, not the held one's: and the held pair is not wanted after the any-rate path
+    gS.aCur = NULL; // nor a guess's
     return ok;
 }
 
 bool solve(CVPixelBufferRef prev, CVPixelBufferRef cur, bool, bool, bool motion, int how) {
     letGo();
     if (!motion || !(how & kWhole)) gS.whole = false; // a cut guard switched on again starts from a picture that fits
-    if (gMeasure) gS.figOk = false;
-    if (!gS.up || !fits(prev) || !fits(cur)) return false;
+    const bool ah = how & kAhead; // guess ahead: the camera's motion read back too, the field of the pair before kept
+    CVPixelBufferRef last = gS.aCur;
+    gS.aCur = NULL; gS.aChain = false; // until this one is through
+    if (gMeasure || ah) gS.figOk = false;
+    if (!gS.up || !fits(prev) || !fits(cur) || (ah && !aheadReady())) return false;
     gS.held[0] = (CVPixelBufferRef)CFRetain(prev);
     gS.held[1] = (CVPixelBufferRef)CFRetain(cur);
     for (int k = 0; k < 2; k++) {
@@ -1362,8 +1511,9 @@ bool solve(CVPixelBufferRef prev, CVPixelBufferRef cur, bool, bool, bool motion,
     id<MTLCommandBuffer> cb = [gS.queue commandBuffer];
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     *(uint32_t *)gS.unfitN.contents = 0;
+    if (ah && last) { std::swap(gS.vec, gS.aLast); gS.aChain = last == prev && seedOf(prev) == gS.aSeed && gS.aSeed; }
     encodeSolve(e, gS.heldY[0], gS.heldY[1], gSet.genShift, how, gS.heldC[0], gS.heldC[1], samePair(prev, cur));
-    bool probe = gMeasure && measureUp(); // the frame log only
+    bool probe = (gMeasure || ah) && measureUp(); // the frame log, and the brake's camera
     if (probe) encodeProbe(e);
     [e endEncoding];
     gS.solved = gS.vecOwn = finish(cb);
@@ -1374,6 +1524,7 @@ bool solve(CVPixelBufferRef prev, CVPixelBufferRef cur, bool, bool, bool motion,
         gS.whole = gS.whole ? gS.unfitShare >= kWholeOut : gS.unfitShare > kWholeIn;
     }
     gS.sides = gS.solved && (how & kSides);
+    if (ah && gS.solved && !gS.whole) { gS.aCur = cur; gS.aSeed = seedOf(cur); } // after a cut the field is no motion to go on from
     if (!gS.solved) letGo();
     return gS.solved;
 }
@@ -1414,6 +1565,82 @@ bool frames(const float *t, CVPixelBufferRef const *dst, int n, int how) {
 }
 
 bool frame(float t, CVPixelBufferRef dst, int how) { return frames(&t, &dst, 1, how); }
+
+// ahead(): its kernels and memory on first use. a failure is logged once and nothing is made ahead (the real frame stays)
+static bool aheadReady() {
+    if (gS.ahead && gS.aheadTurn && gS.aLast && gS.aN) return true;
+    static bool told = false;
+    if (!gS.ahead) {
+        NSError *err = nil;
+        id<MTLLibrary> lib = [gS.dev newLibraryWithSource:[kKernels stringByAppendingString:kAheadSrc] options:nil error:&err];
+        id<MTLFunction> a = [lib newFunctionWithName:@"ahead"], tu = [lib newFunctionWithName:@"aheadTurn"];
+        id<MTLComputePipelineState> pa = a ? [gS.dev newComputePipelineStateWithFunction:a error:nil] : nil;
+        id<MTLComputePipelineState> pt = tu ? [gS.dev newComputePipelineStateWithFunction:tu error:nil] : nil;
+        if (!pa || !pt) {
+            if (!told) { told = true; logLine("block generator: ahead kernels: %s", err ? err.localizedDescription.UTF8String : "a kernel could not be set up"); }
+            return false;
+        }
+        gS.aLib = lib; gS.ahead = pa; gS.aheadTurn = pt;
+    }
+    if (!gS.aLast) gS.aLast = image(gS.w / 2, gS.h / 2, MTLPixelFormatRG32Float, MTLStorageModePrivate);
+    if (!gS.aN) gS.aN = [gS.dev newBufferWithLength:4 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    if ((!gS.aLast || !gS.aN) && !told) { told = true; logLine("block generator: no memory for ahead"); }
+    return gS.aLast && gS.aN;
+}
+
+float lastHoles() { return gS.aHoles; }
+float lastOffEdge() { return gS.aOff; }
+int lastTurned() { return gS.aTurned; }
+
+bool ahead(float f, CVPixelBufferRef dst, int how) {
+    gS.aHoles = gS.aOff = -1; gS.aTurned = -1;
+    if (!gS.up || !gS.solved || !gS.vecOwn || !fits(dst) || !(f >= 0 && f <= 1) || !aheadReady()) return false;
+    bool accel = (how & kAccel) && gS.aChain, turn = (how & kTurnHold) && gS.aChain, whole = (how & kWhole) && gS.whole;
+    std::vector<CVMetalTextureRef> keep;
+    id<MTLTexture> outY = plane(dst, 0, true, keep), outC = plane(dst, 1, true, keep);
+    bool ok = outY && outC;
+    if (ok) {
+        id<MTLCommandBuffer> cb = [gS.queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+        // with still things out the warp reads cur's erased planes and cur's own pixels go back after
+        bool er = gS.erased && !whole;
+        AP ap = {(float)gS.w, (float)gS.h, f, kAheadTol, kAheadMargin, kAccelMax, kAccelShare, kAheadReach, kAheadIters, accel, (how & kHoleHold) != 0, whole,
+                 (how & kHoleBlend) != 0, turn, kTurnShare, kTurnMove, (uint32_t)(kTurnMin * gS.vec.width * gS.vec.height), how & kBend ? 1 : how & kBendSure ? 2 : 0, kBendNear};
+        memset(gS.aN.contents, 0, 4 * sizeof(uint32_t));
+        if (turn && !whole) { // its count first (serial dispatches: ahead reads it)
+            [e setTexture:gS.vec atIndex:0]; [e setTexture:gS.aLast atIndex:1];
+            [e setBuffer:gS.aN offset:0 atIndex:0];
+            [e setBytes:&ap length:sizeof ap atIndex:7];
+            run(e, gS.aheadTurn, gS.vec.width, gS.vec.height);
+        }
+        [e setTexture:er ? gS.eOutY : outY atIndex:0]; [e setTexture:er ? gS.eOutC : outC atIndex:1];
+        [e setTexture:er ? gS.eY[1] : gS.heldY[1] atIndex:2]; [e setTexture:er ? gS.eC[1] : gS.heldC[1] atIndex:3];
+        [e setTexture:gS.vec atIndex:4]; [e setTexture:gS.pickCost atIndex:5]; [e setTexture:gS.aLast atIndex:6];
+        [e setTexture:gS.raw[0] atIndex:7]; // the last solve's cells, medoid and gaps filled
+        [e setBuffer:gS.aN offset:0 atIndex:0];
+        [e setBytes:&ap length:sizeof ap atIndex:7];
+        run(e, gS.ahead, outC.width, outC.height);
+        if (er) {
+            float t = 1; // cur, not a mix: the hud as it is now
+            [e setTexture:outY atIndex:0]; [e setTexture:outC atIndex:1];
+            [e setTexture:gS.heldY[0] atIndex:2]; [e setTexture:gS.heldY[1] atIndex:3]; [e setTexture:gS.heldC[0] atIndex:4]; [e setTexture:gS.heldC[1] atIndex:5];
+            [e setTexture:gS.emask atIndex:6]; [e setTexture:gS.eOutY atIndex:8]; [e setTexture:gS.eOutC atIndex:9];
+            [e setBytes:&t length:sizeof t atIndex:7];
+            run(e, gS.putBack, outC.width, outC.height);
+        }
+        [e endEncoding];
+        ok = finish(cb);
+        if (ok) {
+            float n = float(outC.width * outC.height);
+            const uint32_t *c = (const uint32_t *)gS.aN.contents;
+            gS.aHoles = c[0] / n; gS.aOff = c[1] / n;
+            if (turn && !whole) gS.aTurned = c[3] >= ap.turnMin && c[2] > kTurnShare * c[3];
+        }
+    }
+    for (CVMetalTextureRef t : keep) CFRelease(t);
+    CVMetalTextureCacheFlush(gS.cache, 0);
+    return ok;
+}
 
 
 // the device, its kernels and the texture cache, once. nothing is kept unless all of it is there
@@ -1571,6 +1798,7 @@ bool start(int w, int h) {
         // switches already on: their kernels and memory now too, not on the first real pair
         ready((gSet.genSides ? kSides : 0) | (gSet.genOutline ? kBand : 0) | (gSet.genCutGuard ? kWhole : 0) | (gSet.genFallback ? kMean : 0) | (gSet.genSharp ? kCrisp | kDetail : 0) | (gSet.genHudErase ? kErase : 0));
         if (gSet.genShift && gSet.genShiftFade) { fadeUp(); fadeWait(); } // while starting, not on the first pair
+        if (gSet.genAhead) { aheadReady(); measureUp(); }
     }
     return true;
 }
@@ -1595,6 +1823,25 @@ static CVPixelBufferRef testFrame(int i, int w, int h, int wob = 0) { // wob: th
             else if (dx * dx + dy * dy <= 1) v = (x / 3) & 1 ? 170 : 60;                                // the character
             else if (x >= 500 && x < 560 && r >= 280 && r < 330) v = (((x / 5 + r / 5) & 1) ? 150 : 80) + ((i & 1) && i < 62) * 40; // flips
             y[r * ry + x] = (uint8_t)fminf(235, fmaxf(16, v));
+        }
+    for (int r = 0; r < h / 2; r++) for (int x = 0; x < w; x++) c[r * rc + x] = 128;
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return pb;
+}
+// ahead()'s ground: value noise on a 12 px grid (smooth between) and a little per pixel, panned px to the left
+static CVPixelBufferRef groundFrame(int px, int w, int h) {
+    CVPixelBufferRef pb = blank(w, h);
+    if (!pb) return NULL;
+    auto hash = [](int x, int y) { unsigned n = (unsigned)x * 73856093u ^ (unsigned)y * 19349663u; n = (n ^ (n >> 13)) * 1274126177u; return (float)((n >> 8) % 1000) / 1000.0f; };
+    CVPixelBufferLockBaseAddress(pb, 0);
+    uint8_t *y = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0), *c = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t ry = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), rc = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    for (int r = 0; r < h; r++)
+        for (int x = 0; x < w; x++) {
+            int gx = x + px, cx = gx / 12, cy = r / 12;
+            float fx = (gx % 12) / 12.0f, fy = (r % 12) / 12.0f;
+            float v = (hash(cx, cy) * (1 - fx) + hash(cx + 1, cy) * fx) * (1 - fy) + (hash(cx, cy + 1) * (1 - fx) + hash(cx + 1, cy + 1) * fx) * fy;
+            y[r * ry + x] = (uint8_t)(40 + 150 * v + 20 * hash(gx, r + 7777));
         }
     for (int r = 0; r < h / 2; r++) for (int x = 0; x < w; x++) c[r * rc + x] = 128;
     CVPixelBufferUnlockBaseAddress(pb, 0);
@@ -1759,6 +2006,147 @@ int selfTest() {
             snprintf(t, sizeof t, "block generator, still things out: a hud flickering by %d levels is taken out and comes back as the two frames' mean (worst %.1f levels)", wob, worst / 2.0);
             check(t, all && share > 0.02f && worst <= 2);
             for (auto p : fw) if (p) CFRelease(p);
+            gSet.genHudErase = false;
+        }
+    }
+    if (made) { // ahead(). testFrame's ground repeats every 30 px or so: the search finds a vector that fits the pair one period
+      // off (fine for a frame in between, wrong for one ahead), so this ground is value noise that does not repeat
+        stop();
+        char t[260];
+        if (!start(W, H)) check("block generator, ahead: a fresh start", false);
+        else {
+            auto bytes = [&](int i) { generate(f[i], f[i + 1], dst, false, false); return planesOf(dst); };
+            std::vector<uint8_t> genBefore = bytes(30);
+            CVPixelBufferRef g[5] = {groundFrame(60, W, H), groundFrame(72, W, H), groundFrame(78, W, H), groundFrame(84, W, H), groundFrame(90, W, H)};
+            bool ok = g[0] && g[1] && g[2] && g[3] && g[4];
+            auto off = [&](CVPixelBufferRef a, CVPixelBufferRef b) { // mean levels between two, away from the edges
+                std::vector<uint8_t> p = lumaOf(a), q = lumaOf(b);
+                double e = 0; int n = 0;
+                for (int r = 40; r < H - 40; r++) for (int x = 40; x < W - 60; x++) { e += abs(p[r * W + x] - q[r * W + x]); n++; }
+                return e / n;
+            };
+            // the pair pans 12 px: half a step past it is 6 px on, a whole one 12, from one solve
+            ok = ok && solve(g[0], g[1], false, false, true, kAhead);
+            float cx = 0, cy = 0;
+            bool cam = ok && camera(cx, cy);
+            double held = ok ? off(g[1], g[2]) : 0, half = ok && ahead(0.5f, dst, 0) ? off(dst, g[2]) : 99, full = ok && ahead(1.0f, dst, 0) ? off(dst, g[3]) : 99;
+            snprintf(t, sizeof t, "block generator, ahead: a pan half a step and a step past the newest frame lands where the pan goes on (off by %.2f and %.2f levels, %.1f held)", half, full, held);
+            check(t, half < 1.0 && full < 1.0 && held > 10 && lastHoles() >= 0);
+            snprintf(t, sizeof t, "block generator, ahead: the camera of a 12 px pan is read as 12 px (%.2f, %.2f)", cx, cy);
+            check(t, cam && fabsf(cx + 12) < 0.25f && fabsf(cy) < 0.25f);
+            // the pan goes left: 6 px come in at the right edge, nothing shows them, the newest frame's own pixels stay there
+            std::vector<uint8_t> e1 = ok && ahead(0.5f, dst, 0) ? lumaOf(dst) : std::vector<uint8_t>(W * H), n1 = lumaOf(g[1]);
+            int same = 0, rows = 0;
+            for (int r = 40; r < H - 40; r++) { bool eq = true; for (int x = W - 5; x < W; x++) eq = eq && e1[r * W + x] == n1[r * W + x]; same += eq; rows++; }
+            snprintf(t, sizeof t, "block generator, ahead: what slides in at an edge is the newest frame's own pixels, not its last column repeated (%d of %d rows)", same, rows);
+            check(t, ok && same > rows * 9 / 10 && lastOffEdge() > 0);
+            check("block generator, ahead: no step gives the newest frame as it is", ok && ahead(0, dst, 0) && planesOf(dst) == planesOf(g[1]));
+            // the smoothed motion: the same pan, by the cells (a wrong unit or half a cell off would miss it), and no holes in the first
+            double b1 = ok && ahead(0.5f, dst, kBend | kHoleBlend) ? off(dst, g[2]) : 99;
+            float h1 = lastHoles();
+            double b2 = ok && ahead(0.5f, dst, kBendSure | kHoleBlend) ? off(dst, g[2]) : 99, b3 = ok && ahead(0.5f * 0.7f, dst, kBend) ? off(dst, g[2]) : 0;
+            snprintf(t, sizeof t, "block generator, ahead: motion smoothed and smoothed where sure land a pan where it goes on (off by %.2f and %.2f levels, 70 %% of the step %.2f), the first with no holes", b1, b2, b3);
+            check(t, b1 < 1.0 && b2 < 1.0 && b3 > 2 * b1 && b3 < held && h1 == 0);
+            check("block generator, ahead: motion smoothed, no step gives the newest frame as it is, both ways", ok && ahead(0, dst, kBend) && planesOf(dst) == planesOf(g[1]) && ahead(0, dst, kBendSure) && planesOf(dst) == planesOf(g[1]));
+            { // the field a pixel moved off the search's cells: as found goes by it, smoothed never does, where sure only from 4 px on
+                std::vector<float> was(2 * gS.vec.width * gS.vec.height);
+                id<MTLBuffer> buf = [gS.dev newBufferWithLength:was.size() * 4 options:MTLResourceStorageModeShared];
+                auto blit = [&](bool out) {
+                    id<MTLCommandBuffer> cb = [gS.queue commandBuffer];
+                    id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+                    MTLSize z = MTLSizeMake(gS.vec.width, gS.vec.height, 1);
+                    if (out) [e copyFromTexture:gS.vec sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:z toBuffer:buf destinationOffset:0 destinationBytesPerRow:z.width * 8 destinationBytesPerImage:was.size() * 4];
+                    else [e copyFromBuffer:buf sourceOffset:0 sourceBytesPerRow:z.width * 8 sourceBytesPerImage:was.size() * 4 sourceSize:z toTexture:gS.vec destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    [e endEncoding];
+                    return finish(cb);
+                };
+                bool mv = ok && buf && blit(true);
+                if (mv) memcpy(was.data(), buf.contents, was.size() * 4);
+                std::vector<uint8_t> got[3][3]; // moved by 0, 2, 24 px; as found, smoothed, where sure
+                const float by[3] = {0, 2, 24};
+                const int hw[3] = {0, kBend, kBendSure};
+                for (int m = 0; m < 3 && mv; m++) {
+                    for (size_t i = 0; i < was.size(); i++) ((float *)buf.contents)[i] = was[i] + (i % 2 ? 0 : by[m]);
+                    mv = blit(false);
+                    for (int h = 0; h < 3 && mv; h++) { mv = ahead(0.5f, dst, hw[h]); got[m][h] = lumaOf(dst); }
+                }
+                auto apart = [&](int a, int b, int h) { int n = 0; for (int r = 40; mv && r < H - 40; r++) for (int x = 60; x < W - 60; x++) n += got[a][h][r * W + x] != got[b][h][r * W + x]; return n; };
+                if (buf && !was.empty()) { memcpy(buf.contents, was.data(), was.size() * 4); blit(false); }
+                snprintf(t, sizeof t, "block generator, ahead: a field moved 2 and 24 px off the search's cells: as found follows (%d, %d pixels), smoothed never (%d, %d), where sure only the far one (%d, %d)",
+                         apart(0, 1, 0), apart(0, 2, 0), apart(0, 1, 1), apart(0, 2, 1), apart(0, 1, 2), apart(0, 2, 2));
+                check(t, mv && apart(0, 1, 0) > 1000 && apart(0, 2, 0) > 1000 && !apart(0, 1, 1) && !apart(0, 2, 1) && !apart(0, 1, 2) && apart(0, 2, 2) > 1000);
+            }
+            if (CVPixelBufferRef wave = blank(W, H)) { // a field that slopes: the surface through the cells is the slope itself, so smoothed and as found land in the same place
+                CVPixelBufferLockBaseAddress(wave, 0);
+                uint8_t *y = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(wave, 0), *c = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(wave, 1);
+                size_t ry = CVPixelBufferGetBytesPerRowOfPlane(wave, 0), rc = CVPixelBufferGetBytesPerRowOfPlane(wave, 1);
+                for (int r = 0; r < H; r++) for (int x = 0; x < W; x++) y[r * ry + x] = (uint8_t)(20 + 2 * abs((x + r) % 200 - 100)); // soft, so the two kernels read alike
+                for (int r = 0; r < H / 2; r++) memset(c + r * rc, 128, W);
+                CVPixelBufferUnlockBaseAddress(wave, 0);
+                bool sl = solve(wave, wave, false, false, true, kAhead);
+                for (auto [tx, cell] : {std::pair{gS.vec, 1.0f}, std::pair{gS.raw[0], 8.0f}}) { // chroma px a texel
+                    size_t w = tx.width, h = tx.height;
+                    id<MTLBuffer> b = [gS.dev newBufferWithLength:w * h * 8 options:MTLResourceStorageModeShared];
+                    for (size_t k = 0; b && k < w * h; k++) { float *v = (float *)b.contents + 2 * k; v[0] = 0.25f * ((k % w + 0.5f) * cell - W / 4); v[1] = 0.25f * ((k / w + 0.5f) * cell - H / 4); }
+                    id<MTLCommandBuffer> cb = [gS.queue commandBuffer];
+                    id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+                    if (b) [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:w * 8 sourceBytesPerImage:w * h * 8 sourceSize:MTLSizeMake(w, h, 1) toTexture:tx destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    [e endEncoding];
+                    sl = sl && b && finish(cb);
+                }
+                CVPixelBufferRef two = blank(W, H);
+                double apart = sl && two && ahead(0.5f, dst, 0) && ahead(0.5f, two, kBend) ? off(dst, two) : 99, went = apart < 99 ? off(dst, wave) : 0;
+                snprintf(t, sizeof t, "block generator, ahead: where the motion slopes the smoothed surface has the slope, place and size of its cells right (%.2f levels from as found, %.1f from no step)", apart, went);
+                check(t, apart < 0.7 && went > 5);
+                if (two) CFRelease(two);
+                CFRelease(wave);
+                ok = ok && solve(g[0], g[1], false, false, true, kAhead); // back to the pan: the next row's pair goes on from it
+            }
+            // the change of motion: 12 px, then 6. it goes by the pair just before only, and shortens the step
+            bool chained = ok && solve(g[1], g[2], false, false, true, kAhead) && gS.aChain;
+            std::vector<uint8_t> plain = chained && ahead(1.0f, dst, 0) ? planesOf(dst) : std::vector<uint8_t>(), accel = chained && ahead(1.0f, dst, kAccel) ? planesOf(dst) : plain;
+            bool loose = ok && solve(g[3], g[4], false, false, true, kAhead) && !gS.aChain;
+            std::vector<uint8_t> plain2 = loose && ahead(1.0f, dst, 0) ? planesOf(dst) : std::vector<uint8_t>(), accel2 = loose && ahead(1.0f, dst, kAccel) ? planesOf(dst) : std::vector<uint8_t>();
+            check("block generator, ahead: the change of motion goes by the pair just before, and by no other", chained && loose && !plain.empty() && accel != plain && !plain2.empty() && accel2 == plain2);
+            check("block generator, ahead: generate() makes the same bytes after it", bytes(30) == genBefore);
+            { // the motion and strength picks are for guesses only: set, and their bits given to it, a frame in between is the same
+                gSet.aheadField = 1; gSet.aheadStep = 70;
+                CVPixelBufferRef odd = groundFrame(73, W, H); // 13 px: half way sits between pixels, where the kernels differ
+                bool set = bytes(30) == genBefore, bits = odd && generate(g[0], odd, dst, false, false);
+                std::vector<uint8_t> a = planesOf(dst);
+                bits = bits && generate(g[0], odd, dst, false, false, kBend | kBendSure) && planesOf(dst) == a;
+                if (odd) CFRelease(odd);
+                gSet.aheadField = 0; gSet.aheadStep = 100;
+                check("block generator, ahead: the motion and strength picks change nothing in a frame in between", set && bits);
+            }
+            check("block generator, ahead: nothing is made from a pair solved for something else", ok && generate(g[0], g[1], dst, false, false) && !ahead(0.5f, dst, 0));
+            for (auto p : g) if (p) CFRelease(p);
+            // a cut: nothing in prev fits, kWhole gives cur as it is
+            CVPixelBufferRef noise = blank(W, H);
+            if (noise) {
+                CVPixelBufferLockBaseAddress(noise, 0);
+                uint8_t *y = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(noise, 0), *c = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(noise, 1);
+                size_t ry = CVPixelBufferGetBytesPerRowOfPlane(noise, 0), rc = CVPixelBufferGetBytesPerRowOfPlane(noise, 1);
+                for (int r = 0; r < H; r++) for (int x = 0; x < W; x++) y[r * ry + x] = (uint8_t)(16 + ((unsigned)(x * 2654435761u ^ r * 40503u) >> 7) % 220);
+                for (int r = 0; r < H / 2; r++) for (int x = 0; x < W; x++) c[r * rc + x] = 128;
+                CVPixelBufferUnlockBaseAddress(noise, 0);
+            }
+            bool cut = noise && solve(noise, f[20], false, false, true, kAhead | kWhole) && ahead(0.5f, dst, kWhole | kBend) && planesOf(dst) == planesOf(f[20]) && ahead(0.5f, dst, kWhole);
+            check("block generator, ahead: across a cut kWhole gives the newest frame as it is", cut && planesOf(dst) == planesOf(f[20]) && !gS.aCur);
+            if (noise) CFRelease(noise);
+            // still things out: after a second of pairs the hud and the still character come out as cur has them
+            gSet.genHudErase = true;
+            for (int i = 0; i < 60; i++) generate(f[i], f[i + 1], dst, false, false);
+            bool hk = solve(f[60], f[61], false, false, true, kAhead) && ahead(0.5f, dst, 0);
+            std::vector<uint8_t> o = lumaOf(dst), c61 = lumaOf(f[61]);
+            int worst = 0;
+            for (int r = 0; r < H; r++)
+                for (int x = 0; x < W; x++) {
+                    float dx = (x - 320) / 36.0f, dy = (r - 200) / 66.0f;
+                    if (dx * dx + dy * dy <= 1 || (x >= 24 && x < 136 && r >= 24 && r < 76)) worst = std::max(worst, abs(o[r * W + x] - c61[r * W + x]));
+                }
+            snprintf(t, sizeof t, "block generator, ahead: with still things out the hud and the still character are the newest frame's (worst %d levels)", worst);
+            check(t, hk && erasedShare() > 0.02f && worst <= 1);
             gSet.genHudErase = false;
         }
     }

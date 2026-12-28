@@ -13,7 +13,8 @@ namespace framegen {
 bool available();                // os and hardware support it at all
 void startThread();
 void stopThread();                // at quit, after the render thread
-int model();                     // the generator in use: gSet.genModel, or 0 (apple's) while the second one's files are missing or the block generator is refused
+int picked();                    // the generator chosen, as below without guess ahead
+int model();                     // the generator in use: block matching while guess ahead makes the frames (guess::generator), else gSet.genModel, or 0 (apple's) while the second one's files are missing or the block generator is refused
 const char *modelNote();         // "" or why the chosen generator is not the one in use
 bool ready(int w, int h, int model = 0); // session up for this size and generator. asking starts (or restarts) the session
 // 420v, both retained by us while needed. ready: the frames are still being written (gpu work, the noise filter),
@@ -54,6 +55,13 @@ bool making();                   // any rate: a pair's frames are being made rig
 bool handedBackAt(long pair);     // the same for a pair of the any-rate path
 bool comingAfter(long pair, float t); // a position of pair past t (by 0.02) is made, waiting or being made: not one replaced, dropped or failed
 void dropAt();                   // every frame kept and the request waiting are let go (the path starts over or ends)
+// guess ahead (guess.h): requestAt with blocks::kAhead in how asks for guesses past cur, at t = 1 + the step in parts of the
+// pair (block matching only, another generator makes nothing for it), taken by takeAt. the pairs' numbers go up by one
+// from a real frame to the next and skip one where the pair before is not to be gone by (a cut); gap: the pair's length.
+// the brake (gSet.aheadBrake) shortens the step made, not the t it is taken by. aheadOf: what one was made with
+struct Ahead { float holes; int turned; float gain; }; // blocks::lastHoles, lastTurned, the brake's 0..1
+float aheadStepOf(float at, float gain); // the step made for a guess asked at t: what the brake left of it, times the strength pick
+bool aheadOf(CVPixelBufferRef pb, Ahead &a);
 double pairMs();                 // from a request to its frames, each against its own slot (made - asked - (t - t0) * gap): 95 of the last 120, 0 before 20
 
 // genMulti, any rate with apple's generator: its session is made for the quarter grid (1/4, 1/2, 3/4) and a pair's

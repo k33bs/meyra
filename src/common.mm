@@ -257,6 +257,8 @@ void settingsLoad() {
     gSet.overlay = [d boolForKey:@"overlay"];
     gSet.overlayFull = [d boolForKey:@"overlayFull"];
     gSet.look = (int)((([d integerForKey:@"look"] % 4) + 4) % 4);
+    gSet.banding = (int)std::clamp<NSInteger>([d integerForKey:@"banding"], 0, 3);
+    gSet.clarity = (int)std::clamp<NSInteger>([d integerForKey:@"clarity"], 0, 3);
     gSet.compare = (int)((([d integerForKey:@"compare"] % 8) + 8) % 8);
     gSet.genFloor = [d objectForKey:@"genFloor"] ? fminf(15, fmaxf(4, [d floatForKey:@"genFloor"])) : 12;
     { // was a switch: a saved or typed yes is 1, 1280x720
@@ -439,6 +441,8 @@ id settingsValue(const char *key) {
     if ([k isEqual:@"overlay"]) return @((BOOL)(gSet.overlay));
     if ([k isEqual:@"overlayFull"]) return @((BOOL)(gSet.overlayFull));
     if ([k isEqual:@"look"]) return @((NSInteger)(gSet.look));
+    if ([k isEqual:@"banding"]) return @((NSInteger)(gSet.banding));
+    if ([k isEqual:@"clarity"]) return @((NSInteger)(gSet.clarity));
     if ([k isEqual:@"compare"]) return @((NSInteger)(gSet.compare));
     if ([k isEqual:@"hudRects"]) return gSet.hudN ? (id)@(hudRectsText().c_str()) : NSNull.null;
     if ([k isEqual:@"hudShow"]) return @((BOOL)(gSet.hudShow));

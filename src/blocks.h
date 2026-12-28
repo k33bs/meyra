@@ -45,11 +45,28 @@ enum { kRelook = 1, kTimeBlend = 2, kFallback = 4, kSmall = 8, kSides = 16, kNea
 bool solve(CVPixelBufferRef prev, CVPixelBufferRef cur, bool full, bool sd, bool motion = true, int how = 0);
 bool frame(float t, CVPixelBufferRef dst, int how = 0);
 bool frames(const float *t, CVPixelBufferRef const *dst, int n, int how = 0);
+// guess ahead (experimental): a frame past cur, from prev and cur only, so nothing waits for the next real frame. solve()
+// with kAhead once per pair, then ahead() at each f, in pairs past cur: 0.5 for 60 fps at 120 hz or 30 in 60 hz, less
+// after a dropped frame. one gpu round each.
+// the pair's field is followed forward to where each piece will be (a fixed point, from a few starts), cur is warped
+// along it; where no start traces back to a piece (newly uncovered ground) it is a hole: the start that came nearest,
+// cur at its own place with kHoleHold, half of each with kHoleBlend. still things out (gSet.genHudErase) come back as
+// cur's own pixels. kAccel adds the change of motion against the pair before, within limits; kTurnHold gives cur as it
+// is when much of what moves changed its motion against the pair before (a stop, a start, a turn). both only when the
+// solve before was the pair just before this one (its cur this prev); the caller leaves them out where the two pairs
+// are not the same length. kWhole (both calls): a picture that fits no vector gives cur as it is.
+// measured 2026-12-15: kHoleBlend by a hair on the numbers, with a faint double edge by eye; kTurnHold lost
+enum { kAccel = 16384, kHoleHold = 32768, kHoleBlend = 65536, kTurnHold = 131072, kAhead = 262144, kBend = 524288, kBendSure = 1048576 };
+bool ahead(float f, CVPixelBufferRef dst, int how = 0);
+float lastHoles();    // of the last ahead(): the share of the picture that was a hole, -1 none made
+float lastOffEdge();  // of the last ahead(): the share whose source lay off the picture (slid in at an edge)
+int lastTurned();     // of the last ahead() with kTurnHold: 1 it held cur for a change of motion, 0 not, -1 not asked or no pair before
+bool camera(float &x, float &y); // of the last solve() with kAhead: the picture's median motion, px prev to cur. false: not known
 double lastGpuMs();   // gpu time of the last frame, for tests
 float lastUnfit();    // kWhole: the share of the picture the last solve found unfit, negative while given up (tests)
 int shiftFadeState(); // genShiftFade's kernel: 0 not asked, 1 being made (in the background on first use; until then shift first keeps its plain cost), 2 there, 3 failed
 float erasedShare();  // kErase: the share of the picture the last solve took out, -1 when it took nothing out (off). any thread
-int selfTest();       // --self-test: kErase on made-up frames (a gpu round, skipped without metal). prints, returns failures
+int selfTest();       // --self-test: kErase and ahead() on made-up frames (a gpu round, skipped without metal). prints, returns failures
 
 // figures for the frame log (renderer -frameLog), off unless measure(true): off, nothing below is compiled, run or
 // read. a kernel library of its own; solve() and frames() add a pass each and read a small shared buffer back after

@@ -93,12 +93,27 @@ struct Settings {
     std::atomic<bool> cutTest{false};     // grid + histogram scene cut test with flash rejection, instead of the single mean difference
     std::atomic<bool> assume30{false}; // session only; opt in for known 30 fps content
     std::atomic<bool> repeatAlt{false};   // session only: repeats found by the rhythm of the steps between frames (cadence::AltLock)
+    // session only, never saved: guess ahead, no wait (guess.h). real frames up on their own tick, guesses of the frames
+    // past each until the next one comes (block matching only). its sub-switches, at the best trade between even steps and
+    // patches that belong nowhere in a sweep of all of them over seven recordings (2026-12-24):
+    // holes 0 stretched from what is next to them, 1 the real frame's own pixel (the most old picture left behind), 2 half
+    // and half (the fewest patches). the brake where the camera slows, 0 off, 1 soft, 2 strong: off, it made the steps less
+    // even. the last guess kept up through a late or dropped frame, not the real frame again: on, the real frame again was
+    // a step back at every one. the change of motion added: off, a little more even for more patches. the real frame
+    // again where motion changed: off, less even
+    // the motion a guess goes by (aheadField): 0 as found, a vector a pixel. it flips from one pixel and one pair to the
+    // next, about a third of what a guess flickers more than a frame in between. 1 smoothed, the search's cells as one bent
+    // surface. 2 smoothed where that is within 4 px of what was found. how much of its step a guess goes, % (aheadStep): 100, 85, 70. by eye, not decided yet
+    std::atomic<bool> genAhead{false}, aheadAccel{false}, aheadTurn{false}, aheadKeep{true};
+    std::atomic<int> aheadHoles{2}, aheadBrake{0}, aheadField{0}, aheadStep{100};
     std::atomic<bool> repeatTol{false};   // a repeated frame may differ by a few levels (noisy usb cards), instead of exact
     std::atomic<bool> ptsTime{false};     // presents timed from the capture timestamps with a tracked offset, instead of arrival time
     std::atomic<bool> rtCapture{false};   // source > keep capture on time under load: blackmagic's callback thread in the real-time band (rtcap.h)
     std::atomic<bool> enhanceReal{false}; // the net runs on real frames only, generated ones reuse its stored change where still
     std::atomic<bool> enhanceHold{false}; // what the net adds is held steady over time where the picture is still
     std::atomic<int> look{0};            // tone curve and colour factor before the last pass: 0 off, 1 mild, 2 middle, 3 strong
+    std::atomic<int> banding{0};         // experimental, banding removal (picture.h): 0 off, 1 low, 2 medium, 3 high
+    std::atomic<int> clarity{0};         // experimental, clarity (picture.h): 0 off, 1 low, 2 medium, 3 high
     std::atomic<bool> superSample{false}; // upscaler runs to twice the window, then an exact area shrink
     std::atomic<int> chain{kPostD | kPostU | kPostS}; // which stages run where (hidden, see chainParse)
     // hud areas (setting hudRects, "x,y,w,h;x,y,w,h"): up to 8 rectangles in parts of the picture that take the real
@@ -168,6 +183,8 @@ id settingsValue(const char *key);       // what settingsSave writes: NSNumber /
 inline bool effDeband() { return gSet.deband && !gSet.passthrough; }
 inline int effUpscale() { return gSet.passthrough ? 0 : gSet.upscale.load(); }
 inline int effEnhance() { return gSet.passthrough ? 0 : gSet.enhance.load(); }
+inline int effBanding() { return gSet.passthrough ? 0 : gSet.banding.load(); }
+inline int effClarity() { return gSet.passthrough ? 0 : gSet.clarity.load(); }
 inline float effSharpen() { return gSet.passthrough ? 0 : gSet.sharpen.load(); }
 inline bool effFrameGen() { return gSet.frameGen && !gSet.passthrough; }
 // genSmall's sizes, by the setting's number

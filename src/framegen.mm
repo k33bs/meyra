@@ -12,6 +12,7 @@
 #include "detail.h"
 #include "common.h"
 #include "fit.h"
+#include "guess.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -21,6 +22,7 @@
 #include <unistd.h>
 #include <vector>
 
+namespace renderer { bool deepNow(); }
 namespace framegen {
 
 static os_unfair_lock gLock = OS_UNFAIR_LOCK_INIT;
@@ -102,11 +104,13 @@ bool available() { // a function-local static: filled once, safely, whichever th
     return v;
 }
 
-int model() {
+int picked() {
     int m = gSet.genModel;
     if (m == 4) return mfxgen::available() && !mfxgen::refused() ? 4 : 0; // 4: metalfx, macos 26, refused at runtime: apple's
     return m == 3 ? (blocks::refused() ? 0 : 3) : m && flyhigh::installed() ? m : 0; // 3 needs no files, only a start that worked
 }
+
+int model() { return guess::generator(gSet.genAhead && effFrameGen(), rateRuns(), renderer::deepNow(), blocks::refused(), picked()); }
 
 const char *modelNote() { return gSet.genModel == 4 ? mfxgen::note() : gSet.genModel == 3 ? blocks::note() : gSet.genModel ? flyhigh::note() : ""; }
 
@@ -451,6 +455,37 @@ static void frameMade(CVPixelBufferRef dst, const Figures &f) {
     os_unfair_lock_lock(&gLock);
     gPs.fallN++; gPs.fallSum += f.fall; gPs.fallMax = fmax(gPs.fallMax, f.fall);
     os_unfair_lock_unlock(&gLock);
+}
+
+// guess ahead: what a guess was made with, onto it before it is kept, as the figures are
+static const CFStringRef kAheadKey = CFSTR("meyra.ahead");
+bool aheadOf(CVPixelBufferRef pb, Ahead &a) {
+    CFTypeRef d = pb ? CVBufferCopyAttachment(pb, kAheadKey, NULL) : NULL;
+    bool ok = d && CFGetTypeID(d) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)d) == sizeof a;
+    if (ok) CFDataGetBytes((CFDataRef)d, CFRangeMake(0, sizeof a), (UInt8 *)&a);
+    if (d) CFRelease(d);
+    return ok;
+}
+static void aheadMade(CVPixelBufferRef dst, float gain) {
+    Ahead a = {blocks::lastHoles(), blocks::lastTurned(), gain};
+    CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&a, sizeof a);
+    if (d) { CVBufferSetAttachment(dst, kAheadKey, d, kCVAttachmentMode_ShouldNotPropagate); CFRelease(d); }
+}
+float aheadStepOf(float at, float gain) { return (at - 1) * gain * guess::partOf(gSet.aheadStep); }
+// the pair just solved against the one before it (generator thread): the brake's gain, 1 with no pair before or no camera.
+// how loses the change-of-motion bits where the pairs are not neighbours or not the same length: not alike then
+static float aheadPair(long pair, double gap, int &how) {
+    static guess::Brake brake;
+    static long last = -2;
+    static double lastGap;
+    bool next = pair == last + 1;
+    if (!next) brake.clear();
+    if (!next || fabs(gap - lastGap) > 0.01 * gap) how &= ~(blocks::kAccel | blocks::kTurnHold);
+    last = pair; lastGap = gap;
+    float x, y;
+    if (blocks::camera(x, y)) return brake.gain(x, y, gap, gSet.aheadBrake);
+    brake.clear();
+    return 1;
 }
 
 // genmulti's check of the first calls: 8 rows of luma, evenly down the frame. a pair whose rows differ and are not
@@ -827,6 +862,8 @@ static void loop() {
                 double worst = -1; // made - asked - (t - t0) * gap: each frame against its own slot, the worst of the pair
                 double solveMs = 0; // the overlay's generator time: the pair's first frame carries the solve (the old path's had it inside)
                 if (ok && any) { tried = true; double ts = nowSec(); ok = blocks::solve(r.prev, r.cur, r.full, r.sd, !(r.how & blocks::kTimeBlend), r.how); solveMs = (nowSec() - ts) * 1000; }
+                const bool ahead = any && (r.how & blocks::kAhead);
+                float gain = ahead && ok ? aheadPair(r.pair, r.gap, r.how) : 1;
                 bool measure = any && blocks::measuring(); // the frame log only
                 Figures fig = {};
                 if (measure && ok) {
@@ -863,8 +900,9 @@ static void loop() {
                     tag709(dst);
                     tried = true;
                     if (any) {
-                        ok = blocks::frame(at[i], dst, r.how);
-                        if (ok && measure) { fig.fall = blocks::lastFall(); frameMade(dst, fig); }
+                        ok = ahead ? blocks::ahead(aheadStepOf(at[i], gain), dst, r.how) : blocks::frame(at[i], dst, r.how);
+                        if (ok && ahead) aheadMade(dst, gain);
+                        if (ok && measure) { fig.fall = ahead ? -1 : blocks::lastFall(); frameMade(dst, fig); }
                     } else if (gReadyM) ok = gReadyM == 4 ? mfxgen::generate(r.prev, r.cur, dst) : flyhigh::generate(r.prev, r.cur, dst, r.full, r.sd);
                     else {
                         VTFrameProcessorFrame *fp = [[VTFrameProcessorFrame alloc] initWithBuffer:r.prev presentationTimeStamp:CMTimeMake(0, 30000)];

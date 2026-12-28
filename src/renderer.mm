@@ -13,6 +13,7 @@
 #include "common.h"
 #include "framegen.h"
 #include "fit.h"
+#include "guess.h"
 #include "detail.h"
 #include "blocks.h"
 #include "slots.h"
@@ -21,6 +22,7 @@
 #include "noise.h"
 #include "probe.h"
 #include "record.h"
+#include "picture.h"
 #include "sidefill.h"
 #include "sitemeasure.h"
 #include "superres.h"
@@ -83,7 +85,10 @@ void replayLoop(int n) { gLoop = n; }
 // is the planned position), empty for the others
 // presentStats on in the run: three more after made, before the probe's: commit, gpustart, gpuend (seconds since launch,
 // the presenting command buffer's), 0 where not known
-struct LogRow { const char *kind; int frame; double arrival, present, presented, gpu, gen, content, due; float t; char slot; framegen::Figures fig; float catchMs; char yield; float holdMs; float made; double commitT, gs, ge; };
+static float gAheadT, gAheadGain; // guess ahead: 1 + the step of the guess going up now and its brake (its log row), 0 otherwise
+static bool gLogAhead; // the frame log's ahead and brake columns: a guess was logged in the run
+static double gAheadUnit; // guess ahead between ticks: the refresh presents are apart, 0 otherwise. render thread
+struct LogRow { const char *kind; int frame; double arrival, present, presented, gpu, gen, content, due; float t; char slot; framegen::Figures fig; float catchMs; char yield; float holdMs; float made; double commitT, gs, ge; float brake; };
 static LogRow *gLog;
 static const int kLogMax = 200000;        // 55 minutes at 60
 static std::atomic<int> gLogN{0};
@@ -353,6 +358,9 @@ bool cropOn() { return gCropOn; }
 void lastSize(int &w, int &h, int &fw, int &fh, int &up) { w = gInfoW; h = gInfoH; fw = gInfoFitW; fh = gInfoFitH; up = gInfoUp; }
 int enhanceRan() { return gInfoNet; }
 static std::atomic<double> gStabRanAt{-1}; // when stabilise last steadied a frame (render thread writes)
+static std::atomic<int> gBandSt{0}, gClearSt{0};
+int bandState() { return gBandSt; }
+int clearState() { return gClearSt; }
 bool stabRan() { double t = gStabRanAt; return t >= 0 && nowSec() - t < 0.5; }
 
 void setLabels(id<MTLTexture> t) { os_unfair_lock_lock(&gLock); gLabelTex = t; os_unfair_lock_unlock(&gLock); }
@@ -423,7 +431,7 @@ static bool gStOn;
 static id<MTLCounterSet> gStSet;
 static const double gStMs = 1e-6;                           // timestamps are in ns here: the stages of a buffer add up to its own gpu time
 static NSMutableArray<id<MTLCounterSampleBuffer>> *gStFree; // under gLock. frames overlap on the gpu, so each command buffer has its own until it is read
-static const int kStPasses = 16;
+static const int kStPasses = 48; // banding removal and clarity are 23 small ones
 struct StCtx { id<MTLCounterSampleBuffer> buf; int n = 0; uint8_t st[kStPasses]; };
 static std::shared_ptr<StCtx> gStCtx;                       // render thread: the command buffer being encoded
 static id<MTLCommandBuffer> gStCb;
@@ -438,6 +446,7 @@ static void stInit() {
 }
 static void stSample(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> pipe, MTLRenderPassDescriptor *rp);
 static bool gStInStab; // stabilise's passes are being encoded: their own stage
+static int gStPic = -1; // picture.h's are: kStBands or kStClarity
 
 static void pass(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> pipe, id<MTLTexture> src, id<MTLTexture> src2, id<MTLTexture> dst, MTLViewport vp,
                  const void *u, bool keepDst = false, id<MTLTexture> src3 = nil, id<MTLTexture> src4 = nil, id<MTLTexture> src5 = nil, id<MTLTexture> src6 = nil,
@@ -499,7 +508,7 @@ static void stSample(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> pipe, M
     }
     StCtx *c = gStCtx.get();
     if (!c || c->n >= kStPasses) return;
-    c->st[c->n] = gStInStab ? kStStab : pipe == gPipeDeband ? kStDither : pipe == gPipeOut || pipe == gPipeOutWarp || pipe == gPipeLook ? kStSharpen : pipe == gPipeHud || pipe == gPipeCut ? kStOverlay : pipe == gPipeDown ? kStShrink
+    c->st[c->n] = gStPic >= 0 ? gStPic : gStInStab ? kStStab : pipe == gPipeDeband ? kStDither : pipe == gPipeOut || pipe == gPipeOutWarp || pipe == gPipeLook ? kStSharpen : pipe == gPipeHud || pipe == gPipeCut ? kStOverlay : pipe == gPipeDown ? kStShrink
                 : pipe == gPipeYuv || pipe == gPipeNv || pipe == gPipeNvFix || pipe == gPipeNvFixLock || pipe == gPipeNvFixHud || pipe == gPipeNvFixLockHud || pipe == gPipeBackY || pipe == gPipeBackC
                   || std::any_of(gXLib.begin(), gXLib.end(), [&](XLib *x) { return x->ok.load(std::memory_order_acquire) == 1 && std::find(x->p, x->p + 8, pipe) != x->p + 8; }) ? kStConvert : kStUpscale; // easu, sgsr, apple's tiles
     MTLRenderPassSampleBufferAttachmentDescriptor *a = rp.sampleBufferAttachments[0];
@@ -1136,6 +1145,18 @@ static bool siteWanted() { float cb, cr; siteNums(cb, cr); return !gSet.passthro
 // half): the MEYRA_SITE build alone while it is wanted and ready, else the plain ones
 static XLib *siteOnly() { float cb, cr; siteNums(cb, cr); return siteWanted() ? xready(4, cb, cr) : NULL; }
 
+// the still-area rule as the shader takes it. a guess always has the soft one (but for 4, tests): the ground just ahead of
+// a moving thing is the same in both real frames, so by the others the thing's front edge stayed where the real frame has
+// it (over flat ground a quarter of it came through) and it got narrower and wider again at the game's rate. the soft
+// rule sees that the guess has something there that neither real frame has
+struct Still { float mode, tol; };
+static Still stillRule(bool guess, int set) { int st = guess && set < 4 ? 1 : set; return {st < 4 ? st + 1.0f : 0.0f, (st == 1 ? 4.5f : 1.5f) / 255}; }
+
+// picture.h's passes under their own stage in the times
+static picture::Mark picMark(id<MTLCommandBuffer> cb, int stage) {
+    return gStOn ? ^(MTLRenderPassDescriptor *rp) { gStPic = stage; stSample(cb, gPipeOut, rp); gStPic = -1; } : (picture::Mark)nil;
+}
+
 static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NULL, CVPixelBufferRef prevReal = NULL, bool onlyScale = false, bool onlyNet = false) {
     // freeze: whatever is due, the same real frame goes through the chain and up. the source and the timing run on
     if (gSet.freeze) {
@@ -1307,6 +1328,9 @@ static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NU
         if (t) netRan(en, from);
         return t;
     };
+    const int band = effBanding(), clear = effClarity();
+    if (!band) picture::dropBands();
+    else if (scaled) picture::swapAhead(); // found when it was scaled
     if (!scaled) {
     ran = 0;
     if (!nv) gSd = is601(pb); // generated and converted frames follow the source they came from
@@ -1316,8 +1340,8 @@ static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NU
     // its dither changes every frame (largest luma change over the shader's 9 taps was <= 4 on 97% and <= 5 on 99% of
     // a still wall, 0 on a console menu), so full weight to 4.5, none from 9. 2 and 3: metalgoose's rule, whose
     // "nothing changed" is 1 of 255 (1.5 here is the same test on whole levels). 4, for tests only: no rule
-    int st = gSet.genStill;
-    float lv[4] = {fullRange() ? 1.0f : 0.0f, p0 && st < 4 ? st + 1.0f : 0.0f, (st == 1 ? 4.5f : 1.5f) / 255, (gSd ? 1.0f : 0.0f) + (oldGreen ? 2.0f : 0.0f)}; // levels, still-area rule, its tolerance, mode
+    const Still st = stillRule(gAheadT > 0, gSet.genStill);
+    float lv[4] = {fullRange() ? 1.0f : 0.0f, p0 ? st.mode : 0.0f, st.tol, (gSd ? 1.0f : 0.0f) + (oldGreen ? 2.0f : 0.0f)}; // levels, still-area rule, its tolerance, mode
     id<MTLTexture> lk = nv && r0 && r1 ? lockFor(W, H, gRateOn ? realIn : NULL) : nil; // rate 0 as it was. hud lock: after the still-area rule, on top of it
     // hud areas: the marked rectangles take the real frame's pixel last of all (struct HA in the shader). none set: the passes as they were
     float ha[36] = {};
@@ -1351,6 +1375,10 @@ static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NU
             [cb addCompletedHandler:^(id<MTLCommandBuffer>) { if (q0) CFRelease(q0); if (q1) CFRelease(q1); CFRelease(raw); }];
         }
     }
+    // banding removal looks for the bands here and takes them out further down: before dither removal, which turns a step
+    // into some 18 px of noise, and before a net or an upscaler draws outlines on it. every frame, real or made: on real
+    // ones only the picture would change at the game's rate
+    if (band && !onlyNet) picture::judge(cb, src, band, onlyScale, picMark(cb, kStBands));
     if (en && at == 1 && (net = runNet(src))) { src = net; cmp.push_back({"enhance", src}); }
     if (effDeband() && postD && !(onlyNet && at == 1)) { // the run ahead with the net first: src is what the net added, not a picture, and nobody reads this
         float db[4] = {1.0f / W, 1.0f / H, gDebandT / 255, 0}; // reach in source pixels, also on the net's larger picture
@@ -1459,6 +1487,17 @@ static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NU
         float du[4] = {1.0f / src.width, 1.0f / src.height, (float)gSet.enhanceDown, 0};
         if (gDown) { pass(cb, gPipeDown, src, nil, gDown, (MTLViewport){0, 0, (double)fw, (double)fh, 0, 1}, du); src = gDown; did |= 1u << kDidDown; if (!cmp.empty()) cmp.push_back({"shrink", src}); }
     }
+    // banding removal: out of the picture at its last size, sixteen bits from here to finish()
+    static const char *const kFrom[] = {"resized", "metalfx", "apple sr", "fsr 1", "sgsr 1", "hashed"};
+    bool banded = false, cleared = false;
+    if (band) {
+        id<MTLTexture> t = picture::bands(cb, src, band, picMark(cb, kStBands));
+        if ((banded = t != src)) {
+            if (!cmp.empty() && cmp.back().second != src) cmp.push_back({kFrom[ran], src});
+            src = t;
+            if (!cmp.empty()) cmp.push_back({"banding removal", src});
+        }
+    }
     // look: after everything that makes the picture, before the sharpening. ten bits a channel, the curve would band in eight
     int look = gSet.passthrough ? 0 : gSet.look.load();
     if (!look) gLook = nil;
@@ -1476,6 +1515,21 @@ static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NU
             if (!cmp.empty()) cmp.push_back({"look", src});
         }
     }
+    if (!clear) picture::dropClarity();
+    else {
+        id<MTLTexture> t = picture::clarity(cb, src, clear, picMark(cb, kStClarity));
+        if ((cleared = t != src)) {
+            if (!cmp.empty() && cmp.back().second != src) cmp.push_back({kFrom[ran], src});
+            src = t;
+            if (!cmp.empty()) cmp.push_back({"clarity", src});
+        }
+    }
+    gBandSt = !band ? 0 : banded ? 1 : picture::failed() ? -1 : 2;
+    gClearSt = !clear ? 0 : cleared ? 1 : picture::failed() ? -1 : 2;
+    // the sharpening of the last pass, here already when bands were taken out: with it the way back to eight bits. the last pass is then a copy
+    float sharp = (ch & kPostS) && !(ch & kSharpFirst) ? effSharpen() : 0;
+    const bool sharpened = sharp > 0;
+    if (banded) if (id<MTLTexture> t = picture::finish(cb, src, fw, fh, sharp, picMark(cb, kStSharpen)); t != src) { src = t; sharp = 0; }
     if (late) {
         timed(cb);
         [cb commit];
@@ -1494,7 +1548,7 @@ static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NU
         cb = [gQueue commandBuffer];
     }
     MTLViewport vp = {(double)((dw > fw ? dw - fw : 0) / 2), (double)((dh > fh ? dh - fh : 0) / 2), (double)fw, (double)fh, 0, 1};
-    float u[4] = {1.0f / src.width, 1.0f / src.height, (ch & kPostS) && !(ch & kSharpFirst) ? effSharpen() : 0, 0};
+    float u[4] = {1.0f / src.width, 1.0f / src.height, sharp, 0};
     float grain = gSet.passthrough ? 0 : gSet.grain.load();
     if (grain > 0) { static uint32_t n; u[3] = (float)(n++ & 1023) + fminf(grain, 0.999f); } // frame number and strength in one float, see grainOn
     // letterbox crop: a wide band inside the source, black above and below, fills the window. the picture goes up
@@ -1534,7 +1588,7 @@ static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NU
     std::string names;
     if (cm && !cmp.empty()) {
         if (cmp.back().second != src) cmp.push_back({ran ? kUpN[ran] : "resized", src});
-        cmp.push_back({u[2] > 0 ? "sharpened: the result" : "the result", src});
+        cmp.push_back({sharpened ? "sharpened: the result" : "the result", src});
         size_t n = cut ? 0 : cmp.size(); // a cut has no strips
         double sw = (double)fw / fmax(1, n);
         for (size_t i = 0; i < n; i++) {
@@ -1644,15 +1698,17 @@ static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NU
     // every frame: when did it really reach the screen. counts alone can look perfect while the spacing is not
     double dur = gFrameDur, handed = nowSec();
     // the gap stat counts whole frame times as even. any rate: whole output periods, the tolerance at most a quarter of one
-    double unit = gRateOn && gRateUnit > 0 ? gRateUnit : dur, tol = gRateOn ? fmin(4.5, unit * 250) : 4.5;
+    // guess ahead between ticks: refreshes, the same way
+    double unit = gRateOn && gRateUnit > 0 ? gRateUnit : gAheadUnit > 0 ? gAheadUnit : dur, tol = gRateOn || gAheadUnit > 0 ? fmin(4.5, unit * 250) : 4.5;
     // -probe: the probe counts its gaps by the same rule, from the frame it changed on
     static double ruleUnit, ruleTol;
     if (gSet.probe && (unit != ruleUnit || tol != ruleTol)) { ruleUnit = unit; ruleTol = tol; probe::rule(handed, unit, tol); }
     int li = gLog ? gLogN.fetch_add(1) : kLogMax;
     LogRow *lr = li < kLogMax ? &gLog[li] : NULL;
     if (lr) *lr = {arrival > 0 ? "real" : real ? "gen" : "repeat", frameOf(real ?: pb), arrival > 0 ? sinceStart(arrival) : 0, 0, 0, 0, real ? framegen::lastMs() : 0,
-                   content > 0 ? sinceStart(content) : 0, gSlot.kind ? sinceStart(gSlot.due) : 0, gSlot.kind == 'm' || gSlot.kind == 'M' ? gSlot.t : real ? 0.5f : 0.0f, gSlot.kind ? gSlot.kind : '-', {},
-                   gSlot.kind ? gSlot.catchMs : 0.0f, 0, gSlot.kind ? gSlot.holdMs : 0.0f, 0, 0, 0, 0};
+                   content > 0 ? sinceStart(content) : 0, gSlot.kind ? sinceStart(gSlot.due) : 0, gSlot.kind == 'm' || gSlot.kind == 'M' ? gSlot.t : real ? (gAheadT > 0 ? gAheadT : 0.5f) : 0.0f, gSlot.kind ? gSlot.kind : gAheadT > 0 ? 'a' : '-', {},
+                   gSlot.kind ? gSlot.catchMs : 0.0f, 0, gSlot.kind ? gSlot.holdMs : 0.0f, 0, 0, 0, 0, gAheadGain};
+    if (lr && gAheadT > 0) gLogAhead = true;
     if (lr && (gSlot.kind == 'm' || gSlot.kind == 'M')) framegen::figuresOf(raw, lr->fig); // the made frame as it came, before its filters
     if (lr && (gSlot.kind == 'm' || gSlot.kind == 'M')) lr->made = gSlot.q;
     bool ro = gRateOn; // the path's own stores and clock read: none at rate 0
@@ -1780,7 +1836,7 @@ static void show(CVPixelBufferRef pb, double arrival, CVPixelBufferRef real = NU
     os_unfair_lock_lock(&gLock);
     if (ce >= 0) { gS.callN++; gS.callErr += ce; gS.callOff += ce > 2; if (ce > gS.callMax) gS.callMax = ce; }
     gS.drawn++;
-    did |= (real ? 1u << kDidGen : 0) | (ran ? 1u << (kDidUp + ran) : 0) | (net ? 1u << (kDidE0 + at) : 0) | (u[2] > 0 ? 1u << kDidSharp : 0);
+    did |= (real ? 1u << kDidGen : 0) | (ran ? 1u << (kDidUp + ran) : 0) | (net ? 1u << (kDidE0 + at) : 0) | (sharpened ? 1u << kDidSharp : 0);
     for (int i = 0; i < kDidN; i++) gS.did[i] += did >> i & 1;
     if (ran == 2) gS.sr++;
     if (arrival > 0) { gS.toPresSum += (nowSec() - arrival) * 1000; gS.toPresN++; }
@@ -2042,6 +2098,13 @@ static double gMidDue, gRealDue, gNextDue;
 static int skipRun, calmRun;
 static bool through;
 static bool prevCounted;               // prevNv has gone up once with its arrival time: its later showings are not new samples for the delay
+// guess ahead (guess.h): the real frame before the one on screen, kept for the guesses' fix pass. the rule's state, why it
+// does not act and the refreshes a tick (any thread reads both), the pair's number, when its real frame went up
+static CVPixelBufferRef aheadOld;
+static guess::State gGs;
+static std::atomic<int> gAheadWhy{guess::kOff}, gAheadPer{0}; // per: 0 while it does not run
+static long aheadNo;
+static double aheadUp;
 // apple super resolution next to frame generation ("deep"). the two share the neural engine and each slows the other,
 // so they go strictly one after the other: generate (11 ms), scale the generated frame (8), scale the next real frame
 // (8). measured that way it all fits in a 33 ms pair, but the generated frame is on screen ~22 ms after its real frame
@@ -2270,6 +2333,29 @@ static void askAt(CVPixelBufferRef a, CVPixelBufferRef b, long pair, const float
         | (gSet.genOutline ? blocks::kStill | blocks::kBand | blocks::kBorder : 0) | (gSet.genCutGuard ? blocks::kWhole | blocks::kNear : 0)
         | (gSet.genSharp ? blocks::kCrisp | blocks::kDetail : 0), gap, ready, fullRange(), gSd, det ? a : NULL, det ? b : NULL);
 }
+// guess ahead: what a guess is made with: its own picks. find small fast things and keep the followed character whole are
+// for frames in between and left out whatever is saved: small fast things gave a guess 46 % more torn patches (on all of
+// seven recordings), the other more loose pixels. shift first and still things out go by their switches (read in blocks)
+int aheadHow() {
+    return blocks::kAhead | (gSet.aheadAccel ? blocks::kAccel : 0) | (gSet.aheadHoles == 1 ? blocks::kHoleHold : gSet.aheadHoles == 2 ? blocks::kHoleBlend : 0) | (gSet.aheadTurn ? blocks::kTurnHold : 0)
+        | (gSet.aheadField == 1 ? blocks::kBend : gSet.aheadField == 2 ? blocks::kBendSure : 0);
+}
+// guess ahead: the guesses gGs has past b, asked as askAt does (the same wait for b's pre picture). what is still being
+// made for the frame before is no longer wanted
+static void askAhead(CVPixelBufferRef a, CVPixelBufferRef b) {
+    CVPixelBufferRef in = genIn(b), pa = genIn(a);
+    bool (^ready)(void) = nil;
+    if (in != b && in == held(b, kPicKey)) {
+        id<MTLCommandBuffer> cb = gPreFor == b ? gPreCb : nil;
+        if (cb) ready = ^{ return (bool)(cb.status >= MTLCommandBufferStatusCompleted); };
+        else if (!CVBufferHasAttachment(in, kPreKey)) ready = ^{ return noise::done(in); };
+    }
+    if (pa != a && pa == held(a, kPicKey) && !CVBufferHasAttachment(pa, kPreKey) && !noise::done(pa)) pa = a;
+    float at[guess::kMaxSteps];
+    for (int i = 0; i < gGs.n; i++) at[i] = 1 + gGs.f[i];
+    framegen::cancel();
+    framegen::requestAt(pa, in, aheadNo, at, gGs.n, aheadHow(), gGs.len * gFrameDur, ready, fullRange(), gSd);
+}
 static void dropHeld();
 
 // one capture tick on this path. owns pb. gm: the generator the frames come from (blend: the block generator's)
@@ -2488,11 +2574,11 @@ static void rateShow(const slots::Slot &s, double T) {
 static void drainLog(const slots::Slot &s, double T) { // the frame log has a row for a slot left out: kind drain, its letter
     int li = gLog ? gLogN.fetch_add(1) : kLogMax;
     if (li < kLogMax) gLog[li] = {"drain", -1, 0, sinceStart(), 0, 0, 0, s.content > 0 ? sinceStart(s.content) : 0, sinceStart(T), (float)s.t,
-                                  s.kind == slots::Real ? 'r' : s.kind == slots::Hold ? 'h' : 'm', {}, 0, 0, 0, 0, 0, 0, 0};
+                                  s.kind == slots::Real ? 'r' : s.kind == slots::Hold ? 'h' : 'm', {}, 0, 0, 0, 0, 0, 0, 0, 0};
 }
 static void yieldLog(char slot, double content, double due, float t, double arrival) { // rateYield: kind yield, y at the end
     int li = gLog ? gLogN.fetch_add(1) : kLogMax;
-    if (li < kLogMax) gLog[li] = {"yield", -1, arrival > 0 ? sinceStart(arrival) : 0, sinceStart(), 0, 0, 0, content > 0 ? sinceStart(content) : 0, due > 0 ? sinceStart(due) : 0, t, slot, {}, 0, 'y', 0, 0, 0, 0, 0};
+    if (li < kLogMax) gLog[li] = {"yield", -1, arrival > 0 ? sinceStart(arrival) : 0, sinceStart(), 0, 0, 0, content > 0 ? sinceStart(content) : 0, due > 0 ? sinceStart(due) : 0, t, slot, {}, 0, 'y', 0, 0, 0, 0, 0, 0};
     gLogPresent = true;
 }
 static void runSlots() {
@@ -2653,6 +2739,9 @@ static void dropHeld() {
     if (curNv) { CFRelease(curNv); curNv = NULL; }
     if (nextNv) { CFRelease(nextNv); nextNv = NULL; }
     if (plainNv) { CFRelease(plainNv); plainNv = NULL; }
+    if (aheadOld) { CFRelease(aheadOld); aheadOld = NULL; }
+    if (gAheadPer) framegen::dropAt(); // the guesses kept
+    guess::forget(gGs);
     gSrFor = NULL;
     lockDrop();
     gCut.jumped = false;
@@ -2714,8 +2803,54 @@ static CVPixelBufferRef takeMid(double graceMs, double realDue) {
     return mid;
 }
 
+// guess ahead: the guess at step f past the real frame on screen, +1, or null: not made by now and graceMs more
+static CVPixelBufferRef aheadTake(float f, double graceMs) {
+    CVPixelBufferRef mid = framegen::takeAt(aheadNo, 1 + f, graceMs);
+    bump(mid ? &Stats::gen : &Stats::genLate);
+    return mid;
+}
+// ... goes up. its fix pass has the newest real frame and the one before it: still pixels, hud areas and hud lock's come
+// from the newest
+static void aheadShow(CVPixelBufferRef mid, float f) {
+    framegen::Ahead a = {-1, -1, 1};
+    framegen::aheadOf(mid, a);
+    os_unfair_lock_lock(&gLock);
+    gS.aheadShown++; gS.aheadGain += a.gain; gS.aheadHeld += a.turned == 1;
+    if (a.holes >= 0) { gS.aheadHoles += a.holes; gS.aheadHolesN++; }
+    os_unfair_lock_unlock(&gLock);
+    gAheadT = 1 + f; gAheadGain = a.gain;
+    show(mid, 0, prevNv, aheadOld ?: prevNv);
+    gAheadT = gAheadGain = 0;
+}
+static void aheadNext() { double k = guess::nextTimed(gGs); gNextDue = k > 0 ? aheadUp + k * gFrameDur : 0; }
+// guesses between ticks fill every refresh, so a backlog in the display's queue never clears by itself: as the output
+// rate's drain, one guess is left out once presents have been late for half a second, and half a second between two
+static bool aheadDrain() {
+    if (gLagRun * gAheadUnit < 0.5) return false; // presents in a row over 2.5 refreshes from their hand-over
+    gLagRun = 0;
+    bump(&Stats::drained);
+    if (waits::on()) waits::leftOut();
+    return true;
+}
+// guess ahead: the guess between ticks that is due. half a refresh late is too late: the next one is as near
+static void runAhead() {
+    double now = nowSec(), late = now - gNextDue;
+    if (now < gNextDue - kEarlyWake) return;
+    os_unfair_lock_lock(&gLock);
+    if (late * 1000 > gS.schedLateMax) gS.schedLateMax = late * 1000;
+    os_unfair_lock_unlock(&gLock);
+    float f = gGs.f[gGs.at];
+    CVPixelBufferRef mid = NULL;
+    if (late > 0.5 * gAheadUnit) bump(&Stats::genLate);
+    else if ((mid = aheadTake(f, 1.5)) && aheadDrain()) { CFRelease(mid); mid = NULL; }
+    if (guess::onTimed(gGs, mid != NULL) & guess::kShowGuess) aheadShow(mid, f);
+    if (mid) CFRelease(mid);
+    aheadNext();
+}
+
 // early schedule: present whatever has come due
 static void runDue() {
+    if (gAheadPer) { runAhead(); return; }
     double now = nowSec();
     if (gMidDue > 0 && now >= gMidDue - kEarlyWake) {
         os_unfair_lock_lock(&gLock);
@@ -2755,6 +2890,8 @@ static void runDue() {
 // act only while it runs, otherwise a repeat they call goes the stock way (and a real frame taken for one is lost)
 static std::atomic<bool> gGenNow{false};
 bool generatingNow() { return gGenNow.load(std::memory_order_relaxed); }
+int aheadWhy() { return gAheadWhy.load(std::memory_order_relaxed); }
+int aheadPer() { return std::max(1, gAheadPer.load(std::memory_order_relaxed)); }
 
 // one capture tick. owns pb.
 // changed: a repeat that is not bit for bit the frame before (something small moved: a spinner, a cursor, typed text)
@@ -2766,10 +2903,24 @@ static void tick(CVPixelBufferRef pb, double arrival, double when, bool repeat, 
     bool rp = rateRuns(); // any rate, see rateTick. 2vuy only: rateSourceOk
     if (gRateOn && !rp) { framegen::cancel(); dropHeld(); } // off again (or the source changed format): the schedules start clean
     bool dw = deepWanted(), ew = gSet.early || dw; // deep needs timed presents
+    // who makes the frames, decided once a tick. any rate's blend: the block generator's, whatever is chosen. guess ahead's too
+    const int gm = rp && gSet.rateBlend ? 3 : guess::generator(gSet.genAhead && effFrameGen(), rp, dw, blocks::refused(), framegen::picked());
+    // guess ahead: the block generator, real frames on their tick, never the early schedule's times. -aheadRefreshes N
+    // (tests, command line): as if the screen had N refreshes a tick
+    static const int perArg = rateTest(@"aheadRefreshes");
+    int per = gSet.genAhead && effFrameGen() && !rp && !dw && gm == 3 ? perArg > 0 ? std::min(perArg, guess::kMaxPer) : guess::refreshesOf(gFrameDur, display::period()) : 0;
+    bool aw = per > 0;
+    if (aw) ew = false;
+    if (per != gAheadPer) { // on, off, another screen: start clean, woken at the rate presents go up
+        framegen::cancel();
+        dropHeld();
+        gAheadPer = per;
+        gAheadUnit = per > 1 ? gFrameDur / per : 0;
+        makeRealtime(per > 1 ? gAheadUnit : 1 / 59.94);
+    }
     int pw = (int)CVPixelBufferGetWidth(pb), ph = (int)CVPixelBufferGetHeight(pb);
     // genModel: the second generator works on a small copy of its own making, genSmall's is apple's fast path only
     static int genM;
-    int gm = rp && gSet.rateBlend ? 3 : framegen::model(); // any rate's blend: the block generator's, whatever is chosen
     int gs = gSet.genSmall; // 4, the metalfx generator: 1280x720 only (its fast size), any other step is full size for it
     // genFit: a source over apple's limit gets a fitted copy (fit.h). off, or another generator: the old gate, 1080p only
     fit::Gen fg = fit::gate(effFrameGen(), gm, gs, gSet.genFit, pw, ph, framegen::limit(), framegen::sizeOk);
@@ -2787,6 +2938,12 @@ static void tick(CVPixelBufferRef pb, double arrival, double when, bool repeat, 
     bool yuv = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_422YpCbCr8;
     bool genOk = effFrameGen() && yuv && framegen::ready(smw ? smw : pw, smw ? smh : ph, gm);
     gGenNow.store(genOk, std::memory_order_relaxed);
+    if (gSet.genAhead) { // its reading for the overlay: a gate for the whole tick, else what the last real frame met
+        // block matching there at all (not refused: its size, memory), then running (starting, the format)
+        int gw = guess::gate({true, gSet.frameGen, gSet.passthrough, rp, dw, !blocks::refused(), genOk && gm == 3});
+        gAheadWhy = gw != guess::kActs ? gw : gGs.why;
+    } else gAheadWhy = guess::kOff;
+    aw = aw && genOk;
     // the chain as it can run now. without the interpolator its pre stages run after (the noise filter before show).
     // genSmall's copy is made from the raw frame, so the same there. a filter the interpolator has to wait for needs
     // timed presents: on the tick 1 + 10 + 11 ms is past the 18.7 there are, it runs beside it instead
@@ -2845,6 +3002,8 @@ static void tick(CVPixelBufferRef pb, double arrival, double when, bool repeat, 
         setWhen(nv, when);
         pre(nv, true);
         if (gSet.hudLock) lockUpdate(nv);
+        int ticks = repeatRun + 1; // since the real frame before (guess ahead's steps)
+        aheadNo++;
         newRun++; repeatRun = 0;
         // rateYield: of the last 64 new frames, those a tick after the one before. near 60 on after 59 of 64 for 60
         // frames in a row (about 55 fps and up), off under 54 (about 51): at 52 fps and less it gained nothing, an
@@ -2872,7 +3031,8 @@ static void tick(CVPixelBufferRef pb, double arrival, double when, bool repeat, 
             if (prevNv) CFRelease(prevNv);
             prevNv = curNv; prevArrival = curArrival; curNv = NULL;
         }
-        if (newRun >= 2 || !prevNv) { // 60 fps content (menus), or the very first frame: nothing to generate, show it straight
+        if ((newRun >= 2 && !(aw && per > 1)) || !prevNv) { // 60 fps content (menus), or the very first frame: nothing to generate, show it straight
+            if (aw) guess::onNew(gGs, 1, per, true, false, prevNv != NULL); // (guess ahead between ticks: 60 fps goes on below)
             if (prevNv) CFRelease(prevNv);
             prevNv = nv; prevArrival = arrival; prevCounted = true;
             genAsked = false;
@@ -2889,12 +3049,26 @@ static void tick(CVPixelBufferRef pb, double arrival, double when, bool repeat, 
         if (!through && skipRun >= kThroughAfter) through = true;
         if (through && calmRun >= kCalmToLeave) through = false;
         if (through) {
+            if (aw) guess::onNew(gGs, ticks, per, calm, true, true);
             if (prevNv) CFRelease(prevNv);
             prevNv = nv; prevArrival = arrival; prevCounted = true;
             genAsked = false;
             gMidDue = gRealDue = gNextDue = 0;
             bump(&Stats::genSkipped);
             show(prevNv, arrival);
+            return;
+        }
+        if (aw) { // guess ahead: this frame up now, the guesses past it asked. they go up on the next tick and between ticks
+            if (aheadOld) { CFRelease(aheadOld); aheadOld = NULL; }
+            genAsked = guess::onNew(gGs, ticks, per, calm, false, true) & guess::kAsk;
+            if (genAsked) { askAhead(prevNv, nv); aheadOld = prevNv; prevNv = NULL; } // the fix pass reads it
+            else if (!calm) bump(&Stats::genSkipped);
+            if (prevNv) CFRelease(prevNv);
+            prevNv = nv; prevArrival = arrival; curWhen = when; prevCounted = true;
+            gMidDue = gRealDue = 0;
+            aheadUp = nowSec();
+            show(prevNv, arrival);
+            aheadNext();
             return;
         }
         // rateYield, early schedule near 60 (nearOn): after a dropped frame the in-between would go up at when + budget,
@@ -2937,6 +3111,25 @@ static void tick(CVPixelBufferRef pb, double arrival, double when, bool repeat, 
         return;
     }
     newRun = 0; repeatRun++;
+    // guess ahead: a repeat shows the guess asked for it (or the real frame again when it is not made in time, unless a
+    // guess is up already), the ones past the last guess the real frame again. a changed repeat with no guess due goes the way below
+    if (aw && prevNv && !curNv) {
+        int k = guess::repeatStep(gGs, repeatRun);
+        if (k >= 0 || !changed) {
+            CFRelease(pb);
+            float f = k >= 0 ? gGs.f[k] : 0;
+            CVPixelBufferRef mid = k >= 0 ? aheadTake(f, 2) : NULL;
+            if (mid && genDrain()) { CFRelease(mid); mid = NULL; }
+            int act = guess::onRepeat(gGs, repeatRun, mid != NULL, gSet.aheadKeep);
+            if (act & guess::kShowGuess) aheadShow(mid, f);
+            else if ((act & guess::kShowAgain) && !genDrain()) show(prevNv, 0);
+            else if (!act && k < 0 && waits::on()) waits::leftOut(true); // aheadKeep: what is up stays on purpose
+            if (mid) CFRelease(mid);
+            aheadNext();
+            return;
+        }
+        guess::forget(gGs); gNextDue = 0; aheadNo++; // the pair to come starts at this picture: no motion before it to go by
+    }
     // a still picture with something small changing on it: no pair is waiting, so this frame becomes the one on screen.
     // without this the change only showed once a later frame differed by more than kRepeatSlack samples
     // the same when no frame is held at all: the picture has been still since before frame generation could start (its
@@ -3275,13 +3468,15 @@ void stopThread() {
                         "(holes, repeats) told those apart (lead %d under a margin of %d). the probe columns may belong to a neighbouring frame. %d of %d shown frames matched an update",
                         J.offset * 1000, J.modulo * 1000, J.lead, J.margin, hit, shown);
         }
-        fprintf(f, gLogRate ? "kind,frame,arrival,present,presented,gpu,gen,content,due,t,slot,pair,pgap,vx,vy,vlen,err,unfit,fall%s%s\n" : "kind,frame,arrival,present,presented,gpu,gen%s%s\n", (std::string(gLogPresent ? ",catch,yield" : "") + (gLogPhase ? ",held" : "") + (gLogMulti ? ",made" : "") + (gLogWait ? ",commit,gpustart,gpuend" : "")).c_str(), pr ? ",probe,psame" : "");
+        fprintf(f, gLogRate ? "kind,frame,arrival,present,presented,gpu,gen,content,due,t,slot,pair,pgap,vx,vy,vlen,err,unfit,fall%s%s\n" : "kind,frame,arrival,present,presented,gpu,gen%s%s\n", (std::string(gLogPresent ? ",catch,yield" : "") + (gLogPhase ? ",held" : "") + (gLogMulti ? ",made" : "") + (gLogAhead ? ",ahead,brake" : "") + (gLogWait ? ",commit,gpustart,gpuend" : "")).c_str(), pr ? ",probe,psame" : "");
         // the optional columns, each only when its switch was on in the run, always in this order: catch,yield (rateCatchUp /
-        // rateYield), held (ratePhase), made (genMulti), commit,gpustart,gpuend (presentStats), probe,psame (-probe 1)
+        // rateYield), held (ratePhase), made (genMulti), ahead,brake (guess ahead: 1 + the guess's step before the brake, what
+        // the brake left of the step), commit,gpustart,gpuend (presentStats), probe,psame (-probe 1)
         auto tail0 = [](const LogRow &r) { static char s[48], h[16]; if (gLogPresent) snprintf(s, sizeof s, ",%.1f,%s", r.catchMs, r.yield ? "y" : ""); else s[0] = 0;
                                            if (gLogPhase) snprintf(h, sizeof h, ",%.2f", r.holdMs); else h[0] = 0; strlcat(s, h, sizeof s);
                                            if (gLogMulti && r.made > 0) snprintf(s + strlen(s), sizeof s - strlen(s), ",%.2f", r.made); else if (gLogMulti) strlcat(s, ",", sizeof s);
                                            std::string o = s;
+                                           if (gLogAhead) { char a[32]; if (r.slot == 'a') snprintf(a, sizeof a, ",%.3f,%.3f", r.t, r.brake); else strlcpy(a, ",,", sizeof a); o += a; }
                                            if (gLogWait) { char w[64]; snprintf(w, sizeof w, ",%.5f,%.5f,%.5f", r.commitT, r.gs, r.ge); o += w; }
                                            return o; };
         auto tail = [&](const LogRow &r) {
@@ -3593,6 +3788,66 @@ int buildSelfTest(NSString *shaderSource) {
     const OSType v = kCVPixelFormatType_422YpCbCr8, n = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     check("colour position: applies to a capture device's own 4:2:2 only, not to an rgb signal converted here, 2vuy macos made from another layout, a 4:2:0 source or replay unless told",
           siteSrcOf(0, v, 0) == 0 && siteSrcOf(0, v, 1) == 1 && siteSrcOf(0, v, 4) == 4 && siteSrcOf(0, n, 0) == 2 && siteSrcOf(1, v, 0) == 3 && siteSrcOf(2, v, 0) == 0 && siteSrcOf(2, n, 0) == 2);
+    return bad;
+}
+
+// guess ahead: a perfect guess of a box moving 16 px a pair over still ground, put through the fix pass as show() draws it.
+// what is looked at: the box's front strip, past where the newer real frame has it
+int aheadSelfTest(NSString *shaderSource) {
+    int bad = 0;
+    auto check = [&](const char *what, bool ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); bad += !ok; };
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    id<MTLLibrary> lib = dev ? [dev newLibraryWithSource:shaderSource options:nil error:nil] : nil;
+    if (!lib) { printf("skip guess ahead, the still rule: no metal or no shaders here\n"); return 0; }
+    const int W = 256, H = 96, X = 60, B = 60, V = 16;
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = [lib newFunctionWithName:@"fsNvFix"];
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:nil];
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    auto tex = [&](MTLPixelFormat f, int w, int h, const uint8_t *b, int row) {
+        MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
+        t.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget; t.storageMode = MTLStorageModeShared;
+        id<MTLTexture> x = [dev newTextureWithDescriptor:t];
+        if (b) [x replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:b bytesPerRow:row];
+        return x;
+    };
+    auto luma = [&](int at) { // the box at x = at, striped, on flat ground
+        std::vector<uint8_t> y(W * H, 90);
+        for (int r = 16; r < H - 16; r++) for (int x = at; x < at + B; x++) y[r * W + x] = (uint8_t)(180 + ((x - at) / 4 & 1) * 30);
+        return tex(MTLPixelFormatR8Unorm, W, H, y.data(), W);
+    };
+    std::vector<uint8_t> grey(W * H / 2, 128);
+    id<MTLTexture> c = tex(MTLPixelFormatRG8Unorm, W / 2, H / 2, grey.data(), W), before = luma(X), now = luma(X + V), guess = luma(X + V + V / 2);
+    auto left = [&](bool isGuess, int set) { // % of the strip that still shows the box
+        Still s = stillRule(isGuess, set);
+        float lv[4] = {1, s.mode, s.tol, 0};
+        id<MTLTexture> out = tex(MTLPixelFormatRGBA8Unorm, W, H, NULL, 0);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
+        rp.colorAttachments[0].texture = out; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+        [en setRenderPipelineState:ps];
+        id<MTLTexture> t[5] = {guess, c, now, c, before};
+        for (int i = 0; i < 5; i++) [en setFragmentTexture:t[i] atIndex:i];
+        [en setFragmentBytes:lv length:sizeof lv atIndex:0];
+        [en drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        std::vector<uint8_t> o(W * H * 4);
+        [out getBytes:o.data() bytesPerRow:W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        int n = 0, box = 0;
+        for (int r = 22; r < H - 22; r++) for (int x = X + V + B; x < X + V + V / 2 + B; x++) { n++; box += o[(r * W + x) * 4 + 1] > 150; }
+        return 100.0 * box / n;
+    };
+    double least = 100;
+    for (int set = 0; set < 4; set++) least = fmin(least, ps ? left(true, set) : 0);
+    double hard = ps ? left(false, 0) : 0;
+    char t[200];
+    snprintf(t, sizeof t, "guess ahead, still areas: whatever is saved a moving thing keeps its front edge in a guess (%.0f %% of it at the least, %.0f by the hard rule)", least, hard);
+    check(t, ps && least > 99 && hard < 50);
+    bool same = true;
+    for (int set = 0; set < 5; set++) { Still s = stillRule(false, set); same &= s.mode == (set < 4 ? set + 1.0f : 0.0f) && s.tol == (set == 1 ? 4.5f : 1.5f) / 255; }
+    check("guess ahead, still areas: frames in between go by the rule that is saved", same && stillRule(true, 4).mode == 0);
     return bad;
 }
 

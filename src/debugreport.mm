@@ -804,10 +804,12 @@ std::string settings() {
     }
     NSDictionary *args = [d volatileDomainForName:NSArgumentDomain];
     for (NSString *k in [args.allKeys sortedArrayUsingSelector:@selector(compare:)])
-        if (!skipKey(k)) v.push_back(str(k) + " = " + argText(k, args[k]) + ([k isEqual:@"assume30"] || [k isEqual:@"repeatAlt"] ? " (command line: not read, a session switch is set from the menu)" : " (command line, this run only)"));
+        if (!skipKey(k)) v.push_back(str(k) + " = " + argText(k, args[k]) + ([k isEqual:@"assume30"] || [k isEqual:@"repeatAlt"] || [k isEqual:@"genAhead"] || ([k hasPrefix:@"ahead"] && ![k isEqual:@"aheadRefreshes"]) ? " (command line: not read, a session switch is set from the menu)" : " (command line, this run only)"));
     // switches for this session only, never saved: on here, or the report would not say so
     if (gSet.assume30) v.push_back("assume30 = on (this session only)");
     if (gSet.repeatAlt) v.push_back("repeatAlt = on (this session only)");
+    if (gSet.genAhead) v.push_back(std::string("genAhead = on (this session only): motion ") + (gSet.aheadField == 1 ? "smoothed" : gSet.aheadField == 2 ? "smoothed where sure" : "as found") + ", " + std::to_string(gSet.aheadStep.load()) + " % of the step, brake " + (gSet.aheadBrake == 2 ? "strong" : gSet.aheadBrake == 1 ? "soft" : "off") + ", holes " + (gSet.aheadHoles == 2 ? "blended" : gSet.aheadHoles == 1 ? "keep the real frame" : "stretched")
+                                   + ", keep the guess " + (gSet.aheadKeep ? "on" : "off") + ", change of motion " + (gSet.aheadAccel ? "on" : "off") + ", real frame at a change " + (gSet.aheadTurn ? "on" : "off"));
     return join(v);
 }
 

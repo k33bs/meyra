@@ -367,6 +367,23 @@ SPDX-License-Identifier: LGPL-3.0-or-later
   openduckframe's `reuseSources` (https://github.com/Jun-Rex/OpenDuckFrame, mit; the study spot-checked its
   `SPRateSchedule.hpp`); the in-betweens as a cross-fade of the two real frames by time is how mpv's interpolation and
   most players blend. the thresholds and the code are meyra's own.
+- **guess ahead** (`ahead()` in `src/blocks.mm`, `src/guess.h`) follows published methods of frame extrapolation:
+  warping by fixed point iteration, for 30 to 60 hz upsampling among others (bowles, mitchell, sumner, moore and gross,
+  "iterative image warping", eurographics 2012; known from its abstract only), holes marked and treated apart from
+  pixels with history (guo et al., "extranet", siggraph asia 2021), the newest frame warped back along one-way vectors
+  (yang et al., "mob-fgsr", siggraph 2024), motion carried on from the last two frames with the hud kept out and put on
+  after (wu et al., "gffe", acm tog 2024), and holes stretched from what is next to them (meta's asynchronous
+  spacewarp, as published). those use the engine's own data; meyra's works from finished frames, and its code and
+  numbers are its own. its brake (`Brake` in `src/guess.h`: the step shortened by how much the camera slowed along its
+  last direction, by the ratio or its square, none when it turned round, off under 1.5 px a frame) is the method and the
+  numbers of mirage-for-pxplay (https://github.com/d00d1k/mirage-for-pxplay, mit), and so is the idea of keeping the last
+  guess up when a game frame does not come, not the older real frame (`onRepeat` in `src/guess.h`; for how long is
+  meyra's own). going by a smooth field of motion ("motion for guesses", smoothed) and a step of 85 or 70 % come from
+  reading it too; the b-spline through the block search's own cells is meyra's. its source was read, no code of it is
+  included.
+- **banding removal and clarity** (`src/picture.mm`) are common image processing, written for meyra: flat steps told
+  from texture by how much the picture goes up and down across a width, and local contrast from a blurred small copy of
+  the brightness. no code of others is included.
 - **apple's generator makes every in-between frame** (`genMulti`, `src/framegen.mm`): asking apple's interpolator for
   1/4, 1/2 and 3/4 of a gap in one call, with the session made for two in-betweens, follows what three projects
   describe: metalgoose (https://github.com/Stallion77RepoOfficial/MetalGoose, gpl-3.0: one call for all three against

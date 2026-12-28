@@ -28,10 +28,12 @@
 #include "probe.h"
 #include "record.h"
 #include "renderer.h"
+#include "picture.h"
 #include "sitemeasure.h"
 #include "source.h"
 #include "update.h"
 #include "phase.h"
+#include "guess.h"
 #include "debugreport.h"
 #include "waits.h"
 #include <functional>
@@ -90,6 +92,9 @@ static NSString *const kCmpLong[] = {@"off", @"original left, final right", @"or
 // presets: a whole set of switches at once, keys 1..9 and 0. each starts from the same plain base, so the same key
 // always gives the same thing. levels, colour, audio, window and display settings are left as they are
 static const char *const kLookName[] = {"off", "mild", "middle", "strong"};
+static const char *const kLevelName[] = {"off", "low", "medium", "high"}; // banding removal, clarity
+static NSString *levelText(int v, int st) { return !v ? @"off" : [NSString stringWithFormat:@"%s%s", kLevelName[v & 3], st == 1 ? "" : st < 0 ? ", idle: could not be set up" : st == 2 ? ", idle: picture too small" : ", idle"]; } // st: renderer::bandState
+static int levelArg(NSString *a) { NSUInteger i = [@[@"off", @"low", @"medium", @"high"] indexOfObject:a.lowercaseString ?: @""]; return i != NSNotFound ? (int)i : std::clamp(a.intValue, 0, 3); }
 // any rate (gSet.rate): what it is set to, in a few words. num as the renderer reads it (0: 60 fps resp. times 2)
 // the real frames menu (rateSnap): the choice a value falls under, and its name. other values (set by hand) take the nearest
 static float snapKey(float s) { return s < 0.075f ? 0.05f : s < 0.125f ? 0.1f : s < 0.3f ? 0.15f : 0.45f; }
@@ -186,6 +191,7 @@ static NSString *soundCushionName() {
     int c = gSet.audioCushion;
     if (c == audioout::kCushionAuto) return audio::running() && audio::autoDepth() >= 0 ? [NSString stringWithFormat:@"automatic (now +%.0f ms)", audio::autoDepth() * 1000] : @"automatic";
     return c >= 1 && c <= 3 ? [NSString stringWithFormat:@"%@ (+%.0f ms)", c == 1 ? @"small" : c == 2 ? @"medium" : @"large", audioout::cushion(c) * 1000] : @"off"; }
+static const char *aheadFieldName() { return gSet.aheadField == 1 ? "smoothed" : gSet.aheadField == 2 ? "smoothed where sure" : "as found"; } // guess ahead
 static NSString *cushionName() { int c = gSet.rateCushion; return c == 1 ? @"one tick (+17 ms)" : c == 2 ? @"two ticks (+33 ms)" : c == 3 ? @"three ticks (+50 ms)" : @"off"; }
 static NSString *rateText() {
     int r = gSet.rate;
@@ -329,6 +335,22 @@ static const Tip kTips[] = {
     {"framegen", "frame generation", "makes a frame between every two real ones when the source repeats frames (a 30 fps game in a 60 hz signal). 60 fps content is shown as it is. one cpu core stays busy"},
     {"schedule:1", 0, "generated and real frames go up a few ms sooner (about 3)"},
     {"schedule:0", 0, "frames go up on the capture tick: the steadiest motion"},
+    {"genahead", "guess ahead, no wait", "each real frame goes up the moment it comes, and until the next one guesses at where things are going, made from the last two real frames: one on the tick after for a 30 fps game, one between ticks for a 60 fps game on a 120 hz screen. nothing waits for the next real frame, so the delay is about that of frame generation off. a guess is wrong for a moment when motion stops, starts or turns, and torn at the edges of things that move off ground they covered. made by block matching whatever generator is picked; idle with an output rate on. for this session (experimental)"},
+    {"aheadholes:0", 0, "guess ahead's holes (ground just uncovered, where nothing came from): what is next to them, stretched. torn edges on moving limbs (experimental)"},
+    {"aheadholes:1", 0, "guess ahead's holes: the real frame's own pixel there. the thing that moved away stays behind as a second copy (experimental)"},
+    {"aheadholes:2", 0, "guess ahead's holes: half of each. the fewest fragments, a faint double edge (experimental)"},
+    {"aheadbrake:0", 0, "guess ahead goes the whole step whatever the camera does: the most even motion, a camera that slows down runs past by a little (experimental)"},
+    {"aheadbrake:1", 0, "guess ahead goes shorter while the camera slows or turns: by as much as it slowed over the last real frame, not at all when it turned round (experimental)"},
+    {"aheadbrake:2", 0, "the same twice over: nearest to the real picture while the camera slows or turns, less even everywhere else (experimental)"},
+    {"aheadfield:0", 0, "the motion guess ahead goes by, as block matching found it: a vector for every pixel. sharp borders, but they flip from pixel to pixel and pair to pair, and edges and fine texture flicker (experimental)"},
+    {"aheadfield:1", 0, "guess ahead goes by one smooth, bent surface of motion: edges bend instead of crumbling, the least flicker. small and thin things go along with what is around them. it finds no holes, so the picks for those do nothing (experimental)"},
+    {"aheadfield:2", 0, "guess ahead goes by the smooth motion only where it is within 4 pixels of what was found there: less changes, less is gained (experimental)"},
+    {"aheadstep:100", 0, "guess ahead goes its whole step: the most even motion (experimental)"},
+    {"aheadstep:85", 0, "guess ahead goes 85 % of its step: less wrong where it is wrong, the motion a little less even (experimental)"},
+    {"aheadstep:70", 0, "guess ahead goes 70 % of its step: less flicker still, the motion clearly less even (experimental)"},
+    {"aheadkeep", "guess ahead: keep the guess through a dropped frame", "when a game frame comes late or not at all, the last guess stays up for one more game frame instead of the real frame showing again: no step back in the middle of motion, but where motion really stopped the wrong guess stands that much longer. on unless turned off (experimental)"},
+    {"aheadaccel", "guess ahead: change of motion", "the guess goes on with the change of motion since the pair before, not only the motion (experimental)"},
+    {"aheadturn", "guess ahead: real frame where motion changes", "when much of what moves changed its motion over the last pair (a stop, a start, a turn), the real frame shows again instead of a guess: no overshoot, a step at the game's rate there instead (experimental)"},
     {"schedule", "frame schedule", "when generated and real frames go up: early, or on the tick"},
     {"genmodel:0", 0, "generated frames come from apple's interpolator, on the neural engine: about 11 ms a frame whatever the gpu is doing. a little soft"},
     {"genmodel:1", 0, "generated frames come from a small flow net on the gpu, working at 480 lines: sharper, holds up on fast pans, small still things can double. shares the gpu with everything else. needs its files in application support, meyra/flyhighfg (experimental)"},
@@ -450,6 +472,16 @@ static const Tip kTips[] = {
     {"sidestretch", "side stretch", "when the window is wider than the picture, the picture can grow into the side bars instead of leaving them empty: true in the middle, wider towards the edges. a third, two thirds or all of the bars (experimental)"},
     {"enhancereal", "enhance real frames only", "the enhance net runs on real frames only, generated frames reuse what it added where the picture is still (experimental)"},
     {"enhancehold", "steady enhance", "what the enhance net adds is held steady over time where the picture is still, against flicker (experimental)"},
+    {"banding:0", 0, "steps in skies, fog and dark gradients stay as they come"},
+    {"banding:1", 0, "steps of one and two levels are smoothed: what an eight bit signal cannot help"},
+    {"banding:2", 0, "steps of up to about three levels"},
+    {"banding:3", 0, "steps of up to about five levels: old games, films, squeezed video. on steps of one level it does no more than low"},
+    {"banding", "banding removal", "smooths flat steps in skies, fog and dark gradients. texture and edges are left as they are, and a game that hides its steps under noise has none to remove. not dither removal, which goes for the noise (experimental)"},
+    {"clarity:0", 0, "the contrast as it comes"},
+    {"clarity:1", 0, "a little: about 9 % more contrast between things that lie next to each other"},
+    {"clarity:2", 0, "about 17 % more"},
+    {"clarity:3", 0, "about 27 % more. edges start to show a glow"},
+    {"clarity", "clarity", "more contrast between things that lie next to each other, strongest in the mid tones, held back at outlines. brightness only, the picture as a whole gets no brighter or darker (experimental)"},
     {"look:0", 0, "the picture's colours and brightness as they come"},
     {"look:1", 0, "mild: highlights a little lower, colours a little weaker. fitted on gta vi gameplay, day and night"},
     {"look:2", 0, "the middle between mild and strong"},
@@ -1411,7 +1443,7 @@ static int siteKind(const std::string &id) {
             s.gpuN ? s.gpuSum / s.gpuN : 0, s.gpuMax, s.tickMax, s.drawableMax, s.schedLateMax,
             s.toPresN ? s.toPresSum / s.toPresN : 0, s.toGlassN ? s.toGlassSum / s.toGlassN : 0, s.toGlassN ? s.toGlassMin : 0, s.toGlassMax, s.toGlassN,
             w, h, fw, fh, upscalerText(up, s, r).lowercaseString.UTF8String, effSharpen(), (int)effDeband(), renderer::fullRange() ? "full" : "video", s.in ? s.darkest : -1, enhanceText().UTF8String,
-            chainText(renderer::chainNow()).c_str(), !effFrameGen() ? "off" : renderer::deepNow() ? "deep" : gSet.early ? "early" : "tick", (int)NSProcessInfo.processInfo.thermalState,
+            chainText(renderer::chainNow()).c_str(), !effFrameGen() ? "off" : renderer::deepNow() ? "deep" : gSet.genAhead && renderer::aheadWhy() == guess::kActs ? "ahead" : gSet.early ? "early" : "tick", (int)NSProcessInfo.processInfo.thermalState,
             s.gpuBusy, g.waitN ? g.waitSum / g.waitN : 0, g.waitMax, _noiseMs, nz.maxMs, s.noiseRaw,
             s.net, s.netPx / 1e6, renderer::extraText(0, s).c_str(), renderer::extraText(1, s).c_str(), renderer::extraText(2, s).c_str(), s.drained, gSet.hudN.load());
     if (gSet.hudShow || _view.marking) [_view showAreas:0]; // the picture's place can have changed
@@ -1492,6 +1524,11 @@ static int siteKind(const std::string &id) {
             logLine("   repeats by rhythm: %d steps small enough for a repeat, samples more than %d levels off: mean %.2f %%, most %.2f %%, %d over %.0f %% (never taken)%s; the guard alone kept the rhythm from being taken %d time%s",
                     g.n, cadence::kAltBand, g.n ? 100 * g.sum / g.n : 0.0, 100 * g.max, g.over, 100 * cadence::kAltOver, renderer::altGuardOn() ? "" : " (guard off: taken anyway)", g.blocked, g.blocked == 1 ? "" : "s");
     }
+    if (gSet.banding || gSet.clarity) logLine("   picture: banding removal %s, clarity %s", gSet.passthrough ? "idle: passthrough" : levelText(gSet.banding, renderer::bandState()).UTF8String, gSet.passthrough ? "idle: passthrough" : levelText(gSet.clarity, renderer::clearState()).UTF8String);
+    if (gSet.genAhead) logLine("   guess ahead: %s | %d refresh%s a tick | shown %d late %d left out %d, of those shown the real frame again for a change of motion %d | holes %.2f %% | motion %s, %d %% of the step | brake %s, %.2f of the step left | holes %s, change of motion %s, real frame at a change %s, guess kept through a dropped frame %s",
+                               guess::words(renderer::aheadWhy()), renderer::aheadPer(), renderer::aheadPer() == 1 ? "" : "es", s.aheadShown, s.genLate, s.drained, s.aheadHeld, s.aheadHolesN ? 100 * s.aheadHoles / s.aheadHolesN : 0.0,
+                               aheadFieldName(), gSet.aheadStep.load(), gSet.aheadBrake == 2 ? "strong" : gSet.aheadBrake == 1 ? "soft" : "off", s.aheadShown ? s.aheadGain / s.aheadShown : 1.0,
+                               gSet.aheadHoles == 2 ? "blended" : gSet.aheadHoles == 1 ? "keep the real frame" : "stretched", gSet.aheadAccel ? "on" : "off", gSet.aheadTurn ? "on" : "off", gSet.aheadKeep ? "on" : "off");
     if (int n = renderer::assume30Turns()) logLine("   assume 30 fps: the repeat phase turned %d time%s from the frames (a game frame dropped or shown once)", n, n == 1 ? "" : "s");
     [self watchWindow];
     if (waits::on()) { // presentStats: where frames waited, the window, the processor. off: nothing read, nothing logged
@@ -1702,11 +1739,13 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
         NSString *by = gm == 4 ? @", metalfx with motion vectors" : gm == 3 ? [NSString stringWithFormat:@", block matching%@%@%@%@%@%@%@%@%@", gSet.genShift ? gSet.genShiftFade ? @", shift first through fades" : @", shift first" : @"", gSet.genDoubt ? @", one side" : @"", gSet.genSmallFast ? @", small fast things" : @"", gSet.genFallback && renderer::rateInfo().on ? @", soft where bad" : @"", gSet.genSides ? @", one side steady" : @"", gSet.genOutline ? @", character whole" : @"", gSet.genHudErase ? blocks::erasedShare() == 0 ? @", still things out (nothing still)" : @", still things out" : @"", gSet.genCutGuard && renderer::rateInfo().on ? @", real frame at a cut" : @"", gSet.genSharp ? @", sharp" : @""]
                      : gm ? [NSString stringWithFormat:@", second generator at %d lines", gm == 2 ? 720 : 480] : *framegen::modelNote() ? [NSString stringWithFormat:@", apple's: %s", framegen::modelNote()] : @"";
         bool rateOn = renderer::rateInfo().on; // set but not running (another picture format, starting): the usual schedule names it
+        bool ahead = gSet.genAhead && renderer::aheadWhy() == guess::kActs; // block matching's, with what a guess is made with (renderer::aheadHow)
+        if (ahead) by = [NSString stringWithFormat:@", block matching%@%@", gSet.genShift ? gSet.genShiftFade ? @", shift first through fades" : @", shift first" : @"", gSet.genHudErase ? blocks::erasedShare() > 0 ? @", still things out" : @", still things out (nothing still)" : @""];
         if (rateOn) by = gSet.rateBlend ? @", blend" : by;
         if (rateOn && !gm && !gSet.rateBlend && framegen::multiActs()) by = [by stringByAppendingString:@", every in-between"];
         NSString *rt = rateOn ? [@"output rate: " stringByAppendingString:rateText()] : nil;
         if (rt && why && gSet.rate == 6) [o addObject:[NSString stringWithFormat:@"frame generation (%@)", rt]]; // nothing in between is what was asked
-        else if (!why) [o addObject:[NSString stringWithFormat:@"frame generation (%@%@%@%@%@%@)", rt ?: renderer::deepNow() ? @"in turns" : gSet.early ? @"early" : @"tick", by,
+        else if (!why) [o addObject:[NSString stringWithFormat:@"frame generation (%@%@%@%@%@%@)", rt ?: ahead ? @"guess ahead" : renderer::deepNow() ? @"in turns" : gSet.early ? @"early" : @"tick", by,
                                renderer::genSmallNow() ? [NSString stringWithFormat:@", at %dp%@%@", kGenSmallH[renderer::genSmallNow()], renderer::detailNow() && detail::usable() ? gSet.genTrust ? @", detail, trust" : @", detail" : @"", renderer::genFitNow() == 1 ? @" (fitted)" : @""] : fitAt(), gSet.hudLock ? @", hud lock" : @"", gSet.cutTest ? @", cut test" : @"",
                                gSet.hudN ? [NSString stringWithFormat:@", %d hud area%s", gSet.hudN.load(), gSet.hudN == 1 ? "" : "s"] : @""]];
         else if ([why isEqual:@"starting"]) [o addObject:@"frame generation starting"];
@@ -1748,7 +1787,9 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
     }
     if (did(kDidE2)) [o addObject:net];
     if (did(kDidDown)) [o addObject:[NSString stringWithFormat:@"shrink %d×%d", fw, fh]];
+    if (gSet.banding && !pass) [o addObject:[@"banding removal " stringByAppendingString:levelText(gSet.banding, renderer::bandState())]];
     if (gSet.look && !pass) [o addObject:[NSString stringWithFormat:@"look %s", kLookName[gSet.look]]];
+    if (gSet.clarity && !pass) [o addObject:[@"clarity " stringByAppendingString:levelText(gSet.clarity, renderer::clearState())]];
     if (gSet.grain > 0 && !pass) [o addObject:[NSString stringWithFormat:@"grain %.2f", gSet.grain.load()]];
     if (did(kDidSharp)) [o addObject:sharp];
     if (gSet.sideFill && !pass && sideBarsNow()) [o addObject:gSet.sideFill == 1 ? @"side bars grey" : gSet.sideFill == 3 ? (gSet.sideStretch > 0 || gSet.rate != 0 || renderer::cropOn() ? @"side bars canvas, glow only" : @"side bars canvas") : @"side bars glow"];
@@ -1770,7 +1811,7 @@ static NSString *sideDimName() { float v = gSet.sideDim; return v > 0.78f ? @"ve
     if (!net) v[kStEnhance] = 0; // the gap in front of dither removal, with nothing in it
     if (net != fx) { v[net ? kStEnhance : kStUpscale] += v[kStBetween]; v[kStBetween] = 0; }
     else if (!net) v[kStBetween] = 0;
-    static NSString *const kName[kStN] = {@"convert", @"dither", @"enhance", @"upscale", @"net+scale", @"shrink", @"sharpen", @"overlay", @"stabilise"};
+    static NSString *const kName[kStN] = {@"convert", @"dither", @"enhance", @"upscale", @"net+scale", @"shrink", @"sharpen", @"overlay", @"stabilise", @"banding", @"clarity"};
     for (int i = 0; i < kStN; i++) if (v[i] >= 0.005) [o addObject:[NSString stringWithFormat:@"%@ %.1f", i == kStSharpen && effSharpen() <= 0 ? @"output" : kName[i], v[i]]];
     return o;
 }
@@ -1883,7 +1924,8 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
     NSString *why = gSet.frameGen ? [self genWhy:s] : nil;
     int gmSet = gSet.genModel, gmNow = framegen::model();
     int gs = gSet.genStill;
-    NSString *still = gs == 0 ? @"exact" : gs == 1 ? @"soft" : gs == 2 ? @"by motion" : gs == 3 ? @"by motion, soft" : @"not kept (test)";
+    const bool guessing = gSet.genAhead && renderer::aheadWhy() == guess::kActs;
+    NSString *still = guessing && gs != 1 && gs < 4 ? @"soft, in guesses" : gs == 0 ? @"exact" : gs == 1 ? @"soft" : gs == 2 ? @"by motion" : gs == 3 ? @"by motion, soft" : @"not kept (test)";
     NSString *levels = gSet.levels == 1 ? @"video range" : gSet.levels == 2 ? @"full range" : renderer::fullRange() ? @"full range (auto)" : @"video range (auto)";
     if (s.in) levels = [levels stringByAppendingFormat:@", darkest %d", s.darkest]; // 16 on black = the source sends video range
     NSString *scale = w ? [NSString stringWithFormat:@"%d×%d → %d×%d %@", w, h, fw, fh, upscalerText(up, s, r).lowercaseString] : @"–";
@@ -1897,7 +1939,7 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
     double gpu = s.gpuN ? s.gpuSum / s.gpuN : 0, budget = _fps > 0 ? 1000 / _fps : 0;
     NSString *gpuT = [NSString stringWithFormat:@"%.1f of %.1f ms a frame (%.0f%%)", gpu, budget, budget > 0 ? 100 * gpu / budget : 0];
     NSArray<NSString *> *stages = [self stageParts:s];
-    if (gOvlTestW) stages = @[@"convert 0.3", @"dither 0.3", @"enhance 1.2", @"upscale 3.6", @"net+scale 2.1", @"shrink 0.4", @"sharpen 0.2", @"overlay 0.1", @"stabilise 0.5"]; // --self-test: a running picture's
+    if (gOvlTestW) stages = @[@"convert 0.3", @"dither 0.3", @"enhance 1.2", @"upscale 3.6", @"net+scale 2.1", @"shrink 0.4", @"sharpen 0.2", @"overlay 0.1", @"stabilise 0.5", @"banding 0.4", @"clarity 0.2"]; // --self-test: a running picture's
     { // the chain left to right as it ran: each step with a dot (green ran, amber on but idle) and its key
         NSColor *ranC = [NSColor colorWithRed:0.45 green:0.9 blue:0.5 alpha:1];
         static NSString *const kKey[][2] = {{@"noise filter", @"D"}, {@"dither removal", @"B"}, {@"enhance", @"N"}, {@"frame generation", @"G"}, {@"levels", @"R"}, {@"sharpen", @"[ ]"}, {@"look", @"."},
@@ -2014,7 +2056,8 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
         // soft where bad and real frame at a cut act only on the output rate's frames
         bool rateNow = renderer::rateInfo().on;
         // blend in-betweens runs the block generator for its time blend: none of these acts then
-        auto blk = [&](bool on) { return !on ? kOff : gmNow == 3 && genSt == kOn && !(rateNow && gSet.rateBlend) ? kOn : kIdle; };
+        auto blkA = [&](bool on) { return !on ? kOff : gmNow == 3 && genSt == kOn && !(rateNow && gSet.rateBlend) ? kOn : kIdle; }; // a guess is made with it too
+        auto blk = [&](bool on) { return on && guessing ? kIdle : blkA(on); }; // for frames in between only
         auto blkR = [&](bool on) { return !on ? kOff : rateNow ? blk(on) : kIdle; };
         auto ooR = [&](bool on) { return on && !rateNow ? @"idle: needs an output rate" : oo(on); };
         // still things out: how much the last pair took out, and say so while nothing has stood still long enough yet
@@ -2072,6 +2115,7 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
             {kGap, nil, nil, nil, nil}, {kHead, nil, @"cleaning", nil, nil},
             {sw(effDeband()), @"B", @"dither removal", oo(effDeband()), @"deband"},
             {noiseSt, @"D", @"noise filter", noiseSt == kOn ? [NSString stringWithFormat:@"on, %.0f ms", _noiseMs] : word(noiseSt), @"denoise"},
+            {!gSet.banding ? kOff : renderer::bandState() == 1 ? kOn : kIdle, @"", @"banding removal", levelText(gSet.banding, renderer::bandState()), @"banding"},
             {enOn ? (renderer::enhanceRan() ? kOn : kIdle) : kOff, @"N", @"enhance", enName, @"enhance"},
             {e0, @"O", @" real frames only", word(e0), @"enhancereal"}, {e1, @"Y", @" steady", word(e1), @"enhancehold"},
             {stabSt, @"", @"stabilise", stabSt == kOn ? @"on" : stabSt == kOff ? @"off" : !gSet.passthrough && genSt == kOn ? @"idle: steps aside while frames are made" : @"idle", @"stabilise"},
@@ -2079,6 +2123,7 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
             {gSet.passthrough ? kOff : upIdle ? kIdle : kPick, @"M", @"upscaling", upIdle ? [kUpS[want] stringByAppendingString:@", idle"] : kUpS[want], @"upscale"},
             {e2, @"U", @" supersample", word(e2), @"supersample"},
             {effSharpen() > 0 ? kPick : kOff, @"[ ]", @"sharpening", effSharpen() > 0 ? [NSString stringWithFormat:@"%.1f", effSharpen()] : @"off", @"sharp"},
+            {!gSet.clarity ? kOff : renderer::clearState() == 1 ? kOn : kIdle, @"", @"clarity", levelText(gSet.clarity, renderer::clearState()), @"clarity"},
             {!gSet.look ? kOff : gSet.passthrough ? kIdle : kOn, @".", @"look", gSet.look ? @(kLookName[gSet.look]) : @"off", @"look"},
             {grainSt, @"", @"grain", grainSt == kOff ? @"off" : [NSString stringWithFormat:@"%.2f%@", gSet.grain.load(), grainSt == kIdle ? @", idle" : @""], @"grain"},
             {sideSt, @"", @"side bars", sideSt == kOff ? @"black" : sideSt == kIdle ? [sideW stringByAppendingString:@", idle"] : [[sideW stringByAppendingString:@", "] stringByAppendingString:sideDimName()], @"sidefill"},
@@ -2093,19 +2138,19 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
             break;
         }
         // through fades: on once its kernel is there (made in the background on first use), else why not
-        int fadeK = gSet.genShift && blk(gSet.genShiftFade) == kOn ? blocks::shiftFadeState() : 2;
+        int fadeK = gSet.genShift && blkA(gSet.genShiftFade) == kOn ? blocks::shiftFadeState() : 2;
         std::vector<Row> mot = {
             {kHead, nil, @"frame generation", nil, nil},
             {genSt, @"G", @"frame generation", genSt == kOn ? [NSString stringWithFormat:@"on, %.0f ms each", g.n ? g.sumMs / g.n : 0] : word(genSt), @"framegen"},
-            {gmSet && !gmNow ? kIdle : kPick, @"I", @" generator", (gmSet == 1 || gmSet == 2) && !flyhigh::complete() ? (flyhigh::downloading() ? @"downloading" : @"⏎ downloads it") : gmSet && !gmNow ? [gm stringByAppendingString:@", idle"] : gm, @"genmodel"},
-            {blk(gSet.genShift), @"", @" shift first", oo(gSet.genShift), @"genshift"},
-            {!gSet.genShift || fadeK != 2 ? kIdle : blk(gSet.genShiftFade), @"", @"  through fades", !gSet.genShift ? @"idle: needs shift first" : fadeK == 3 ? @"idle: could not be set up, the log says why"
+            {gmSet && !gmNow ? kIdle : kPick, @"I", @" generator", (gmSet == 1 || gmSet == 2) && !flyhigh::complete() ? (flyhigh::downloading() ? @"downloading" : @"⏎ downloads it") : gmSet && !gmNow ? [gm stringByAppendingString:@", idle"] : guessing && gmSet != 3 ? [gm stringByAppendingString:@", blocks guess"] : gm, @"genmodel"},
+            {blkA(gSet.genShift), @"", @" shift first", oo(gSet.genShift), @"genshift"},
+            {!gSet.genShift || fadeK != 2 ? kIdle : blkA(gSet.genShiftFade), @"", @"  through fades", !gSet.genShift ? @"idle: needs shift first" : fadeK == 3 ? @"idle: could not be set up, the log says why"
                                                                                        : fadeK != 2 ? @"idle: setting up" : oo(gSet.genShiftFade), @"genshiftfade"},
             {blk(gSet.genDoubt), @"", @" one side", oo(gSet.genDoubt), @"gendoubt"},
             {blk(gSet.genSmallFast), @"", @" small fast things", oo(gSet.genSmallFast), @"gensmallfast"}, {blkR(gSet.genFallback), @"", @" soft where bad", ooR(gSet.genFallback), @"genfallback"},
             {blk(gSet.genSides), @"", @" one side, steady", oo(gSet.genSides), @"gensides"},
             {blk(gSet.genOutline), @"", @" character whole", oo(gSet.genOutline), @"genoutline"},
-            {eraseBad ? kIdle : blk(gSet.genHudErase), @"", @" still things out", eraseWord, @"genhuderase"},
+            {eraseBad ? kIdle : blkA(gSet.genHudErase), @"", @" still things out", eraseWord, @"genhuderase"},
             {blkR(gSet.genCutGuard), @"", @" real frame at cut", ooR(gSet.genCutGuard), @"gencutguard"},
             {blk(gSet.genSharp), @"", @" made frames sharp", oo(gSet.genSharp), @"gensharp"},
             {kPick, @"S", @" still areas", still, @"genstill"},
@@ -2119,7 +2164,13 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
             {byRate ? kIdle : usual && !dlOn ? kIdle : kPick, @"", @" deadline", byRate ? @"by the output rate" : dlT, @"gendeadline"},
             {byRate ? kIdle : lateSt, @"", @" late frames", byRate ? @"by the output rate" : lateSt == kOn ? @"a refresh later" : lateSt == kIdle ? @"idle" : @"left out", @"genlatenext"},
             {kGap, nil, nil, nil, nil}, {kHead, nil, @"timing", nil, nil},
-            {byRate ? kIdle : kPick, @"E", @"schedule", byRate ? @"by the output rate" : renderer::deepNow() ? @"in turns" : gSet.early ? @"early" : @"on the tick", @"schedule"},
+            // guess ahead takes the schedule's row while it is on (there is no room for one more with the session switches on):
+            // what it does or why not, the brake, the holes, the sub-switches
+            gSet.genAhead ? Row{renderer::aheadWhy() == guess::kActs ? kOn : kIdle, @"", @"guess ahead", renderer::aheadWhy() != guess::kActs ? @(guess::words(renderer::aheadWhy()))
+             : [NSString stringWithFormat:@"on, %s, %d%%, brake %@%@%@%@%@", gSet.aheadField == 2 ? "smooth if sure" : gSet.aheadField == 1 ? "smooth" : "as found", gSet.aheadStep.load(), gSet.aheadBrake == 2 ? @"strong" : gSet.aheadBrake == 1 ? @"soft" : @"off", // two lines at the most
+                gSet.aheadField == 1 ? @"," : [NSString stringWithFormat:@", holes %@%% %@", s.aheadHolesN ? [NSString stringWithFormat:@"%.*f", s.aheadHoles / s.aheadHolesN < 0.0995 ? 1 : 0, 100 * s.aheadHoles / s.aheadHolesN] : @"–", gSet.aheadHoles == 2 ? @"blended" : gSet.aheadHoles == 1 ? @"real" : @"stretch"],
+                gSet.aheadAccel ? @" +change" : @"", gSet.aheadTurn ? @" +real" : @"", gSet.aheadKeep ? @" +kept" : @""], @"genahead"}
+            : Row{byRate ? kIdle : kPick, @"E", @"schedule", byRate ? @"by the output rate" : renderer::deepNow() ? @"in turns" : gSet.early ? @"early" : @"on the tick", @"schedule"},
             {gSet.rate && !renderer::rateInfo().on ? kIdle : kPick, @"", @"output rate", gSet.rate && !rateRuns() ? [rateText() stringByAppendingString:gSet.passthrough ? @", idle in passthrough" : !gSet.frameGen ? @", needs frame generation" : !framegen::available() ? @", idle: frame generation is not there" : !renderer::rateSourceOk() ? @", idle: the source's picture format is not one it takes" : @", idle"] : gSet.rate && !renderer::rateInfo().on ? [rateText() stringByAppendingString:@", starting"] : rateText(), @"rate"},
             {rateRuns() ? sw(gSet.rateBlend) : gSet.rateBlend ? kIdle : kOff, @"", @" blend in-betweens", oo(gSet.rateBlend), @"rateblend"},
             {!gSet.genMulti ? kOff : framegen::multiActs() && rateRuns() ? kOn : kIdle, @"", @" every in-between", multiWhy().length ? multiWhy() : multiDoing(), @"genmulti"},
@@ -2345,7 +2396,7 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
     gSet.genDetail = true; gSet.genTrust = true; gSet.genLateNext = true; gSet.denoise = true; gSet.hudLock = true; gSet.cutTest = true; gSet.repeatTol = true;
     gSet.ptsTime = true; gSet.enhance = 1; gSet.enhanceReal = true; gSet.enhanceHold = true; gSet.superSample = true; gSet.stabilise = true; gSet.grain = 0.5f;
     gSet.sideFill = 3; gSet.letterboxCrop = true; gSet.sideStretch = 1; gSet.keepRes = true; gSet.lateDrawable = true; gSet.netHalf = true; gSet.repeatRoll = true;
-    gSet.audioMute = true; gSet.look = 1; gSet.compare = 0;
+    gSet.audioMute = true; gSet.look = 1; gSet.compare = 0; gSet.banding = 2; gSet.clarity = 2;
     _sourceName = "UltraStudio Recorder 3G (Blackmagic driver)";
     _status.text = "1920x1080 @ 59.94, the signal as the card reports it";
     _hint = @"window size: 1080p — steps through 720p, 900p, 1080p, 1440p, 2160p, whatever fits the screen. in full screen: the size the picture is made at";
@@ -2365,7 +2416,7 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
         @"rate": @"times 2 following the gap, idle: the source's picture format is not one it takes",
         @"rateyield": @"idle: output rate off on the early schedule (not in turns), or times",
         @"rateevenlate": @"on, mostly real frames: this generator makes only the middle",
-        @"stabilise": @"idle: steps aside while frames are made",
+        @"stabilise": @"idle: steps aside while frames are made", @"banding": @"medium, idle: could not be set up", @"clarity": @"medium, idle: could not be set up",
         @"chromareal": @"on, made frames take 4:2:0 (could not be set up, the log says why)", @"chromaluma": @"on, not on frames shown as they came (they take no rgba8 view)",
         @"chromasite": @"idle: macos converts the device's own layout, blue -0.25 red +0.75", @"chromameasure": @"not sure: not the same across the picture (the game's own shift?)", @"chromaexact": @"idle: 4:2:0 frames (a 4:2:0 source, generation, filter)",
         @"gendetail": @"on, 9999 small, idle while every in-between makes quarters",
@@ -2373,7 +2424,8 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
         @"signal": @"1920x1080 @ 59.94, the signal as the card reports it",
         @"display": @"qx27b4m 60 hz (matched while running), 100 hz before",
         @"audio": @"no sound coming in (input: ultrastudio recorder 3g (blackmagic driver), chosen; output: macbook pro speakers, chosen)",
-        @"assume30": @"idle: frame generation is not running now", @"repeatalt": @"idle: frame generation is not running now"};
+        @"assume30": @"idle: frame generation is not running now", @"repeatalt": @"idle: frame generation is not running now",
+        @"genahead": @"on, smooth if sure, 100%, brake strong, holes 9.9% stretch +change +real +kept"};
     renderer::Stats s{};
     framegen::Stats g{};
     superres::Stats r{};
@@ -2386,7 +2438,7 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
     int bad = 0;
     // twice: the session switches and shift through fades off (their rows left out, the table as before them), then on
     for (int pass = 0; pass < 2; pass++) for (auto &z : zs) {
-        gSet.assume30 = gSet.repeatAlt = gSet.genShiftFade = gSet.chromaReal = gSet.chromaLuma = gSet.chromaExact = pass;
+        gSet.assume30 = gSet.repeatAlt = gSet.genShiftFade = gSet.chromaReal = gSet.chromaLuma = gSet.chromaExact = gSet.genAhead = gSet.aheadAccel = gSet.aheadTurn = gSet.aheadKeep = pass;
         gSet.chromaCb = pass ? -0.25f : 0; gSet.chromaCr = pass ? 0.75f : 0; gOvlTestMeasure = pass;
         gOvlTestW = z.w; gOvlTestH = z.h; gOvlTestScale = z.sc; gOvlTestCut = 0; gOvlTestSize = NSZeroSize; _ovlPt = 0;
         gOvlTestPng = dir ? [NSString stringWithFormat:@"%s/overlay-%s%s.png", dir, z.n, pass ? "-session-switches" : ""] : nil;
@@ -2398,7 +2450,7 @@ static const CGFloat kOvlPt = 11, kOvlPtMin = 8;
                gOvlTestSize.width, gOvlTestSize.height, roomW, room, gOvlTestPt, gOvlTestSmall ? ", the switches left out" : "", gOvlTestCut);
         bad += !ok;
     }
-    gSet.assume30 = gSet.repeatAlt = gOvlTestMeasure = false;
+    gSet.assume30 = gSet.repeatAlt = gOvlTestMeasure = gSet.genAhead = gSet.aheadAccel = gSet.aheadTurn = false; gSet.aheadKeep = true;
     gSet.chromaCb = gSet.chromaCr = 0;
     { // the cost: a window where it fits only smaller, once with the size to find, then as each second goes on
         gOvlTestW = 1280; gOvlTestH = 720; gOvlTestScale = 1; gOvlTestPng = nil; _ovlPt = 0;
@@ -2523,11 +2575,28 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     }
 }
 
+// guess ahead and an output rate both on: the output rate decides and guess ahead idles. said when either is switched on
+// next to the other (or anything else brings the two together), not only in the overlay, where it is easily missed.
+// was, idle: whether guess ahead idled for that before and after the command. nil: nothing to say
+static NSString *aheadRateLine(NSString *c, bool was, bool idle) {
+    if (!idle) return nil;
+    if ([c isEqual:@"genahead"]) return @"guess ahead is on but idle: an output rate is on, and that decides. motion > output rate > off lets it work";
+    if ([c isEqual:@"rate"] || !was) return @"guess ahead is idle now: the output rate decides. motion > output rate > off brings it back";
+    return nil;
+}
+
+// guess ahead acts and an enhance net runs on real frames only (guess::netSplit): said once, when the two come together
+static bool aheadNetSplit() { return guess::netSplit(gSet.genAhead && effFrameGen(), rateRuns(), gSet.enhance != 0, gSet.enhanceReal); }
+static NSString *aheadNetLine(bool was, bool now) {
+    return now && !was ? @"with guess ahead, enhance real frames only makes the picture change its brightness between real frames and guesses. picture > enhance real frames only off, or enhance off" : nil;
+}
+
 - (void)command:(NSString *)c {
     NSString *arg = nil;
     NSRange colon = [c rangeOfString:@":"];
     if (colon.location != NSNotFound) { arg = [c substringFromIndex:colon.location + 1]; c = [c substringToIndex:colon.location]; }
     NSString *brief = nil; // a short line instead of the usual hint
+    const bool idleWas = gSet.genAhead && rateRuns(), splitWas = aheadNetSplit(); // guess ahead idle for an output rate, or with the net on real frames only
     if ([c isEqual:@"preset"]) { [self applyPreset:arg.intValue]; return; }
     if ([c hasPrefix:@"rec"]) { [self record:c arg:arg]; return; }
     if ([c isEqual:@"presetsave"]) { [self savePreset:arg.intValue]; return; }
@@ -2683,6 +2752,23 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
         logLine("repeats by their rhythm: %s", gSet.repeatAlt ? "on" : "off");
         brief = gSet.repeatAlt ? @"repeats by their rhythm on: a repeat may differ, the small-large rhythm of the steps tells it" : @"repeats by their rhythm off";
     }
+    else if ([c isEqual:@"genahead"]) { // session only, never saved, as its sub-switches
+        gSet.genAhead = arg ? arg.boolValue : !gSet.genAhead;
+        if (gSet.genAhead) blocks::retry(); // as choosing it: a refusal is looked at again
+        logLine("guess ahead: %s", gSet.genAhead ? "on" : "off");
+        int why = guess::gate({gSet.genAhead, gSet.frameGen, gSet.passthrough, rateRuns(), renderer::deepNow(), true, true}); // as the next frame will find it
+        brief = why == guess::kOff ? @"guess ahead off" : why == guess::kActs ? @"guess ahead on: real frames up at once, guesses until the next one"
+              : [@"guess ahead selected, " stringByAppendingString:@(guess::words(why))];
+    }
+    else if ([c isEqual:@"aheadholes"]) { gSet.aheadHoles = std::clamp(arg.intValue, 0, 2); logLine("guess ahead: holes %s", gSet.aheadHoles == 2 ? "blended" : gSet.aheadHoles == 1 ? "keep the real frame" : "stretched"); }
+    else if ([c isEqual:@"aheadfield"]) { gSet.aheadField = std::clamp(arg.intValue, 0, 2); logLine("guess ahead: motion %s", aheadFieldName()); }
+    else if ([c isEqual:@"aheadstep"]) { gSet.aheadStep = guess::stepPick(arg.intValue); logLine("guess ahead: %d %% of the step", gSet.aheadStep.load()); }
+    else if ([c isEqual:@"aheadbrake"]) { gSet.aheadBrake = std::clamp(arg.intValue, 0, 2); logLine("guess ahead: brake %s", gSet.aheadBrake == 2 ? "strong" : gSet.aheadBrake == 1 ? "soft" : "off"); }
+    else if ([c isEqual:@"aheadaccel"] || [c isEqual:@"aheadturn"] || [c isEqual:@"aheadkeep"]) {
+        std::atomic<bool> &v = [c isEqual:@"aheadaccel"] ? gSet.aheadAccel : [c isEqual:@"aheadturn"] ? gSet.aheadTurn : gSet.aheadKeep;
+        v = arg ? arg.boolValue : !v;
+        logLine("guess ahead: %s %s", c.UTF8String + 5, v ? "on" : "off");
+    }
     else if ([c isEqual:@"assume30"]) {
         gSet.assume30 = arg ? arg.boolValue : !gSet.assume30;
         logLine("assume 30 fps: %s", gSet.assume30 ? "on" : "off");
@@ -2714,6 +2800,8 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     else if ([c isEqual:@"sidestretch"]) { gSet.sideStretch = arg ? arg.intValue : gSet.sideStretch ? 0 : 2; clampSide(); settingsSave("sideStretch"); }
     else if ([c isEqual:@"enhancereal"]) { gSet.enhanceReal =!gSet.enhanceReal; settingsSave("enhanceReal"); }
     else if ([c isEqual:@"enhancehold"]) { gSet.enhanceHold = !gSet.enhanceHold; settingsSave("enhanceHold"); }
+    else if ([c isEqual:@"banding"]) { gSet.banding = levelArg(arg); settingsSave("banding"); }
+    else if ([c isEqual:@"clarity"]) { gSet.clarity = levelArg(arg); settingsSave("clarity"); }
     else if ([c isEqual:@"look"] || [c isEqual:@"look+"] || [c isEqual:@"look-"]) { gSet.look = ((([c isEqual:@"look"] ? arg.intValue : gSet.look + ([c hasSuffix:@"-"] ? 3 : 1)) % 4) + 4) % 4; settingsSave("look"); }
     else if ([c isEqual:@"supersample"]) { gSet.superSample = !gSet.superSample; settingsSave("superSample"); }
     else if ([c isEqual:@"srpad"]) { gSet.srPad = !gSet.srPad; settingsSave("srPad"); }
@@ -2805,7 +2893,9 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
     }
     else if ([c isEqual:@"revertUpdate"]) [self revertUpdate];
     if (![before isEqual:presetNow()]) { if (_preset) _presetWas = _preset; _preset = 0; }
-    if (brief) { logLine("hint: %s", brief.UTF8String); [self brief:brief]; }
+    if (NSString *idle = aheadRateLine(c, idleWas, gSet.genAhead && rateRuns())) [self say:idle]; // in place of the usual line
+    else if (NSString *split = aheadNetLine(splitWas, aheadNetSplit())) [self say:split];
+    else if (brief) { logLine("hint: %s", brief.UTF8String); [self brief:brief]; }
     else [self hint:c];
     [self updateOverlay:_last gen:_lastGen sr:_lastSr];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [self updateLabels]; }); // once a frame with the new stages is drawn
@@ -2857,7 +2947,7 @@ static int recSecs() { id v = [NSUserDefaults.standardUserDefaults objectForKey:
 
 static NSArray<NSString *> *presetKeys() {
     return @[@"passthrough", @"deband", @"upscale", @"sharpen", @"enhance", @"enhanceAt", @"enhanceReal", @"enhanceHold", @"superSample", @"denoise", @"frameGen", @"early",
-             @"genSmall", @"genStill", @"genModel", @"hudLock", @"cutTest", @"repeatTol", @"ptsTime", @"vsync", @"netHalf", @"genDeadline", @"genLateNext", @"look", @"enhanceDown", @"srWithGen", @"srPad",
+             @"genSmall", @"genStill", @"genModel", @"hudLock", @"cutTest", @"repeatTol", @"ptsTime", @"vsync", @"netHalf", @"genDeadline", @"genLateNext", @"look", @"banding", @"clarity", @"enhanceDown", @"srWithGen", @"srPad",
              @"genShift", @"genDoubt", @"repeatRoll", @"grain", @"stabilise", @"rate", @"rateNum", @"rateBlend", @"genMulti",
              @"genSmallFast", @"genFallback", @"genSides", @"genOutline", @"genHudErase", @"genCutGuard", @"genSharp", @"rateSnap", @"rateCushion", @"rateEvenLate", @"rateEnhanceMade", @"genDetail", @"genTrust", @"rateCatchUp", @"rateYield", @"ratePhase", @"genFit",
              @"genShiftFade"];
@@ -2869,7 +2959,7 @@ static NSDictionary *presetNow() {
              @"superSample": @((bool)gSet.superSample), @"denoise": @((bool)gSet.denoise), @"frameGen": @((bool)gSet.frameGen), @"early": @((bool)gSet.early),
              @"genSmall": @(gSet.genSmall.load()), @"genStill": @(gSet.genStill.load()), @"genModel": @(gSet.genModel.load()), @"hudLock": @((bool)gSet.hudLock),
              @"cutTest": @((bool)gSet.cutTest), @"repeatTol": @((bool)gSet.repeatTol), @"ptsTime": @((bool)gSet.ptsTime), @"vsync": @((bool)gSet.vsync),
-             @"netHalf": @((bool)gSet.netHalf), @"genDeadline": @(gSet.genDeadline.load()), @"genLateNext": @((bool)gSet.genLateNext), @"look": @(gSet.look.load()),
+             @"netHalf": @((bool)gSet.netHalf), @"genDeadline": @(gSet.genDeadline.load()), @"genLateNext": @((bool)gSet.genLateNext), @"look": @(gSet.look.load()), @"banding": @(gSet.banding.load()), @"clarity": @(gSet.clarity.load()),
              @"enhanceDown": @(gSet.enhanceDown.load()), @"srWithGen": @((bool)gSet.srWithGen), @"srPad": @((bool)gSet.srPad),
              @"genShift": @((bool)gSet.genShift), @"genDoubt": @((bool)gSet.genDoubt), @"repeatRoll": @((bool)gSet.repeatRoll), @"grain": @(round(gSet.grain * 100) / 100),
              @"stabilise": @((bool)gSet.stabilise), @"rate": @(gSet.rate.load()), @"rateNum": @(round(gSet.rateNum * 100) / 100), @"rateBlend": @((bool)gSet.rateBlend), @"genMulti": @((bool)gSet.genMulti),
@@ -2883,7 +2973,7 @@ static NSDictionary *presetNow() {
 static NSDictionary *presetBase() {
     return @{@"passthrough": @NO, @"deband": @YES, @"upscale": @1, @"sharpen": @0.6, @"enhance": @0, @"enhanceAt": @0, @"enhanceReal": @NO, @"enhanceHold": @NO,
              @"superSample": @NO, @"denoise": @NO, @"frameGen": @YES, @"early": @NO, @"genSmall": @0, @"genStill": @0, @"genModel": @0, @"hudLock": @NO,
-             @"cutTest": @NO, @"repeatTol": @NO, @"ptsTime": @NO, @"vsync": @YES, @"netHalf": @NO, @"genDeadline": @0, @"genLateNext": @NO, @"look": @0, @"enhanceDown": @0, @"srWithGen": @YES, @"srPad": @YES,
+             @"cutTest": @NO, @"repeatTol": @NO, @"ptsTime": @NO, @"vsync": @YES, @"netHalf": @NO, @"genDeadline": @0, @"genLateNext": @NO, @"look": @0, @"banding": @0, @"clarity": @0, @"enhanceDown": @0, @"srWithGen": @YES, @"srPad": @YES,
              @"genShift": @NO, @"genDoubt": @NO, @"repeatRoll": @NO, @"grain": @0, @"stabilise": @NO, @"rate": @0, @"rateNum": @0, @"rateBlend": @NO, @"genMulti": @NO,
              @"genSmallFast": @NO, @"genFallback": @NO, @"genSides": @NO, @"genOutline": @NO, @"genHudErase": @NO, @"genCutGuard": @NO, @"genSharp": @NO,
              @"rateSnap": @0.1, @"rateCushion": @0, @"rateEvenLate": @NO, @"rateEnhanceMade": @NO, @"genDetail": @NO, @"genTrust": @NO, @"rateCatchUp": @NO, @"rateYield": @NO, @"ratePhase": @NO, @"genFit": @YES,
@@ -2957,6 +3047,7 @@ static void logPreset(const char *what, int n) {
     const Preset &p = presets()[n - 1];
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSDictionary *own = [d dictionaryForKey:[NSString stringWithFormat:@"customPreset%d", n]]; // saved over this slot with shift + the number
+    const bool idleWas = gSet.genAhead && rateRuns(), splitWas = aheadNetSplit();
     NSMutableDictionary *v = [presetBase() mutableCopy]; // built-ins: the base (no output rate) and their own set. your own keep theirs (saved before these keys: the defaults, what they were then)
     [v addEntriesFromDictionary:own ?: p.set];
     NSString *netNote = @"";
@@ -2982,6 +3073,8 @@ static void logPreset(const char *what, int n) {
         flyhigh::retry();
         if (!framegen::model()) netNote = [netNote stringByAppendingFormat:@" (second generator: %s, apple's stays in use)", !flyhigh::complete() ? "not installed, return downloads it, 1.6 mb" : *framegen::modelNote() ? framegen::modelNote() : "not in use"];
     }
+    if (NSString *idle = aheadRateLine(@"preset", idleWas, gSet.genAhead && rateRuns())) netNote = [netNote stringByAppendingFormat:@" (%@)", idle];
+    else if (NSString *split = aheadNetLine(splitWas, aheadNetSplit())) netNote = [netNote stringByAppendingFormat:@" (%@)", split];
     _preset = n; _presetWas = 0; _genWant = 0;
     [self applyRefresh]; // frame generation, passthrough or the rate may have changed
     logPreset("applied", n);
@@ -3112,6 +3205,8 @@ static NSString *greyWhy(NSString *b) {
         state = _view.marking ? @"drag a rectangle on the picture now" : gSet.hudN >= kHudMax ? [NSString stringWithFormat:@"all %d are in use, clear them first (motion menu)", kHudMax] : !w ? @"no picture to mark on" : @"not this time";
     }
     else if ([b isEqual:@"hudclear"]) state = @"none marked";
+    else if ([b isEqual:@"banding"]) valued(gSet.banding, @(kLevelName[gSet.banding & 3]));
+    else if ([b isEqual:@"clarity"]) valued(gSet.clarity, @(kLevelName[gSet.clarity & 3]));
     else if ([b isEqual:@"look"]) valued(gSet.look, @(kLookName[gSet.look]));
     else if ([b isEqual:@"compare"]) valued(gSet.compare, gSet.compare && gSet.passthrough ? @"on, shows nothing in plain passthrough" : kCmpLong[gSet.compare & 7]);
     else if ([b isEqual:@"snapshot"]) state = @"saved";
@@ -3445,6 +3540,10 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     [co addItem:item(@"Colour Read Once (Sharper)", @"chromaexact", nil)];
     [co addItem:item(@"Real Frames Keep the Source's Colour Detail", @"chromareal", nil)];
     [co addItem:item(@"Colour From Brightness", @"chromaluma", nil)];
+    for (auto &m : {std::make_pair(@"Banding Removal", @"banding"), std::make_pair(@"Clarity", @"clarity")}) {
+        NSMenu *lm = submenu(pic, m.first);
+        for (int i = 0; i < 4; i++) [lm addItem:item(@[@"Off", @"Low", @"Medium", @"High"][i], [NSString stringWithFormat:@"%@:%d", m.second, i], nil)];
+    }
     [pic addItem:item(@"Noise Filter", @"denoise", nil)];
     [pic addItem:item(@"Stabilise", @"stabilise", nil)];
     [pic addItem:item(@"Enhance Real Frames Only", @"enhancereal", nil)];
@@ -3521,6 +3620,23 @@ static NSMenu *submenu(NSMenu *parent, NSString *title) {
     NSMenu *sc = submenu(mo, @"Frame Schedule");
     [sc addItem:item(@"Early (less delay)", @"schedule:1", nil)];
     [sc addItem:item(@"On the Tick", @"schedule:0", nil)];
+    [sc addItem:NSMenuItem.separatorItem];
+    [sc addItem:item(@"Guess Ahead, No Wait", @"genahead", nil)];
+    [sc addItem:item(@"Motion for Guesses: As Found", @"aheadfield:0", nil)];
+    [sc addItem:item(@"Motion for Guesses: Smoothed", @"aheadfield:1", nil)];
+    [sc addItem:item(@"Motion for Guesses: Smoothed Where Sure", @"aheadfield:2", nil)];
+    [sc addItem:item(@"The Whole Step", @"aheadstep:100", nil)];
+    [sc addItem:item(@"85 % of the Step", @"aheadstep:85", nil)];
+    [sc addItem:item(@"70 % of the Step", @"aheadstep:70", nil)];
+    [sc addItem:item(@"Brake Off", @"aheadbrake:0", nil)];
+    [sc addItem:item(@"Brake Soft", @"aheadbrake:1", nil)];
+    [sc addItem:item(@"Brake Strong", @"aheadbrake:2", nil)];
+    [sc addItem:item(@"Holes Stretched", @"aheadholes:0", nil)];
+    [sc addItem:item(@"Holes Keep the Real Frame", @"aheadholes:1", nil)];
+    [sc addItem:item(@"Holes Blended", @"aheadholes:2", nil)];
+    [sc addItem:item(@"Keep the Guess Through a Dropped Frame", @"aheadkeep", nil)];
+    [sc addItem:item(@"Guess With the Change of Motion", @"aheadaccel", nil)];
+    [sc addItem:item(@"Real Frame Again Where Motion Changes", @"aheadturn", nil)];
     NSMenu *orr = submenu(mo, @"Output Rate");
     [orr addItem:item(@"Off", @"rate:0", nil)];
     [orr addItem:item(@"Every Signal Tick", @"rate:1", nil)];
@@ -3918,14 +4034,14 @@ static std::array<sitemeasure::Entry, sitemeasure::kEntries> siteEntries(const s
     else if ([c isEqual:@"rateyield"]) { on = gSet.rateYield; enabled = yieldActs(); }
     else if ([c isEqual:@"ratephase"]) { on = gSet.ratePhase; enabled = rateRuns() && gSet.rate != 2 && !display::variable() && !display::mayVary(); } // the other idle states: the overlay says why
     else if ([c isEqual:@"rateenhancemade"]) { on = gSet.rateEnhanceMade; enabled = rateRuns(); }
-    else if ([c isEqual:@"genshift"]) { on = gSet.genShift; enabled = framegen::available() && !pass && gSet.genModel == 3; }
-    else if ([c isEqual:@"genshiftfade"]) { on = gSet.genShiftFade; enabled = framegen::available() && !pass && gSet.genModel == 3; } // its tick can go without shift first (the overlay says idle)
+    else if ([c isEqual:@"genshift"]) { on = gSet.genShift; enabled = framegen::available() && !pass && (gSet.genModel == 3 || gSet.genAhead); } // guess ahead: block matching whatever is picked
+    else if ([c isEqual:@"genshiftfade"]) { on = gSet.genShiftFade; enabled = framegen::available() && !pass && (gSet.genModel == 3 || gSet.genAhead); } // its tick can go without shift first (the overlay says idle)
     else if ([c isEqual:@"gendoubt"]) { on = gSet.genDoubt; enabled = framegen::available() && !pass && gSet.genModel == 3; }
     else if ([c isEqual:@"gensmallfast"]) { on = gSet.genSmallFast; enabled = framegen::available() && !pass && gSet.genModel == 3; }
     else if ([c isEqual:@"genfallback"]) { on = gSet.genFallback; enabled = framegen::available() && !pass && gSet.genModel == 3 && rateRuns(); }
     else if ([c isEqual:@"gensides"]) { on = gSet.genSides; enabled = framegen::available() && !pass && gSet.genModel == 3; }
     else if ([c isEqual:@"genoutline"]) { on = gSet.genOutline; enabled = framegen::available() && !pass && gSet.genModel == 3; }
-    else if ([c isEqual:@"genhuderase"]) { on = gSet.genHudErase; enabled = framegen::available() && !pass && gSet.genModel == 3; }
+    else if ([c isEqual:@"genhuderase"]) { on = gSet.genHudErase; enabled = framegen::available() && !pass && (gSet.genModel == 3 || gSet.genAhead); }
     else if ([c isEqual:@"gencutguard"]) { on = gSet.genCutGuard; enabled = framegen::available() && !pass && gSet.genModel == 3 && rateRuns(); }
     else if ([c isEqual:@"gensharp"]) { on = gSet.genSharp; enabled = framegen::available() && !pass && gSet.genModel == 3; }
     else if ([c isEqual:@"hudlock"]) { on = gSet.hudLock; enabled = !pass; }
@@ -3934,6 +4050,14 @@ static std::array<sitemeasure::Entry, sitemeasure::kEntries> siteEntries(const s
     else if ([c isEqual:@"hudshow"]) on = gSet.hudShow;
     else if ([c isEqual:@"cuttest"]) { on = gSet.cutTest; enabled = !pass; }
     else if ([c isEqual:@"repeatalt"]) { on = gSet.repeatAlt; enabled = !pass || on; }
+    else if ([c isEqual:@"genahead"]) { on = gSet.genAhead; enabled = (framegen::available() && !pass && gSet.frameGen) || on; } // on: it can still be turned off. an output rate: it can be ticked and the line says it idles
+    else if ([c isEqual:@"aheadholes"]) { on = gSet.aheadHoles == arg.intValue; enabled = gSet.genAhead && gSet.aheadField != 1; } // smoothed has none
+    else if ([c isEqual:@"aheadbrake"]) { on = gSet.aheadBrake == arg.intValue; enabled = gSet.genAhead; }
+    else if ([c isEqual:@"aheadfield"]) { on = gSet.aheadField == arg.intValue; enabled = gSet.genAhead; }
+    else if ([c isEqual:@"aheadstep"]) { on = gSet.aheadStep == arg.intValue; enabled = gSet.genAhead; }
+    else if ([c isEqual:@"aheadkeep"]) { on = gSet.aheadKeep; enabled = gSet.genAhead; }
+    else if ([c isEqual:@"aheadaccel"]) { on = gSet.aheadAccel; enabled = gSet.genAhead; }
+    else if ([c isEqual:@"aheadturn"]) { on = gSet.aheadTurn; enabled = gSet.genAhead; }
     else if ([c isEqual:@"assume30"]) { on = gSet.assume30; enabled = (!pass && !gSet.rate && gSet.frameGen) || on; } // on: it can still be turned off
     else if ([c isEqual:@"repeattol"]) { on = gSet.repeatTol; enabled = !pass; }
     else if ([c isEqual:@"ptstime"]) { on = gSet.ptsTime; enabled = !pass; }
@@ -3949,6 +4073,8 @@ static std::array<sitemeasure::Entry, sitemeasure::kEntries> siteEntries(const s
     else if ([c isEqual:@"sidestretch"]) { on = gSet.sideStretch == arg.intValue; enabled = !pass; }
     else if ([c isEqual:@"enhancereal"]) { on = gSet.enhanceReal; enabled = !pass && gSet.enhance; } // both keep what a net added: nothing without one
     else if ([c isEqual:@"enhancehold"]) { on = gSet.enhanceHold; enabled = !pass && gSet.enhance; }
+    else if ([c isEqual:@"banding"]) { on = gSet.banding == arg.intValue; enabled = !pass; }
+    else if ([c isEqual:@"clarity"]) { on = gSet.clarity == arg.intValue; enabled = !pass; }
     else if ([c isEqual:@"look"]) { on = gSet.look == arg.intValue; enabled = !pass; }
     else if ([c isEqual:@"supersample"]) { on = gSet.superSample; enabled = !pass; }
     else if ([c isEqual:@"genstill"]) { on = gSet.genStill == arg.intValue; enabled = framegen::available() && !pass; }
@@ -4510,6 +4636,143 @@ static int selfTest() {
                  lostSingle, w1, lost31, w2, lostCap, w3);
         check(w, !lostSingle && !lost31 && !lostCap);
     }
+    { // guess ahead (guess.h): what goes up per tick and between ticks, a dropped game frame, a cut, the gates, the brake
+        // a tick: 'N' a new real frame (calm), 'C' one across a cut, 'R' a repeat. per: refreshes a tick. made: the guesses
+        // are out in time. out: N up with guesses asked, n without, g a guess on a tick, t one between ticks, - one of
+        // those not made (what is up stays), a the real frame again. steps: of the guesses shown
+        auto run = [](const char *ticks, int per, bool made, std::string &out, std::vector<float> &steps, bool keep = false) {
+            guess::State st;
+            int since = 0;
+            out.clear(); steps.clear();
+            for (const char *t = ticks; *t; t++) {
+                if (*t == 'R') {
+                    int k = guess::repeatStep(st, ++since);
+                    float f = k >= 0 ? st.f[k] : 0;
+                    int act = guess::onRepeat(st, since, made && k >= 0, keep);
+                    out += act & guess::kShowGuess ? "g" : act & guess::kShowAgain ? "a" : ".";
+                    if (act & guess::kShowGuess) steps.push_back(f);
+                } else {
+                    out += guess::onNew(st, since + 1, per, *t != 'C', false, t != ticks) & guess::kAsk ? "N" : "n";
+                    since = 0;
+                }
+                for (double k; (k = guess::nextTimed(st)) > 0 && k < since + 1;) { // the ones before the next tick
+                    float f = st.f[st.at];
+                    if (guess::onTimed(st, made) & guess::kShowGuess) { out += "t"; steps.push_back(f); } else out += "-";
+                }
+            }
+        };
+        std::string o; std::vector<float> f;
+        using V = std::vector<float>;
+        run("NNNN", 2, true, o, f);
+        check("guess ahead: 60 in 120, each real frame up on its own tick, half a tick later a guess half a step past it", o == "nNtNtNt" && f == V({0.5f, 0.5f, 0.5f}));
+        run("NNNRNN", 2, true, o, f);
+        check("guess ahead: 60 in 120, a dropped game frame shows the real frame again, the next guess steps a quarter of its pair", o == "nNtNtaNtNt" && f == V({0.5f, 0.5f, 0.25f, 0.5f}));
+        run("NNN", 2, false, o, f);
+        check("guess ahead: 60 in 120, a guess not made in time leaves the real frame up", o == "nN-N-");
+        run("NRNRNR", 2, true, o, f);
+        check("guess ahead: 30 in 120, a guess on every refresh between two real frames, a quarter, a half, three quarters", o == "naNtgtNtgt" && f == V({0.25f, 0.5f, 0.75f, 0.25f, 0.5f, 0.75f}));
+        run("NRNRNRNR", 1, true, o, f);
+        check("guess ahead: 30 in 60, each real frame up on its own tick, its guess on the tick after, before the next real one (none before a pair)", o == "naNgNgNg" && f == V({0.5f, 0.5f, 0.5f}));
+        run("NRNRNR", 1, false, o, f);
+        bool late = o == "naNaNa";
+        run("NRNRRNRNRRNR", 1, true, o, f);
+        check("guess ahead: 30 in 60, a frame that comes a tick late counts as any other, half a step after it too", o == "naNgaNgNgaNg" && f == V({0.5f, 0.5f, 0.5f, 0.5f}));
+        run("NNNRRN", 2, true, o, f);
+        check("guess ahead: 60 in 120, a gap of 3 ticks counts as 3", f.size() == 3 && f == V({0.5f, 0.5f, 1 / 6.0f}));
+        run("NRRNRRNRRNRRNRR", 1, true, o, f);
+        check("guess ahead: 20 fps, the third 3 ticks in a row count as 3, a third of the pair", f.size() == 4 && f == V({0.5f, 0.5f, 1 / 3.0f, 1 / 3.0f}));
+        run("NRNRRRNRNR", 1, true, o, f);
+        check("guess ahead: 30 in 60, a dropped game frame shows the real frame again, the next guess steps a quarter of its pair", o == "naNgaaNgNg" && f == V({0.5f, 0.25f, 0.5f}));
+        check("guess ahead: 30 in 60, a guess not made in time leaves the real frame up", late);
+        run("NNNRNNRRRN", 2, true, o, f, true);
+        bool kept = o == "nNtNt.NtNt.aaNt";
+        run("NRNRRRNRRRRR", 1, true, o, f, true);
+        check("guess ahead: with the guess kept, a dropped frame leaves the last guess up for one more game frame, then the real frame (60 in 120, 30 in 60)", kept && o == "naNg..Ng..aa");
+        run("NRNRCRNRNR", 1, true, o, f);
+        bool cut60 = o == "naNgnaNgNg";
+        run("NNCNN", 2, true, o, f);
+        check("guess ahead: across a cut no guess, the real frame stays", cut60 && o == "nNtnNtNt");
+        run("NNNNNRNRRRRRNR", 1, true, o, f);
+        check("guess ahead: 60 fps content on a 60 hz screen and a gap of 6 ticks ask nothing", o == "nnnnnaNgaaaana");
+        { // a guess is up, the tick's one is late: no step back to the real frame
+            guess::State s;
+            guess::onNew(s, 2, 2, true, false, true);
+            guess::onTimed(s, true);
+            check("guess ahead: 30 in 120, a late guess after one that went up leaves that one up", guess::onRepeat(s, 1, false) == 0 && guess::nextTimed(s) == 1.5);
+        }
+        const double t60 = 1001.0 / 60000;
+        check("guess ahead: refreshes a tick: 60 hz in 120, 240, 60 and a 30 hz signal in 60", guess::refreshesOf(t60, 1 / 120.0) == 2 && guess::refreshesOf(t60, 1 / 240.0) == 4 && guess::refreshesOf(t60, 1 / 60.0) == 1 && guess::refreshesOf(2 * t60, 1 / 60.0) == 2);
+        check("guess ahead: 60 hz in 100, 144 and 75 hz and a screen not known yet: nothing between ticks", guess::refreshesOf(t60, 1 / 100.0) == 1 && guess::refreshesOf(t60, 1 / 144.0) == 1 && guess::refreshesOf(t60, 1 / 75.0) == 1 && guess::refreshesOf(t60, 0) == 1);
+        guess::State th, nr;
+        check("guess ahead: too much motion asks nothing and says why, 60 fps with nowhere to put a guess too", guess::onNew(th, 2, 1, true, true, true) == guess::kShowReal && th.why == guess::kThrough
+              && guess::onNew(nr, 1, 1, true, false, true) == guess::kShowReal && nr.why == guess::kNoRoom);
+        using G = guess::Gate;
+        check("guess ahead: the gates in order: off, frame generation, passthrough, the output rate, in turns, block matching, the generator running",
+              guess::gate(G{false, true, false, false, false, true, true}) == guess::kOff && guess::gate(G{true, false, true, true, true, false, false}) == guess::kGenOff
+              && guess::gate(G{true, true, true, true, true, false, false}) == guess::kPassthrough && guess::gate(G{true, true, false, true, true, false, false}) == guess::kRate
+              && guess::gate(G{true, true, false, false, true, false, false}) == guess::kInTurns && guess::gate(G{true, true, false, false, false, false, true}) == guess::kNotBlocks
+              && guess::gate(G{true, true, false, false, false, true, false}) == guess::kNotRunning && guess::gate(G{true, true, false, false, false, true, true}) == guess::kActs);
+        bool words = true;
+        for (int w = guess::kActs; w <= guess::kThrough; w++) words &= strlen(guess::words(w)) > 0 && strlen(guess::words(w)) <= 50 && (w <= guess::kOff || !strncmp(guess::words(w), "idle: ", 6));
+        check("guess ahead: every reason has its words, idle ones start \"idle: \" and fit the overlay's value column", words);
+        check("guess ahead: off unless chosen, holes blended, the guess kept through a late frame, motion as found, the whole step, brake and the other sub-switches off, and not a saved setting", !gSet.genAhead && gSet.aheadField == 0 && gSet.aheadStep == 100 && gSet.aheadBrake == 0 && gSet.aheadHoles == 2 && gSet.aheadKeep && !gSet.aheadAccel && !gSet.aheadTurn
+              && ![presetKeys() containsObject:@"genAhead"] && !settingsValue("genAhead") && !settingsValue("aheadField") && !settingsValue("aheadStep"));
+        { // the motion and the strength picks
+            const int f0 = renderer::aheadHow(); gSet.aheadField = 1; const int f1 = renderer::aheadHow(); gSet.aheadField = 2; const int f2 = renderer::aheadHow(); gSet.aheadField = 0;
+            check("guess ahead: motion smoothed and smoothed where sure each set their own bit of a guess and nothing else, as found none", !(f0 & (blocks::kBend | blocks::kBendSure)) && f1 == (f0 | blocks::kBend) && f2 == (f0 | blocks::kBendSure));
+            check("guess ahead: 100, 85 and 70 % of the step, any other number is the nearest of them, 100 exactly the step", guess::partOf(100) == 1.0f && fabsf(guess::partOf(85) - 0.85f) < 1e-6f && fabsf(guess::partOf(70) - 0.7f) < 1e-6f
+                  && guess::stepPick(0) == 70 && guess::stepPick(75) == 70 && guess::stepPick(80) == 85 && guess::stepPick(90) == 85 && guess::stepPick(95) == 100 && guess::stepPick(1000) == 100);
+            const float whole = framegen::aheadStepOf(1.5f, 1), braked = framegen::aheadStepOf(1.5f, 0.5f); gSet.aheadStep = 70; const float less = framegen::aheadStepOf(1.5f, 1), both = framegen::aheadStepOf(1.5f, 0.5f); gSet.aheadStep = 100;
+            check("guess ahead: a guess is made at its step times the strength pick, on top of the brake", whole == 0.5f && braked == 0.25f && fabsf(less - 0.35f) < 1e-6f && fabsf(both - 0.175f) < 1e-6f);
+            check("guess ahead: with the net on real frames only a line says so when the two come together, not with an output rate, no net or the net on both", guess::netSplit(true, false, true, true) && !guess::netSplit(false, false, true, true)
+                  && !guess::netSplit(true, true, true, true) && !guess::netSplit(true, false, false, true) && !guess::netSplit(true, false, true, false) && aheadNetLine(false, true) && !aheadNetLine(true, true) && !aheadNetLine(false, false) && !aheadNetLine(true, false));
+        }
+        { // one click: whoever is picked block matching guesses, the pick stays; what is for frames in between is left out
+            const bool fg = gSet.frameGen, pt = gSet.passthrough, sf = gSet.genSmallFast, ol = gSet.genOutline;
+            const int gm = gSet.genModel, rt = gSet.rate;
+            gSet.frameGen = true; gSet.passthrough = false; gSet.rate = 0; blocks::retry();
+            bool over = true, back = true, kept = true;
+            for (int m : {0, 1, 2, 3, 4}) {
+                gSet.genModel = m; int before = framegen::model();
+                gSet.genAhead = true; over &= framegen::model() == 3 && framegen::picked() == before; kept &= gSet.genModel == m;
+                gSet.genAhead = false; back &= framegen::model() == before;
+            }
+            check("guess ahead: block matching makes the guesses whatever generator is picked, the pick stays and is back with it off", over && back && kept);
+            check("guess ahead: with an output rate, super resolution in turns or block matching refused the pick makes the frames", guess::generator(true, true, false, false, 0) == 0 && guess::generator(true, false, true, false, 1) == 1
+                  && guess::generator(true, false, false, true, 4) == 4 && guess::generator(false, false, false, false, 2) == 2 && guess::generator(true, false, false, false, 2) == 3);
+            gSet.genSmallFast = gSet.genOutline = false; const int none = renderer::aheadHow();
+            gSet.genSmallFast = gSet.genOutline = true;
+            check("guess ahead: find small fast things and keep the followed character whole are not applied to a guess", renderer::aheadHow() == none && !(none & (blocks::kSmall | blocks::kStill | blocks::kBand | blocks::kBorder))
+                  && (none & blocks::kAhead) && gSet.genSmallFast && gSet.genOutline);
+            gSet.frameGen = fg; gSet.passthrough = pt; gSet.genSmallFast = sf; gSet.genOutline = ol; gSet.genModel = gm; gSet.rate = rt;
+            check("guess ahead: ticked next to an output rate, or an output rate picked next to it, a line says it is idle and why; nothing else says it", [aheadRateLine(@"genahead", false, true) containsString:@"idle: an output rate is on"]
+                  && [aheadRateLine(@"rate", false, true) containsString:@"idle now: the output rate decides"] && aheadRateLine(@"rate", true, true) && aheadRateLine(@"preset", false, true) && aheadRateLine(@"framegen", false, true)
+                  && !aheadRateLine(@"hudlock", true, true) && !aheadRateLine(@"genahead", false, false) && !aheadRateLine(@"rate", true, false));
+        }
+        auto inReport = [] { return debugreport::settings().find("genAhead = on (this session only): motion as found, 100 % of the step, brake off, holes blended, keep the guess on") != std::string::npos; };
+        bool quiet = !inReport();
+        gSet.genAhead = true;
+        check("guess ahead: the debug report says it is on, and with which picks", quiet && inReport());
+        gSet.genAhead = false;
+        // the brake: the gain of the second of two pairs. mode 0 off, 1 soft, 2 strong
+        auto brake = [](double x0, double y0, double x1, double y1, int mode, double span0 = 1, double span1 = 1, bool cut = false) {
+            guess::Brake b;
+            b.gain(x0, y0, span0, mode);
+            if (cut) b.clear();
+            return b.gain(x1, y1, span1, mode);
+        };
+        auto is = [](float a, float b) { return fabsf(a - b) < 1e-5f; };
+        check("guess ahead, brake: a camera at half its speed: half the step soft, a quarter strong, all of it off", is(brake(12, 0, 6, 0, 1), 0.5f) && is(brake(12, 0, 6, 0, 2), 0.25f) && is(brake(12, 0, 6, 0, 0), 1));
+        check("guess ahead, brake: steady or faster is never braked nor lengthened", is(brake(0, -8, 0, -8, 2), 1) && is(brake(8, 0, 20, 0, 2), 1) && is(brake(8, 0, 20, 0, 1), 1));
+        check("guess ahead, brake: the other way round or square to it: no step", brake(10, 4, -10, -4, 1) == 0 && brake(10, 4, -1, 0, 2) == 0 && brake(10, 0, 0, 10, 2) == 0);
+        check("guess ahead, brake: a last pair under 1.5 px has no direction: not braked", is(brake(1.4, 0, -6, 0, 2), 1) && is(brake(1.0, 1.0, 0, 0, 2), 1) && brake(1.6, 0, -6, 0, 2) == 0);
+        check("guess ahead, brake: a cut clears it", is(brake(12, 0, 6, 0, 2, 1, 1, true), 1) && is(brake(12, 0, -12, 0, 2, 1, 1, true), 1));
+        { // the pair a tick late moves as far as the others: by its length as the rule has it no brake, by the clock 0.44
+            guess::State s; int a = guess::lenOf(s, 2), b = guess::lenOf(s, 3), c = guess::lenOf(s, 2);
+            check("guess ahead, brake: a frame a tick late is not taken for a slower camera", is(brake(12, 0, 12, 0, 2, a, b), 1) && is(brake(12, 0, 12, 0, 2, b, c), 1) && is(brake(12, 0, 12, 0, 2, 2, 3), 4 / 9.0f));
+        }
+        check("guess ahead, brake: a pair twice as long (a dropped frame) at the same speed is not braked, nor the one after it", is(brake(6, 0, 12, 0, 2, 1, 2), 1) && is(brake(12, 0, 6, 0, 2, 2, 1), 1));
+    }
     { // repeatAlt: the rhythm of the steps between frames (cadence::AltLock)
         auto run = [](std::initializer_list<float> pat, int n, int *repeats, int *firstAt) {
             cadence::AltLock a;
@@ -4654,6 +4917,8 @@ static int selfTest() {
               && [sitesWith(was, "decklink:two", -1, 1) count] == 3 && [sitesWith(nil, "avf:one", -1, 1) isEqual:@{@"avf:one": @"-1 1"}] && !sitesWith(was, "avf:one", 0, 0)[@"avf:one"]);
         check("colour position: a replayed clip's is not saved, one saved before goes when picked again", ![sitesWith(nil, "replay:/clips/b", -1, 1) count] && [sitesWith(was, "replay:/clips/a", -1, 1) isEqual:@{@"avf:one": @"-1 1"}]);
     }
+    bad += renderer::aheadSelfTest([NSString stringWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"Shaders" ofType:@"metal"] ?: @"" encoding:NSUTF8StringEncoding error:nil]);
+    bad += picture::selfTest([NSString stringWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"Shaders" ofType:@"metal"] ?: @"" encoding:NSUTF8StringEncoding error:nil]);
     bad += renderer::comboSelfTest([NSString stringWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"Shaders" ofType:@"metal"] ?: @"" encoding:NSUTF8StringEncoding error:nil]);
     bad += renderer::buildSelfTest([NSString stringWithContentsOfFile:[NSBundle.mainBundle pathForResource:@"Shaders" ofType:@"metal"] ?: @"" encoding:NSUTF8StringEncoding error:nil]);
     bad += mfxgen::selfTest();
@@ -4728,7 +4993,9 @@ static int selfTest() {
               display::fitsVariable(true, 59.94, 0.01, 1 / 48.0) && display::fitsVariable(true, 60, 0.01, 1 / 48.0) && !display::fitsVariable(false, 60, 0.01, 1 / 48.0)
               && !display::fitsVariable(true, 30, 0.01, 1 / 48.0) && !display::fitsVariable(true, 120, 0.01, 1 / 48.0) && !display::fitsVariable(true, 60, 1 / 60.0, 1 / 60.0));
     }
-    check("presets: the keys saved, read and reset are the same 54", [NSSet setWithArray:presetKeys()].count == 54 && [[NSSet setWithArray:presetKeys()] isEqualToSet:[NSSet setWithArray:presetNow().allKeys]]
+    { static Settings fresh; // as the app starts with nothing saved
+      check("banding removal, clarity: off unless chosen, and a preset puts them back to off", fresh.banding == 0 && fresh.clarity == 0 && [presetBase()[@"banding"] isEqual:@0] && [presetBase()[@"clarity"] isEqual:@0]); }
+    check("presets: the keys saved, read and reset are the same 56", [NSSet setWithArray:presetKeys()].count == 56 && [[NSSet setWithArray:presetKeys()] isEqualToSet:[NSSet setWithArray:presetNow().allKeys]]
           && [[NSSet setWithArray:presetKeys()] isEqualToSet:[NSSet setWithArray:presetBase().allKeys]]);
     { // system capture's read-back: the device's layout alone (an elgato hd60 s+ on macos 26: yuvs asked, 420v run) is
       // logged, not set again by default, and no "macos runs" hint; size or rate are
@@ -4920,7 +5187,8 @@ static int selfTest() {
             check("settings: the save knows every preset key", known);
             check([NSString stringWithFormat:@"settings: %lu switches saved the other way come back so through the load%@", (unsigned long)flip.count,
                                              off.count ? [@", not: " stringByAppendingString:[off componentsJoinedByString:@" "]] : @""].UTF8String, !off.count && flip.count > 40);
-            load(@{@"levels": @-1, @"look": @9, @"compare": @-1, @"refresh": @5, @"sharpen": @3, @"audioVol": @-2, @"upscale": @7});
+            load(@{@"levels": @-1, @"look": @9, @"compare": @-1, @"refresh": @5, @"sharpen": @3, @"audioVol": @-2, @"upscale": @7, @"banding": @7, @"clarity": @-1});
+            check("settings: banding removal and clarity load in range (0 off .. 3 high)", gSet.banding == 3 && gSet.clarity == 0);
             check("settings: out of range values load in range (levels, look, compare, refresh, sharpen, volume, upscale)", gSet.levels == 2 && gSet.look == 1 && gSet.compare == 7
                   && gSet.refresh == 2 && gSet.sharpen == 1 && gSet.audioVol == 0 && gSet.upscale == 2);
             load(@{@"chromaCb": @5, @"chromaCr": @-7});
@@ -5028,6 +5296,7 @@ int main(int argc, char **argv) {
         if (!gSet.genFit) logLine("settings: genfit 0"); // only when off: on is the default
         if (framegen::available()) framegen::logLimit(); // the interpolator's size limit, once
         if (gSet.genSmallFast || gSet.genFallback || gSet.genSides || gSet.genOutline || gSet.genHudErase || gSet.genCutGuard || gSet.genSharp) logLine("settings: gensmallfast %d genfallback %d gensides %d genoutline %d genhuderase %d gencutguard %d gensharp %d", (int)gSet.genSmallFast, (int)gSet.genFallback, (int)gSet.genSides, (int)gSet.genOutline, (int)gSet.genHudErase, (int)gSet.genCutGuard, (int)gSet.genSharp);
+        if (gSet.banding || gSet.clarity) logLine("settings: banding %d clarity %d", gSet.banding.load(), gSet.clarity.load());
         if (gSet.genShift || gSet.genDoubt || gSet.repeatRoll || gSet.grain > 0 || gSet.stabilise || gSet.lateDrawable || gSet.drawables != 3)
             logLine("settings: genshift %d gendoubt %d repeatroll %d grain %.2f stabilise %d latedrawable %d drawables %d", (int)gSet.genShift, (int)gSet.genDoubt,
                     (int)gSet.repeatRoll, gSet.grain.load(), (int)gSet.stabilise, (int)gSet.lateDrawable, gSet.drawables.load());

@@ -20,6 +20,7 @@ struct Stats {
     int drained = 0;                             // frames left out because the display's queue had backed up: repeats in plain passthrough, generated frames
     int yielded = 0;                             // rateYield: made frames left out (or not asked) so the game frame after them keeps its refresh
     int gen = 0, genLate = 0, genSkipped = 0;    // generated frames shown, not ready in time, too much motion
+    int aheadShown = 0, aheadHeld = 0, aheadHolesN = 0; double aheadHoles = 0, aheadGain = 0; // guess ahead: guesses shown (also in gen), of those the real frame again for a change of motion, their holes, the brake's gain summed
     int genNext = 0;                             // of those shown: not ready when due and put up when they came (genLateNext)
     int genBack = 0;                             // pairs the metalfx generator handed the real frame back for: no made frame, not late
     int sr = 0, srLate = 0;                      // frames through apple super resolution, frames that fell back to metalfx (scaler busy or late)
@@ -42,7 +43,7 @@ struct Stats {
     int did[16] = {};
     // gpu ms per stage (kSt*), summed over the command buffers measured (stageN), and those buffers' whole gpu time.
     // on unless -stageTimes NO
-    double stage[9] = {}, stageCb = 0; int stageN = 0;
+    double stage[11] = {}, stageCb = 0; int stageN = 0;
     // content time: every frame shown carries the time of the content it shows (a real frame its own, a generated one
     // a + t · gap). step: how far content moved from one present to the next against how far apart the two were,
     // off = more than 2 ms apart. at the present call (call*) and on the glass. glass - content: every frame, not only real ones
@@ -70,8 +71,8 @@ bool rateClock();                // the output rate runs and times its pictures 
 // (kDidUp + 1 = metalfx ...), the net's picture filtered down to the window, sharpening
 enum { kDidGen, kDidPreD, kDidPreE, kDidD, kDidE0, kDidE1, kDidE2, kDidSharpFirst, kDidUp, kDidDown = kDidUp + 6, kDidSharp, kDidN };
 // kStBetween: what was encoded between two of our passes without being one, the enhance net and / or metalfx
-enum { kStConvert, kStDither, kStEnhance, kStUpscale, kStBetween, kStShrink, kStSharpen, kStOverlay, kStStab, kStN };
-static_assert(kStN <= 9, "Stats::stage holds 9");
+enum { kStConvert, kStDither, kStEnhance, kStUpscale, kStBetween, kStShrink, kStSharpen, kStOverlay, kStStab, kStBands, kStClarity, kStN };
+static_assert(kStN <= 11, "Stats::stage holds 11");
 
 bool init(NSString *shaderSource, std::string &err);
 CAMetalLayer *layer();
@@ -84,6 +85,10 @@ void beginSource(double frameDur, bool sameSource); // before a source starts: f
 void setFrameDur(double sec);
 bool assuming30();
 bool generatingNow();                // frame generation ran on the last tick (the source's format and size, the generator ready)
+int aheadWhy();                      // guess ahead: guess::kActs, or why it does not act (guess::words), guess::kOff while it is off
+int aheadHow();                      // guess ahead: the switches a guess is made with (blocks.h)
+int aheadSelfTest(NSString *shaderSource); // --self-test: the still rule on a guess of a thing moving over still ground. prints, returns failures
+int aheadPer();                      // guess ahead: refreshes of the screen in a signal tick, 1 while no guess goes up between ticks (guess::refreshesOf)
 bool repeatAltLocked();
 struct AltGuardStats { int n = 0, over = 0, blocked = 0; double sum = 0; float max = 0; }; // see renderer.mm gGuard
 bool altGuardOn();                   // repeatAlt's guard: off with -repeatAltGuard NO
@@ -122,6 +127,8 @@ bool cropOn(); // the letterbox crop holds a band now (cropRects is also set by 
 void lastSize(int &w, int &h, int &fitW, int &fitH, int &upscaler); // upscaler that ran last: 0 none or plain, 1 metalfx, 2 apple super resolution, 3 fsr 1, 4 sgsr 1, 5 hashed filters
 std::string extraText(int which, const Stats &s); // enhanceReal (0), enhanceHold (1), superSample (2): "off", "acting: ..." or "idle: why"
 int enhanceRan();                   // the enhance net the last frame went through, 0 = none (off, still starting, cannot run)
+int bandState();                    // banding removal on the last frame shown: 0 off, 1 on, 2 idle: the picture is too small, -1 could not be set up
+int clearState();                   // clarity, the same
 bool stabRan();                     // stabilise steadied a frame in the last half second (it steps aside while frames are made)
 double genBudgetMs();  // early schedule: how long after its real frame arrived a generated frame is due, as last planned
 bool genLateRoom();    // genLateNext has room to act on this screen and schedule
